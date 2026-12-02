@@ -640,7 +640,8 @@ pub async fn run(sess: &mut Session, args: &Value) -> StepOutput {
         visible,
     );
     if was_whole && !lines.is_empty() {
-        sess.seen.mark(&abs, new_hash, 1, lines.len(), sess.step);
+        sess.seen
+            .remember_edit(&abs, new_hash, lines.len(), sess.step);
     }
 
     let broken = if sess.features.post_edit_check {
@@ -881,6 +882,8 @@ mod tests {
     async fn only_the_lines_a_snippet_prints_count_as_shown() {
         let body: String = (1..=60).map(|i| format!("line {i}\n")).collect();
         let (mut s, _) = fixture("edit-shown", &body);
+        let before = crate::tools::read::run(&mut s, &json!({"path": "calc.txt"}));
+        assert!(before.observation.starts_with("calc.txt · 60 lines"));
         let new: String = (1..=40).map(|i| format!("new {i}\n")).collect();
         let out = run(&mut s, &json!({"path": "calc.txt", "range": format!("{}-{}", at(&body, 5), at(&body, 6)), "new": new})).await;
         assert!(

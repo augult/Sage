@@ -466,6 +466,16 @@ pub struct Observed {
 /// model's test command becomes a watch by itself, which is what lets a reply that only edits come
 /// back with the test result attached.
 pub fn observe(sess: &mut Session, cmd: &str, run: &Completed, observed_epoch: u64) -> Observed {
+    observe_with_promotion(sess, cmd, run, observed_epoch, true)
+}
+
+pub(crate) fn observe_with_promotion(
+    sess: &mut Session,
+    cmd: &str,
+    run: &Completed,
+    observed_epoch: u64,
+    allow_promotion: bool,
+) -> Observed {
     let mut out = Observed::default();
     let cmd = without_cd(cmd, &run.cwd);
     let epoch = sess.evidence.epoch;
@@ -510,14 +520,15 @@ pub fn observe(sess: &mut Session, cmd: &str, run: &Completed, observed_epoch: u
     {
         let shown = one_line(cmd, 80);
         out.notice = Some(format!(
-            "Note: `{shown}` ran 0 tests; run a command or inline check that exercises your code with real inputs."
+            "`{shown}` ran 0 tests. Add and run a small check through the public entry point using an example or edge case from the task. Checking the source text cannot verify its behavior."
         ));
         return out;
     }
 
     // A runner that could not start (126, 127) says nothing about the code. Nor does a throwaway
     // script: one that lives outside the workspace is gone, or failing on purpose, soon after.
-    let promote = epoch == observed_epoch
+    let promote = allow_promotion
+        && epoch == observed_epoch
         && same.is_empty()
         && sess.features.auto_watch
         && run.ms <= AUTO_MAX_MS
@@ -838,6 +849,30 @@ pub fn test_like(cmd: &str) -> bool {
         // A script run directly: `./run_tests.sh`, `bin/test`.
         _ => first.contains(['/', std::path::MAIN_SEPARATOR]) && test_name(first),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_one_off_check_does_not_replace_a_watch() {
+    use crate::state::{Features, test_session};
+
+    let mut sess = test_session("watch-once", Features::sage());
+    let epoch = sess.evidence.epoch;
+    let run = Completed {
+        code: Some(0),
+        cwd: sess.ws.cwd.clone(),
+        text: "running 1 test\ntest result: ok. 1 passed; 0 failed".into(),
+        output_complete: true,
+        ..Default::default()
+    };
+    let command = "cargo test --test transient_check";
+    let seen = observe_with_promotion(&mut sess, command, &run, epoch, false);
+    assert!(seen.reports.is_empty() && sess.watches.items.is_empty());
+
+    observe(&mut sess, "cargo test --lib", &run, epoch);
+    observe_with_promotion(&mut sess, command, &run, epoch, false);
+    assert_eq!(sess.watches.items[0].cmd, "cargo test --lib");
+    assert!(sess.watches.all_pass_at(epoch));
 }
 
 #[cfg(all(test, unix))]

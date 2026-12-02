@@ -282,7 +282,7 @@ pub struct Seen {
     files: HashMap<PathBuf, SeenFile>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct SeenFile {
     hash: u64,
     windows: Vec<SeenWindow>,
@@ -293,6 +293,8 @@ struct SeenWindow {
     from: usize,
     to: usize,
     step: u32,
+    /// False if the model supplied the change and has yet to see the current line anchors.
+    printed: bool,
     stubbed: bool,
 }
 
@@ -303,6 +305,17 @@ pub enum SeenCheck {
 }
 
 impl Seen {
+    fn file(&mut self, path: &Path, hash: u64) -> &mut SeenFile {
+        let file = self.files.entry(path.to_path_buf()).or_default();
+        if file.hash != hash {
+            *file = SeenFile {
+                hash,
+                ..SeenFile::default()
+            };
+        }
+        file
+    }
+
     pub fn observe(
         &mut self,
         path: &Path,
@@ -311,20 +324,11 @@ impl Seen {
         to: usize,
         step: u32,
     ) -> SeenCheck {
-        let file = self.files.entry(path.to_path_buf()).or_insert(SeenFile {
-            hash,
-            windows: Vec::new(),
-        });
-        if file.hash != hash {
-            *file = SeenFile {
-                hash,
-                windows: Vec::new(),
-            };
-        }
+        let file = self.file(path, hash);
         if let Some(w) = file
             .windows
             .iter_mut()
-            .find(|w| w.from <= from && w.to >= to)
+            .find(|w| w.printed && w.from <= from && w.to >= to)
         {
             if !w.stubbed {
                 w.stubbed = true;
@@ -338,6 +342,7 @@ impl Seen {
             from,
             to,
             step,
+            printed: true,
             stubbed: false,
         });
         SeenCheck::Fresh
@@ -345,21 +350,35 @@ impl Seen {
 
     /// Records a window without asking, for text the harness attaches on its own initiative.
     pub fn mark(&mut self, path: &Path, hash: u64, from: usize, to: usize, step: u32) {
-        let file = self.files.entry(path.to_path_buf()).or_insert(SeenFile {
-            hash,
-            windows: Vec::new(),
-        });
-        if file.hash != hash {
-            *file = SeenFile {
-                hash,
-                windows: Vec::new(),
-            };
-        }
-        if !file.windows.iter().any(|w| w.from <= from && w.to >= to) {
+        self.record_window(path, hash, from, to, step, true);
+    }
+
+    /// The model knows the resulting content, so a guarded write can still use it. A later
+    /// `read` needs to display the new anchors on lines the edit receipt did not print.
+    pub(crate) fn remember_edit(&mut self, path: &Path, hash: u64, lines: usize, step: u32) {
+        self.record_window(path, hash, 1, lines, step, false);
+    }
+
+    fn record_window(
+        &mut self,
+        path: &Path,
+        hash: u64,
+        from: usize,
+        to: usize,
+        step: u32,
+        printed: bool,
+    ) {
+        let file = self.file(path, hash);
+        if !file
+            .windows
+            .iter()
+            .any(|w| w.from <= from && w.to >= to && (w.printed || !printed))
+        {
             file.windows.push(SeenWindow {
                 from,
                 to,
                 step,
+                printed,
                 stubbed: false,
             });
         }
@@ -371,7 +390,7 @@ impl Seen {
         })
     }
 
-    /// The line windows shown of a file while its content had this hash.
+    /// The line windows known to the model while the file had this hash.
     pub fn windows(&self, path: &Path, hash: u64) -> Vec<(usize, usize)> {
         self.files
             .get(path)

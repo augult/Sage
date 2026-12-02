@@ -523,6 +523,13 @@ fn summarize(call: &Call) -> String {
     let a = &call.args;
     let s = |k: &str| str_arg(a, k).unwrap_or("").trim().to_string();
     match call.tool {
+        Some(Tool::Shell) if str_arg(a, "stdin").is_some() => {
+            format!(
+                "{} · {}",
+                one_line(&s("cmd"), 40),
+                one_line(&s("stdin"), 115)
+            )
+        }
         Some(Tool::Shell) => format!(
             "{}{}",
             one_line(&s("cmd"), 160),
@@ -775,8 +782,11 @@ impl Runner<'_> {
             Tool::Watch if !bool_arg(&call.args, "off") => str_arg(&call.args, "cmd"),
             _ => None,
         };
+        let input = str_arg(&call.args, "stdin").filter(|_| tool == Tool::Shell);
         let keys = match tool {
-            Tool::Shell | Tool::Watch => cmd.is_some_and(shell_reaches_keys),
+            Tool::Shell | Tool::Watch => {
+                cmd.is_some_and(shell_reaches_keys) || input.is_some_and(shell_reaches_keys)
+            }
             Tool::Read | Tool::Search | Tool::Edit | Tool::Write => str_arg(&call.args, "path")
                 .is_some_and(|path| {
                     names_key_file(path) || crate::config::holds_keys(&self.sess.ws.resolve(path))
@@ -807,7 +817,9 @@ impl Runner<'_> {
                 });
             }
         }
-        let danger = cmd.and_then(tools::shell::danger);
+        let danger = cmd
+            .and_then(tools::shell::danger)
+            .or_else(|| input.and_then(tools::shell::danger));
         let runs = tool.is_act() || cmd.is_some();
         if !runs || (self.autonomy == Autonomy::Auto && danger.is_none()) {
             return None;
@@ -890,23 +902,29 @@ impl Runner<'_> {
             res.edited.push(path);
         }
         if let Some(meta) = &out.shell {
+            let input = str_arg(args, "stdin");
+            let python_source = tools::shell::python_reads_source(&meta.cmd);
+            let empty_source = python_source && input.is_none_or(|code| code.trim().is_empty());
             let empty_test_run = watches::test_like(&meta.cmd)
                 && meta
                     .completed
                     .as_ref()
                     .is_some_and(|r| watches::ran_no_tests(&r.text));
             // Evidence is a prediction of success that came true, made about something that can fail.
-            if meta.held_explicit && meta.ok && !proves_nothing(&meta.cmd) && !empty_test_run {
+            let verified = meta.held_explicit
+                && meta.ok
+                && !proves_nothing(&meta.cmd)
+                && !empty_test_run
+                && !empty_source;
+            if verified {
                 self.sess
                     .evidence
                     .passed(format!("`{}`", one_line(&meta.cmd, 100)));
             }
-            if meta.held_explicit
-                && meta.ok
-                && !proves_nothing(&meta.cmd)
+            if verified
                 && !inspection_only(&meta.cmd)
                 && !loads_only(&meta.cmd)
-                && !empty_test_run
+                && !input.is_some_and(imports_only)
                 && self.sess.evidence.epoch == epoch_before
                 && !self.sess.watches.is_auto_cmd(&meta.cmd, &self.sess.ws.cwd)
             {
@@ -914,8 +932,15 @@ impl Runner<'_> {
             }
             // An explicit run satisfies a standing check only for the state it observed. It still
             // counts as an attempt if it changed the workspace.
-            if let Some(run) = &meta.completed {
-                let seen = watches::observe(self.sess, &meta.cmd, run, epoch_before);
+            if let Some(run) = meta.completed.as_ref().filter(|_| input.is_none()) {
+                let promote = args.get("watch").and_then(Value::as_bool) != Some(false);
+                let seen = watches::observe_with_promotion(
+                    self.sess,
+                    &meta.cmd,
+                    run,
+                    epoch_before,
+                    promote,
+                );
                 for r in &seen.reports {
                     self.sink.emit(EventKind::Watch {
                         turn: self.turn,
