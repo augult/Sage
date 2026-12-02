@@ -29,6 +29,7 @@ pub async fn run(sess: &mut Session, args: &Value) -> StepOutput {
         Ok(_) => std::fs::read(&abs).ok(),
         Err(_) => None,
     };
+    let mut replacing_known = false;
     if let Some(old) = &existing {
         if old.as_slice() == content.as_bytes() {
             return StepOutput::ok(format!(
@@ -38,11 +39,14 @@ pub async fn run(sess: &mut Session, args: &Value) -> StepOutput {
         // Overwriting by accident destroys work the model may never have read. A file it has been
         // shown whole, as it now stands, is replaced on purpose: refusing that costs a reply and
         // the whole text a second time.
-        if !old.is_empty() && !bool_arg(args, "overwrite") && !shown_whole(sess, &abs, old) {
-            let lines = old.iter().filter(|b| **b == b'\n').count();
-            return StepOutput::error(format!(
-                "{shown} already exists ({lines} lines). Use edit to change it, or pass overwrite:true to replace the whole file."
-            ));
+        if !old.is_empty() && !bool_arg(args, "overwrite") {
+            replacing_known = shown_whole(sess, &abs, old);
+            if !replacing_known {
+                let lines = old.iter().filter(|b| **b == b'\n').count();
+                return StepOutput::error(format!(
+                    "{shown} already exists ({lines} lines). Use edit to change it, or pass overwrite:true to replace the whole file."
+                ));
+            }
         }
     }
     if let Some(parent) = abs.parent()
@@ -54,6 +58,10 @@ pub async fn run(sess: &mut Session, args: &Value) -> StepOutput {
         return StepOutput::error(format!("cannot write {shown}: {e}"));
     }
     let lines = content.lines().count();
+    if replacing_known && lines > 0 {
+        sess.seen
+            .remember_edit(&abs, fnv64(content.as_bytes()), lines, sess.step);
+    }
     let verb = if existing.is_some() {
         "replaced"
     } else {
@@ -190,6 +198,13 @@ mod tests {
             "{}",
             replaced.observation
         );
+
+        let adjusted = run(
+            &mut s,
+            &json!({"path": "long.txt", "content": "adjusted\n"}),
+        )
+        .await;
+        assert!(adjusted.changed_files, "{}", adjusted.observation);
 
         // What is there now was never shown: it changed since.
         std::fs::write(s.ws.root.join("long.txt"), "someone else's work\n").unwrap();

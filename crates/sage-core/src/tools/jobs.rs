@@ -360,6 +360,17 @@ pub fn spawn(
     state: StateMode<'_>,
     spill: &Path,
 ) -> std::io::Result<Running> {
+    spawn_with_input(cmd, cwd, envs, state, spill, None)
+}
+
+pub(super) fn spawn_with_input(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(String, String)],
+    state: StateMode<'_>,
+    spill: &Path,
+    input: Option<&str>,
+) -> std::io::Result<Running> {
     let mut c = shell_command(cmd, state);
     c.env("SAGE_PIPE", pipe_file(spill));
     // `cd -` goes to $OLDPWD, and an inherited one is wherever Sage was launched from: a
@@ -371,11 +382,26 @@ pub fn spawn(
     for key in crate::config::key_env_vars() {
         c.env_remove(key);
     }
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(false);
+    #[cfg(windows)]
+    if input.is_some() {
+        c.env("PYTHONUTF8", "1");
+    }
+    c.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(false);
     let mut child = c.spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = input.as_bytes().to_vec();
+        tokio::spawn(async move {
+            // A program may close its input early. Its exit status is authoritative.
+            let _ = stdin.write_all(&bytes).await;
+        });
+    }
     let pid = child.id();
     let buf = Arc::new(Mutex::new(OutBuf::default()));
     let (chunks, buffered) = mpsc::channel(16);
@@ -564,6 +590,33 @@ impl Drop for Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_pipe_preserves_cmd_metacharacters_and_newlines() {
+        let log = spill("stdin.log");
+        let source = "first \"quote\" & %PATH%\r\nsecond ^ | < >\r\n";
+        let mut run = spawn_with_input(
+            r#"findstr /R ".*""#,
+            log.parent().unwrap(),
+            &[],
+            StateMode::None,
+            &log,
+            Some(source),
+        )
+        .unwrap();
+        assert!(matches!(
+            wait_exit(
+                &mut run.exit,
+                Duration::from_secs(10),
+                &CancellationToken::new()
+            )
+            .await,
+            Waited::Exited(Exit { code: Some(0), .. })
+        ));
+        assert!(drain(&mut run.readers).await);
+        assert_eq!(std::fs::read(log).unwrap(), source.as_bytes());
+    }
 
     fn spill(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("sage-jobs-{}", crate::util::rand_hex(4)));

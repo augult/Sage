@@ -33,7 +33,7 @@ pub struct Baseline {
 }
 
 /// `git` in the workspace root, looking only: no pager, no colour, no lock taken on the index.
-async fn git(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) async fn git(root: &Path, args: &[&str]) -> Option<String> {
     let child = tokio::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -207,7 +207,7 @@ pub fn review_text(task: &str, changes: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "[review] Not accepted yet: only the starter test watch has run, and passing the visible starter tests does not prove every requirement in the task and spec holds.\n<task>\n{}\n</task>\n{block}Complete verification in ONE reply by chaining your check and `finish`:\n1. Audit `<changes>` against `<task>` and the spec or README sentence by sentence: check every rule, error condition and its attributes (such as `.line` on the 2nd item of a list `x[] = 1\\nx[] = ${{bad}}`, and empty leading continuation pieces `k = \\\\\\n b` adding no space), boundary or EOF case, and every CLI flag, caller, config or manifest file.\n2. In your next reply, chain any needed `edit` with ONE self-contained `shell` command (e.g. `python3 -c \"...\"`, `node -e \"...\"`, or `sh -c \"...\"` with `expect_exit: \"0\"`, leaving no scratch files) that tests the rules and edge cases missing from the starter tests, followed immediately by `finish` in the same reply.",
+        "[review] Not accepted yet: check the requirements beyond the starter tests.\n<task>\n{}\n</task>\n{block}Compare the changes with the original spec and public callers. Verify exact inputs, outputs, errors, and boundary cases where they are specified. Take expected values from the requirements and examples. In one reply, chain any correction, a behavioral check appropriate to the workspace with `expect_exit: \"0\"`, and `finish`. Remove any verification scratch files.",
         truncate_chars(task, 6000)
     )
 }

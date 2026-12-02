@@ -5,7 +5,8 @@
 //! tail-biased output and the source locations it names with edit anchors.
 
 use super::jobs::{
-    Exit, Running, StateMode, Waited, drain, kill_group, masked_failure, spawn, wait_exit,
+    Exit, Running, StateMode, Waited, drain, kill_group, masked_failure, spawn, spawn_with_input,
+    wait_exit,
 };
 use super::{Completed, ShellMeta, StepOutput, StepStatus, bool_arg, str_arg, u64_arg};
 use crate::guard::{self, Expect};
@@ -59,6 +60,18 @@ pub async fn exec(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> std::io::Result<Exec> {
+    exec_with_input(sess, cmd, cwd, state, timeout, cancel, None).await
+}
+
+async fn exec_with_input(
+    sess: &mut Session,
+    cmd: &str,
+    cwd: &Path,
+    state: StateKind,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    input: Option<&str>,
+) -> std::io::Result<Exec> {
     let allowed = sess.within_budget(timeout);
     let budget_cut = allowed < timeout;
     if allowed.is_zero() {
@@ -80,7 +93,7 @@ pub async fn exec(
         StateKind::Session => StateMode::ReadWrite(&state_path),
         StateKind::ReadOnly => StateMode::ReadOnly(&state_path),
     };
-    let mut run = spawn(cmd, cwd, &sess.shell_env, mode, &spill_path)?;
+    let mut run = spawn_with_input(cmd, cwd, &sess.shell_env, mode, &spill_path, input)?;
     let waited = wait_exit(&mut run.exit, sess.within_budget(allowed), cancel).await;
     let ms = run.started.elapsed().as_millis() as u64;
     let mut masked = false;
@@ -342,14 +355,27 @@ fn exit_text(exit: Exit, masked: bool) -> String {
     }
 }
 
+pub(crate) fn python_reads_source(cmd: &str) -> bool {
+    matches!(cmd, "python -" | "python3 -" | "py -")
+}
+
 pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -> StepOutput {
     let Some(cmd) = str_arg(args, "cmd")
         .map(str::trim)
         .filter(|c| !c.is_empty())
     else {
-        return StepOutput::error("`cmd` is required: the bash command to run");
+        return StepOutput::error("`cmd` is required: the shell command to run");
     };
     let cmd = cmd.to_string();
+    let input = str_arg(args, "stdin");
+    if input.is_none() && args.get("stdin").is_some_and(|value| !value.is_null()) {
+        return StepOutput::error("`stdin` must be a string containing Python source.");
+    }
+    if input.is_some() && (!python_reads_source(&cmd) || bool_arg(args, "background")) {
+        return StepOutput::error(
+            "Use `stdin` with a foreground `python -`, `python3 -` or `py -` command.",
+        );
+    }
     let expect = if sess.features.receipts {
         Expect::from_args(args)
     } else {
@@ -373,13 +399,14 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
     }
 
     sess.evidence.before_command(&sess.ws, sess.deadline).await;
-    let ex = match exec(
+    let ex = match exec_with_input(
         sess,
         &cmd,
         &cwd,
         StateKind::Session,
         Duration::from_secs(timeout),
         cancel,
+        input,
     )
     .await
     {
@@ -416,7 +443,7 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
         ExecEnd::TimedOut(running) => {
             let id = sess.jobs.add(&ex.spill, running, ex.total_bytes);
             let view = bound(&lines, 5, 25, 3_000, Some(&ex.spill));
-            let observation = format!(
+            let mut observation = format!(
                 "[running] no exit after {timeout}s, so it now runs in the background as {id}. Use job {{\"id\":\"{id}\",\"wait\":…}} to wait for it or {{\"id\":\"{id}\",\"kill\":true}} to stop it. Output so far:\n{}",
                 if lines.is_empty() {
                     "(none)\n".to_string()
@@ -424,6 +451,9 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
                     view.text
                 }
             );
+            if input.is_some() && lines.is_empty() {
+                observation.push_str("If this check was meant to finish quickly, look for a blocking operation with no timeout before waiting again.");
+            }
             StepOutput {
                 status: StepStatus::Running,
                 stub: format!("[running] moved to background as {id}"),
@@ -569,6 +599,14 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
                         view.text.trim_end().to_string()
                     }
                 );
+                #[cfg(windows)]
+                if ["python ", "python3 ", "py "].iter().any(|program| {
+                    cmd.strip_prefix(program)
+                        .is_some_and(|rest| rest.starts_with("-c "))
+                }) && ex.text.contains("SyntaxError:")
+                {
+                    obs.push_str("\nFor multiline Python checks, send the source in `stdin` with `cmd: \"python -\"`. Use ordinary newlines as in a .py file.");
+                }
                 if sess.features.expand {
                     let step = sess.step;
                     let block = locate::expand(

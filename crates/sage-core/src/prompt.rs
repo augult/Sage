@@ -167,9 +167,10 @@ fn ask_tool() -> Value {
 }
 
 #[cfg(unix)]
-const SHELL_DESCRIPTION: &str = "Run a Bash command in the workspace and return its output. The working directory and exported variables persist for foreground commands. Stdin is closed.";
+const SHELL_DESCRIPTION: &str = "Run a Bash command in the workspace and return its output. The working directory and exported variables persist for foreground commands.";
 #[cfg(not(unix))]
-const SHELL_DESCRIPTION: &str = "Run a cmd.exe command in the workspace and return its output. Each call starts a new shell, so directory and environment changes are local to that call. Stdin is closed.";
+const SHELL_DESCRIPTION: &str =
+    "Run a cmd.exe command in the workspace. Each call starts a new shell.";
 
 fn sage_tools(watch: bool, ask: bool) -> Value {
     let mut tools = vec![
@@ -178,10 +179,12 @@ fn sage_tools(watch: bool, ask: bool) -> Value {
             SHELL_DESCRIPTION,
             json!({
                 "cmd": {"type": "string"},
+                "stdin": {"type": "string", "description": "Multiline Python source for `python -`, `python3 -` or `py -`. Foreground only."},
                 "expect_exit": {"type": "string", "description": "Predicted exit code: \"0\", another code, \"nonzero\" or \"any\"."},
                 "expect_has": {"type": "string", "description": "Text or /regex/ the output will contain."},
                 "expect_lacks": {"type": "string", "description": "Text or /regex/ it will not contain."},
-                "timeout": {"type": "integer", "description": "Seconds before it moves to the background (default 120)."},
+                "watch": {"type": "boolean", "description": "Set false for a one-off test whose script or target will be deleted."},
+                "timeout": {"type": "integer", "description": "Seconds before it moves to the background (default 120). Set a short wait for a quick check that might block."},
                 "background": {"type": "boolean", "description": "Start a server or watcher; returns a job id at once."}
             }),
             &["cmd"],
@@ -222,7 +225,7 @@ fn sage_tools(watch: bool, ask: bool) -> Value {
         ),
         tool(
             "write",
-            "Create a file (parent directories are created). An existing file you have not been shown in full needs overwrite:true; prefer `edit` for changes.",
+            "Create a file or replace one already shown in full. Use `edit` for partial changes. `overwrite:true` permits replacing an unread file.",
             json!({"path": {"type": "string"}, "content": {"type": "string"}, "overwrite": {"type": "boolean"}}),
             &["path", "content"],
         ),
@@ -277,6 +280,7 @@ fn classic_tools(ask: bool) -> Value {
             SHELL_DESCRIPTION,
             json!({
                 "cmd": {"type": "string"},
+                "stdin": {"type": "string", "description": "Multiline Python source for `python -`, `python3 -` or `py -`. Foreground only."},
                 "timeout": {"type": "integer", "description": "Seconds before the command is moved to the background (default 120)."},
                 "background": {"type": "boolean", "description": "Start a long-running process and return at once with a job id."}
             }),
