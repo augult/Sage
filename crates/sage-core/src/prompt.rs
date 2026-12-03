@@ -280,7 +280,7 @@ fn classic_tools(ask: bool) -> Value {
             SHELL_DESCRIPTION,
             json!({
                 "cmd": {"type": "string"},
-                "stdin": {"type": "string", "description": "Multiline source for foreground `python -`, `python3 -` or `py -`. Optional `-B` before the final dash."},
+                "stdin": {"type": "string", "description": "Foreground source for `python -`, `python3 -` or `py -` with optional `-B`."},
                 "timeout": {"type": "integer", "description": "Seconds before the command is moved to the background (default 120)."},
                 "background": {"type": "boolean", "description": "Start a long-running process and return at once with a job id."}
             }),
