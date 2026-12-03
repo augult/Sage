@@ -207,14 +207,14 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A security release: API keys can no longer reach the model, however a command comes by them.
+          A patch release with more reliable Windows tools and clearer verification feedback.
 
-          ## Security
-          - **Keys are redacted.** Every API key Sage knows of, in its config file or in the environment, is replaced by `[redacted]` in everything that goes to the model and in the session's log, stored conversation and saved outputs. 0.4.1 kept the keys out of the commands' environment, but a command could still read them from Sage's own process (`/proc`, `ps`) or from the config file under another spelling.
-          - **The config file is refused under any spelling of its path**, `..` included.
-          - **Old sessions are cleaned.** Sessions saved before 0.4.1 kept the commands' whole environment, keys included; those lines are removed the first time 0.4.2 starts, and a stored conversation that held a key is redacted when it is continued.
+          ## Changes
+          - Improved Windows shell commands, file edits, and test execution.
+          - Sage now explains when a successful test command ran zero tests and suggests a check that exercises the changed behavior.
+          - Foreground Python checks accept `python -B -`, which avoids writing bytecode files.
 
-          A key added while a session is running is redacted from the next session on. A command that prints a key in another form (encoded, or cut in pieces) is not caught: Sage is not a sandbox.
+          See the [Windows benchmarks](https://sageharness.vercel.app/benchmarks/) for the Luna and Sol results for the Sage build in this release.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.
