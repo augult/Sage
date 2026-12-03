@@ -356,7 +356,31 @@ fn exit_text(exit: Exit, masked: bool) -> String {
 }
 
 pub(crate) fn python_reads_source(cmd: &str) -> bool {
-    matches!(cmd, "python -" | "python3 -" | "py -")
+    let mut args = cmd.split([' ', '\t']).filter(|arg| !arg.is_empty());
+    matches!(
+        (args.next(), args.next(), args.next(), args.next()),
+        (Some("python" | "python3" | "py"), Some("-"), None, None)
+            | (
+                Some("python" | "python3" | "py"),
+                Some("-B"),
+                Some("-"),
+                None
+            )
+    )
+}
+
+fn inline_assertion_failed(text: &str) -> bool {
+    let mut lines = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    lines
+        .next()
+        .is_some_and(|line| line == "AssertionError" || line.starts_with("AssertionError:"))
+        && lines
+            .find(|line| line.starts_with("File "))
+            .is_some_and(|line| line.starts_with("File \"<stdin>\","))
 }
 
 pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -> StepOutput {
@@ -373,7 +397,7 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
     }
     if input.is_some() && (!python_reads_source(&cmd) || bool_arg(args, "background")) {
         return StepOutput::error(
-            "Use `stdin` with a foreground `python -`, `python3 -` or `py -` command.",
+            "Use `stdin` with a foreground `python -`, `python3 -` or `py -` command. You can put `-B` before the final dash.",
         );
     }
     let expect = if sess.features.receipts {
@@ -607,6 +631,9 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
                 {
                     obs.push_str("\nFor multiline Python checks, send the source in `stdin` with `cmd: \"python -\"`. Use ordinary newlines as in a .py file.");
                 }
+                if input.is_some() && inline_assertion_failed(&ex.text) {
+                    obs.push_str("\nThe assertion is in your check. Trace its expected value back to the task or a documented example and inspect the actual value before changing the implementation.");
+                }
                 if sess.features.expand {
                     let step = sess.step;
                     let block = locate::expand(
@@ -643,6 +670,33 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
             out
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn python_source_input_allows_the_bytecode_flag() {
+    for cmd in ["python -", "python -B -", "python3 -B -", "py\t-B  -"] {
+        assert!(python_reads_source(cmd), "{cmd:?}");
+    }
+    for cmd in [
+        "python -B",
+        "python -B - | more",
+        "python -B\n-",
+        "python -c pass",
+    ] {
+        assert!(!python_reads_source(cmd), "{cmd:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn distinguishes_a_failed_inline_assertion_from_a_failure_inside_the_program() {
+    assert!(inline_assertion_failed(
+        "Traceback (most recent call last):\n  File \"<stdin>\", line 3, in <module>\nAssertionError: (7, 9)\n"
+    ));
+    assert!(!inline_assertion_failed(
+        "Traceback (most recent call last):\n  File \"<stdin>\", line 3, in <module>\n  File \"app.py\", line 9, in main\nAssertionError\n"
+    ));
 }
 
 async fn start_background(

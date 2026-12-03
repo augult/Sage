@@ -179,7 +179,7 @@ fn sage_tools(watch: bool, ask: bool) -> Value {
             SHELL_DESCRIPTION,
             json!({
                 "cmd": {"type": "string"},
-                "stdin": {"type": "string", "description": "Multiline Python source for `python -`, `python3 -` or `py -`. Foreground only."},
+                "stdin": {"type": "string", "description": "Multiline source for foreground `python -`, `python3 -` or `py -`. Optional `-B` before the final dash."},
                 "expect_exit": {"type": "string", "description": "Predicted exit code: \"0\", another code, \"nonzero\" or \"any\"."},
                 "expect_has": {"type": "string", "description": "Text or /regex/ the output will contain."},
                 "expect_lacks": {"type": "string", "description": "Text or /regex/ it will not contain."},
@@ -280,7 +280,7 @@ fn classic_tools(ask: bool) -> Value {
             SHELL_DESCRIPTION,
             json!({
                 "cmd": {"type": "string"},
-                "stdin": {"type": "string", "description": "Multiline Python source for `python -`, `python3 -` or `py -`. Foreground only."},
+                "stdin": {"type": "string", "description": "Multiline source for foreground `python -`, `python3 -` or `py -`. Optional `-B` before the final dash."},
                 "timeout": {"type": "integer", "description": "Seconds before the command is moved to the background (default 120)."},
                 "background": {"type": "boolean", "description": "Start a long-running process and return at once with a job id."}
             }),

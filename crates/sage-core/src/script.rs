@@ -71,6 +71,7 @@ pub struct ScriptResult {
     /// Identity of each step that failed, for stall detection.
     pub failed_steps: Vec<u64>,
     pub edited: Vec<String>,
+    empty_test_epoch: Option<u64>,
 }
 
 pub struct Runner<'a> {
@@ -910,6 +911,9 @@ impl Runner<'_> {
                     .completed
                     .as_ref()
                     .is_some_and(|r| watches::ran_no_tests(&r.text));
+            if meta.ok && empty_test_run {
+                res.empty_test_epoch = Some(self.sess.evidence.epoch);
+            }
             // Evidence is a prediction of success that came true, made about something that can fail.
             let verified = meta.held_explicit
                 && meta.ok
@@ -952,8 +956,7 @@ impl Runner<'_> {
                     });
                 }
                 res.footer.extend(seen.notice);
-                if self.sess.watches.all_pass_at(self.sess.evidence.epoch) {
-                    let names = self.sess.watches.names();
+                if let Some(names) = self.sess.watches.evidence_at(self.sess.evidence.epoch) {
                     self.sess.evidence.passed(format!("watch {names}"));
                     if self
                         .sess
@@ -1004,8 +1007,7 @@ impl Runner<'_> {
             .retain(|w| !(w.auto && w.cmd == cmd && w.cwd == cwd));
         let idx = self.sess.watches.set(&name, cmd, cwd, expect);
         let report = watches::run_one(self.sess, idx, self.cancel).await;
-        if self.sess.watches.all_pass_at(self.sess.evidence.epoch) {
-            let names = self.sess.watches.names();
+        if let Some(names) = self.sess.watches.evidence_at(self.sess.evidence.epoch) {
             self.sess.evidence.passed(format!("watch {names}"));
             self.sess.evidence.passed_beyond_watch();
         }
@@ -1216,10 +1218,16 @@ impl Runner<'_> {
             });
             return StepOutput::ok("[done] accepted without verification");
         }
-        let text = format!(
-            "[gate] finish refused: nothing has been checked since {}. Run a check (shell with expect_exit / expect_has) and call finish right after it in the same reply. If no check is possible, call finish again with `unverified` set to the reason.",
-            ev.last_change
-        );
+        let text = if res.empty_test_epoch == Some(ev.epoch)
+            || self.sess.watches.has_empty_suite_at(ev.epoch)
+        {
+            "[gate] The test command ran 0 tests. Check the expected result by calling the changed code in a test or a small example. Set `expect_exit` to `0` and chain `finish` after the check. If no check is possible, set `unverified` to the reason.".into()
+        } else {
+            format!(
+                "[gate] finish refused: nothing has been checked since {}. Run a check (shell with expect_exit / expect_has) and call finish right after it in the same reply. If no check is possible, call finish again with `unverified` set to the reason.",
+                ev.last_change
+            )
+        };
         StepOutput {
             status: StepStatus::Surprise,
             violations: vec!["no check has passed since the last change".into()],
