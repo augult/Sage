@@ -47,6 +47,8 @@ pub struct Watch {
     pub expect: Option<Expect>,
     pub state: WatchState,
     digest: u64,
+    /// The command succeeded without executing a test case.
+    empty_suite: bool,
     /// Workspace epoch this watch last ran against.
     pub epoch: u64,
     /// The epoch immediately after this command was last attempted. A command that mutates the
@@ -102,6 +104,7 @@ impl Watches {
                 expect: s.expect,
                 state: WatchState::Unknown,
                 digest: 0,
+                empty_suite: false,
                 epoch: 0,
                 attempted_at: None,
                 summary: String::new(),
@@ -156,6 +159,7 @@ impl Watches {
             expect,
             state: WatchState::Unknown,
             digest: 0,
+            empty_suite: false,
             epoch: 0,
             attempted_at: None,
             summary: String::new(),
@@ -187,6 +191,26 @@ impl Watches {
     /// Every watch passes and has seen the workspace as it is at `epoch`.
     pub fn all_pass_at(&self, epoch: u64) -> bool {
         self.all_pass() && self.items.iter().all(|w| w.epoch == epoch)
+    }
+
+    pub(crate) fn evidence_at(&self, epoch: u64) -> Option<String> {
+        if !self.all_pass_at(epoch) {
+            return None;
+        }
+        let names = self
+            .items
+            .iter()
+            .filter(|w| !w.empty_suite)
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        (!names.is_empty()).then_some(names)
+    }
+
+    pub(crate) fn has_empty_suite_at(&self, epoch: u64) -> bool {
+        self.items
+            .iter()
+            .any(|w| w.state == WatchState::Pass && w.empty_suite && w.epoch == epoch)
     }
 
     pub fn names(&self) -> String {
@@ -315,10 +339,14 @@ fn settle(
     let w = sess.watches.items[idx].clone();
     let lines = squeeze(text);
     let new_digest = digest(text);
+    let empty_suite = state == WatchState::Pass && test_like(&w.cmd) && ran_no_tests(text);
     let change = match (w.state, state) {
         (WatchState::Unknown, _) => WatchChange::New,
         (a, b) if a != b => WatchChange::Flip,
         (WatchState::Fail, WatchState::Fail) if w.digest != new_digest => WatchChange::Changed,
+        (WatchState::Pass, WatchState::Pass) if w.empty_suite != empty_suite => {
+            WatchChange::Changed
+        }
         _ => WatchChange::Same,
     };
     let last = tail(&lines, 1)
@@ -359,8 +387,16 @@ fn settle(
 
     let name = &w.name;
     let detail = match (state, change) {
+        (WatchState::Pass, change) if empty_suite && change != WatchChange::Same => {
+            format!(
+                "watch {name}: command succeeded and ran 0 tests. Exercise an example through the public entry point and check the result against the task or docs."
+            )
+        }
         (WatchState::Pass, WatchChange::New) => format!("watch {name}: PASS · {last}"),
         (WatchState::Pass, WatchChange::Flip) => format!("watch {name}: FAIL → PASS · {last}"),
+        (WatchState::Pass, WatchChange::Changed) => {
+            format!("watch {name}: tests now ran and passed · {last}")
+        }
         (WatchState::Pass, _) => String::new(),
         (WatchState::Fail, WatchChange::New) => {
             format!("watch {name}: FAIL ({why}){}", excerpt(sess))
@@ -382,6 +418,7 @@ fn settle(
     let item = &mut sess.watches.items[idx];
     item.state = state;
     item.digest = new_digest;
+    item.empty_suite = empty_suite;
     item.summary = last;
     WatchReport {
         name: w.name,
@@ -419,8 +456,9 @@ pub async fn run_stale(
     if reports.is_empty() {
         return (Vec::new(), String::new());
     }
-    if !cancel.is_cancelled() && sess.watches.all_pass_at(sess.evidence.epoch) {
-        let names = sess.watches.names();
+    if !cancel.is_cancelled()
+        && let Some(names) = sess.watches.evidence_at(sess.evidence.epoch)
+    {
         sess.evidence.passed(format!("watch {names}"));
         if sess.touched.iter().any(|p| crate::state::is_test_path(p)) {
             sess.evidence.passed_beyond_watch();
@@ -431,18 +469,17 @@ pub async fn run_stale(
         .filter(|r| !r.detail.is_empty())
         .map(|r| r.detail.clone())
         .collect();
-    let mut quiet: Vec<&str> = reports
-        .iter()
-        .filter(|r| {
-            r.detail.is_empty()
-                && sess
-                    .watches
-                    .items
-                    .iter()
-                    .any(|w| w.name == r.name && w.epoch == sess.evidence.epoch)
-        })
-        .map(|r| r.name.as_str())
-        .collect();
+    let mut quiet: Vec<&str> =
+        reports
+            .iter()
+            .filter(|r| {
+                r.detail.is_empty()
+                    && sess.watches.items.iter().any(|w| {
+                        w.name == r.name && w.epoch == sess.evidence.epoch && !w.empty_suite
+                    })
+            })
+            .map(|r| r.name.as_str())
+            .collect();
     // A watch that ran twice in the round is named once.
     let mut named = std::collections::HashSet::new();
     quiet.retain(|name| named.insert(*name));
@@ -510,17 +547,11 @@ pub(crate) fn observe_with_promotion(
         }
     }
 
-    // A test runner that matched 0 tests proves nothing and must not become a passing watch.
-    if epoch == observed_epoch
-        && same.is_empty()
-        && sess.features.auto_watch
-        && run.code == Some(0)
-        && test_like(cmd)
-        && ran_no_tests(&run.text)
-    {
+    // Surface this even for an existing watch whose empty result did not change.
+    if run.code == Some(0) && test_like(cmd) && ran_no_tests(&run.text) {
         let shown = one_line(cmd, 80);
         out.notice = Some(format!(
-            "`{shown}` ran 0 tests. Add and run a small check through the public entry point using an example or edge case from the task. Checking the source text cannot verify its behavior."
+            "`{shown}` ran 0 tests. Run a small check that calls the changed code using an example or edge case from the task."
         ));
         return out;
     }
@@ -584,27 +615,23 @@ pub(crate) fn observe_with_promotion(
 
 /// True when a test runner's output shows that zero test cases were executed.
 pub fn ran_no_tests(text: &str) -> bool {
-    if text.contains("Ran 0 tests in")
-        || text.contains("collected 0 items")
-        || text.contains("# tests 0\n")
-        || text.contains("ℹ tests 0\n")
-    {
-        return true;
+    static COUNTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*(?:(?:running|Ran|collected) +([0-9]+) (?:tests?|items?)\b|(?:#|ℹ) tests ([0-9]+)[ \t\r]*$)").unwrap()
+    });
+    let mut saw_zero = false;
+    for captures in COUNTS.captures_iter(text) {
+        let count = captures.get(1).or_else(|| captures.get(2)).unwrap();
+        if count.as_str().bytes().any(|b| b != b'0') {
+            return false;
+        }
+        saw_zero = true;
     }
-    if (text.contains("[no test files]") || text.contains("testing: warning: no tests to run"))
-        && !text
-            .lines()
-            .any(|l| l.starts_with("ok  \t") || l.starts_with("FAIL\t"))
-    {
-        return true;
-    }
-    text.contains("running 0 tests")
-        && !text.lines().any(|l| {
-            let t = l.trim();
-            t.starts_with("running ")
-                && !t.starts_with("running 0 tests")
-                && (t.ends_with(" test") || t.ends_with(" tests"))
-        })
+    saw_zero
+        || ((text.contains("[no test files]")
+            || text.contains("testing: warning: no tests to run"))
+            && !text
+                .lines()
+                .any(|l| l.starts_with("ok  \t") || l.starts_with("FAIL\t")))
 }
 
 /// True when `new` is `old` with more arguments: the same run restricted to a part.
@@ -680,8 +707,8 @@ pub async fn preflight(
         sess.watches.remove(AUTO_NAME);
         return None;
     }
-    if sess.watches.all_pass_at(sess.evidence.epoch) {
-        sess.evidence.passed(format!("watch {AUTO_NAME}"));
+    if let Some(names) = sess.watches.evidence_at(sess.evidence.epoch) {
+        sess.evidence.passed(format!("watch {names}"));
     }
     Some(report)
 }
@@ -849,6 +876,47 @@ pub fn test_like(cmd: &str) -> bool {
         // A script run directly: `./run_tests.sh`, `bin/test`.
         _ => first.contains(['/', std::path::MAIN_SEPARATOR]) && test_name(first),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_watched_command_that_runs_zero_tests_cannot_certify_the_edit() {
+    use crate::state::{Features, test_session};
+
+    let mut sess = test_session("watch-empty-suite", Features::sage());
+    let epoch = sess.evidence.epoch;
+    let cwd = sess.ws.cwd.clone();
+    sess.watches.set("tests", "cargo test", cwd.clone(), None);
+    let empty = Completed {
+        code: Some(0),
+        cwd,
+        output_complete: true,
+        text: "running 0 tests\ntest result: ok. 0 passed; 0 failed".into(),
+        ..Default::default()
+    };
+    let seen = observe(&mut sess, "cargo test", &empty, epoch);
+    assert!(seen.reports[0].detail.contains("ran 0 tests"));
+    assert!(sess.watches.all_pass_at(epoch));
+    assert_eq!(sess.watches.evidence_at(epoch), None);
+    assert!(sess.watches.has_empty_suite_at(epoch));
+    assert!(!sess.watches.has_empty_suite_at(epoch + 1));
+
+    let repeated = observe(&mut sess, "cargo test", &empty, epoch);
+    assert!(repeated.reports.is_empty());
+    assert!(repeated.notice.unwrap().contains("ran 0 tests"));
+
+    let with_tests = Completed {
+        text: format!("{}\n\nrunning 1 test\ntest basics ... ok", empty.text),
+        ..empty
+    };
+    let seen = observe(&mut sess, "cargo test", &with_tests, epoch);
+    assert_eq!(seen.reports[0].change, WatchChange::Changed);
+    assert_eq!(sess.watches.evidence_at(epoch).as_deref(), Some("tests"));
+    assert!(!sess.watches.has_empty_suite_at(epoch));
+    assert!(!ran_no_tests(
+        "Ran 0 tests in 0.000s\nRan 2 tests in 0.004s"
+    ));
+    assert!(ran_no_tests("# tests 0\r\n"));
 }
 
 #[cfg(test)]
