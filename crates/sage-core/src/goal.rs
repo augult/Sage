@@ -20,7 +20,6 @@ pub const MAX_CHECKS: u32 = 3;
 /// has to fit in this too.
 pub const MAX_TOKENS: u32 = 1_200;
 
-const MAX_GOAL_CHARS: usize = 2_000;
 const MAX_SUMMARY_CHARS: usize = 4_000;
 const MAX_REASON_CHARS: usize = 800;
 
@@ -201,7 +200,7 @@ pub fn messages(m: &Material) -> Vec<Message> {
     let changes = m.changes.unwrap_or("none recorded");
     let user = format!(
         "<goal>\n{}\n</goal>\n<worker_summary>\n{}\n</worker_summary>\n<verification>\n{}\nWatches:\n{}\n</verification>\n<changes>\n{changes}\n</changes>",
-        truncate_chars(m.goal.trim(), MAX_GOAL_CHARS),
+        m.goal.trim(),
         truncate_chars(m.summary.trim(), MAX_SUMMARY_CHARS),
         m.evidence,
         watch_lines(m.watches, m.epoch),
@@ -211,35 +210,43 @@ pub fn messages(m: &Material) -> Vec<Message> {
 
 /// What a check came back with.
 pub struct Answer {
-    /// `None` when the answer did not start with `MET` or `NOT MET`.
+    /// No verdict if the answer was incomplete or did not start with MET or NOT MET.
     pub verdict: Option<Verdict>,
     pub usage: Usage,
+    pub usage_reported: bool,
     pub retries: u32,
 }
 
 /// Makes the request: no tools, the least thinking the provider allows, a small output cap.
 pub(crate) async fn ask(
     provider: &Provider,
-    m: &Material<'_>,
+    messages: &[Message],
+    wire: &str,
     cancel: &CancellationToken,
     on_delta: crate::provider::DeltaSink<'_>,
     max_attempts: Option<u32>,
 ) -> Result<Answer, ProviderError> {
-    let messages = messages(m);
     let tools = json!([]);
     let request = ChatRequest {
-        messages: &messages,
+        messages,
         tools: &tools,
         effort: Effort::Off,
         max_tokens: MAX_TOKENS,
         reasoning_cap: 0,
     };
     let reply = provider
-        .chat_with(request, on_delta, cancel, None, max_attempts)
+        .chat_with(request, on_delta, cancel, Some(wire), max_attempts)
         .await?;
     Ok(Answer {
-        verdict: parse_verdict(&reply.content),
+        // An answer cut off in the middle may only look like a verdict. Keep
+        // its billed usage, but do not let an incomplete reply latch the goal.
+        verdict: if reply.calls.is_empty() && matches!(reply.finish.as_str(), "" | "stop") {
+            parse_verdict(&reply.content)
+        } else {
+            None
+        },
         usage: reply.usage,
+        usage_reported: reply.usage_reported,
         retries: reply.retries,
     })
 }

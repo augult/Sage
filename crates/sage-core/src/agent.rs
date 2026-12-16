@@ -226,7 +226,7 @@ const WRAP_UP_NOTE: &str = "Your next reply is the last one this run allows. Act
 #[derive(Default)]
 struct Streamed {
     attempts: std::sync::atomic::AtomicU32,
-    /// Bytes of reasoning and of text the attempt in progress has streamed.
+    /// Bytes of reasoning and of text (including tool arguments) the current attempt streamed.
     reasoning: AtomicU64,
     content: AtomicU64,
     /// The same of attempts that streamed something and then failed, and how many there were.
@@ -243,6 +243,14 @@ impl Streamed {
             &self.content
         };
         counter.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Count started attempts, even if the last one failed. A cancelled backoff
+    /// does not count as a retry until the next request actually starts.
+    fn book_attempts(&self, stats: &mut Stats) {
+        let attempts = self.attempts.load(Ordering::Relaxed);
+        stats.requests += attempts;
+        stats.retries += attempts.saturating_sub(1);
     }
 
     /// The attempt in progress is over without a report: what it streamed is lost.
@@ -575,7 +583,7 @@ impl Agent {
                 output: reasoning + content,
                 reasoning,
             },
-            0,
+            false,
         );
     }
 
@@ -685,14 +693,23 @@ impl Agent {
             // Known from the start, the budget is something to plan with; heard of at half-time, it
             // is only a reason to hurry.
             if features.scripts && !self.cfg.interactive {
+                let replies = self
+                    .cfg
+                    .max_turns
+                    .min(self.remaining_requests().unwrap_or(u32::MAX));
+                let unit = if replies == 1 { "reply" } else { "replies" };
                 let time = self
                     .cfg
                     .time_budget
-                    .map(|b| format!(" and {} minutes", (b.as_secs() / 60).max(1)))
+                    .map(|b| match b.as_secs() {
+                        1 => " and 1 second".into(),
+                        60 => " and 1 minute".into(),
+                        s if s.is_multiple_of(60) => format!(" and {} minutes", s / 60),
+                        s => format!(" and {s} seconds"),
+                    })
                     .unwrap_or_default();
                 parts.push(format!(
-                    "Budget: {} replies{time}. It counts replies, not tool calls: read everything you need in one reply, and send the edits, their check and `finish` together.",
-                    self.cfg.max_turns
+                    "Budget: {replies} {unit}{time}. It counts replies, not tool calls: read everything you need in one reply, and send the edits, their check and `finish` together."
                 ));
             }
         } else {
@@ -928,6 +945,7 @@ impl Agent {
                         text,
                     })
                 }
+                Delta::ToolBytes(n) => tally.seen(false, n),
                 Delta::Retry {
                     attempt,
                     wait_ms,
@@ -952,7 +970,7 @@ impl Agent {
             };
             let model_ms = asked.elapsed().as_millis() as u64;
             self.stats.model_ms += model_ms;
-            self.stats.requests += streamed.attempts.load(Ordering::Relaxed);
+            streamed.book_attempts(&mut self.stats);
             let Some(reply) = reply else {
                 self.book_unreported(&streamed, true, estimate);
                 break self.out_of_budget("time budget");
@@ -1024,20 +1042,8 @@ impl Agent {
             // and has to be in before anything of the reply runs.
             self.settle_baseline().await;
 
-            self.stats.retries += resp.retries;
-            self.stats.prompt_tokens += resp.usage.prompt;
-            self.stats.cached_tokens += resp.usage.cached;
-            self.stats.output_tokens += resp.usage.output;
-            self.stats.reasoning_tokens += resp.usage.reasoning;
+            let cost = self.count_usage(resp.usage, resp.usage_reported);
             self.stats.context_tokens = resp.usage.prompt;
-            let cost = self
-                .sess
-                .prices
-                .map(|p| p.cost(&resp.usage) * peak_multiplier(&self.cfg.model, now_ms() / 1000));
-            if let Some(c) = cost {
-                self.stats.cost += c;
-                self.stats.priced = true;
-            }
 
             if self.cfg.interactive && repair::leaked_function(&resp.content) {
                 break Outcome {
@@ -1398,6 +1404,10 @@ impl Agent {
         if let Some(message) = self.contract_check(&mut outcome, landing) {
             return Ending::Carry(message);
         }
+        // A terminal contract violation cannot be overturned by a second, paid opinion.
+        if outcome.status == FinishStatus::Incomplete {
+            return Ending::End(outcome);
+        }
         if let Some(message) = self.goal_check(&mut outcome, landing, checks, cancel).await {
             return Ending::Carry(message);
         }
@@ -1453,7 +1463,7 @@ impl Agent {
     /// The goal's check, while the session has a goal that is not met: one request to the same
     /// model with a fresh context (see `goal`). Returns the message to send the model back with
     /// when the goal is not met and another reply can follow; otherwise says how it went on the
-    /// outcome. A check that cannot be made never fails the run.
+    /// outcome. A missing or unreadable check leaves the run incomplete.
     async fn goal_check(
         &mut self,
         outcome: &mut Outcome,
@@ -1473,30 +1483,54 @@ impl Agent {
                 .push_str("; goal could not be checked: the model request limit was reached");
             return None;
         }
-        checks.goal += 1;
-        self.stats.goal_checks += 1;
+        // Keep the files that the judge is about to see on record, even on a
+        // read-only turn where no command has taken a fingerprint yet.
+        self.sess
+            .evidence
+            .before_command(&self.sess.ws, self.sess.deadline)
+            .await;
         let changes = tokio::select! {
             report = changes::changes(&self.sess) => report,
             _ = until(self.sess.deadline) => None,
         };
-        let evidence = if self.cfg.features.gate {
-            self.evidence_text()
-        } else {
-            "not tracked in classic mode".to_string()
-        };
-        // The check is a request of its own, outside the conversation: keys are taken out here.
-        let secrets = &self.sess.secrets;
-        let summary = crate::util::redact(&outcome.summary, secrets).into_owned();
-        let changes = changes.map(|c| crate::util::redact(&c, secrets).into_owned());
-        let goal_text = crate::util::redact(&text, secrets).into_owned();
-        let material = goal::Material {
-            goal: &goal_text,
+        // Include limitations explicitly reported at finish. Prepare and redact
+        // the whole check once, including watch lines, before sizing or sending it.
+        // Redact the summary before shortening it, in case the cutoff crosses a key.
+        let summary = crate::util::redact(&outcome.summary, &self.sess.secrets);
+        let mut messages = goal::messages(&goal::Material {
+            goal: &text,
             summary: &summary,
-            evidence: &evidence,
+            evidence: if self.cfg.features.gate {
+                &outcome.evidence
+            } else {
+                "not tracked in classic mode"
+            },
             watches: &self.sess.watches,
             changes: changes.as_deref(),
             epoch: self.sess.evidence.epoch,
-        };
+        });
+        for message in &mut messages {
+            if let std::borrow::Cow::Owned(clean) =
+                crate::util::redact(&message.content, &self.sess.secrets)
+            {
+                message.content = clean;
+            }
+        }
+        // Never ask for a verdict on just the first part of the user's goal.
+        let wire = self.provider.wire_messages(&messages);
+        let prompt = crate::text::est_tokens(&wire);
+        if prompt > self.cfg.context_limit {
+            let why = "the full goal and evidence exceed the context budget";
+            self.sink.emit(goal_event(GoalState::Unchecked, text, why));
+            outcome.status = FinishStatus::Incomplete;
+            outcome.verified = false;
+            outcome
+                .evidence
+                .push_str(&format!("; goal could not be checked: {why}"));
+            return None;
+        }
+        checks.goal += 1;
+        self.stats.goal_checks += 1;
         let asked = Instant::now();
         // Not past the time budget, as no reply of the run is.
         let streamed = Streamed::default();
@@ -1506,19 +1540,18 @@ impl Agent {
             }
             Delta::Reasoning(text) => streamed.seen(true, text.len()),
             Delta::Content(text) => streamed.seen(false, text.len()),
+            Delta::ToolBytes(n) => streamed.seen(false, n),
             Delta::Retry { .. } => streamed.retried(),
         };
-        let prompt =
-            crate::text::est_tokens(&self.provider.wire_messages(&goal::messages(&material)));
         let answer = tokio::select! {
             biased;
             _ = until(self.sess.deadline) => Err("the time budget ran out before it was answered"),
-            answer = goal::ask(&self.provider, &material, cancel, &mut on_delta, max_attempts) => Ok(answer),
+            answer = goal::ask(&self.provider, &messages, &wire, cancel, &mut on_delta, max_attempts) => Ok(answer),
         };
-        self.stats.requests += streamed.attempts.load(Ordering::Relaxed);
+        streamed.book_attempts(&mut self.stats);
         self.book_unreported(&streamed, !matches!(&answer, Ok(Ok(_))), (prompt, 0));
         self.stats.model_ms += asked.elapsed().as_millis() as u64;
-        let verdict = match answer {
+        let mut verdict = match answer {
             Err(late) => Err(late.to_string()),
             Ok(answer) => match answer {
                 Err(ProviderError::Cancelled) => {
@@ -1532,13 +1565,32 @@ impl Agent {
                 }
                 Err(e) => Err(e.to_string()),
                 Ok(answer) => {
-                    self.count_usage(answer.usage, answer.retries);
+                    self.count_usage(answer.usage, answer.usage_reported);
                     answer
                         .verdict
-                        .ok_or_else(|| "its answer did not start with MET or NOT MET".to_string())
+                        .ok_or_else(|| "its answer was cut off, contained a tool call, or did not start with MET or NOT MET".to_string())
                 }
             },
         };
+        // The model can take seconds or minutes to answer. Its verdict is
+        // not evidence about edits that arrived while it was deciding.
+        if matches!(verdict, Ok(Verdict::Met(_))) {
+            let changed = self
+                .sess
+                .evidence
+                .after_command(
+                    &self.sess.ws,
+                    "a change during goal review",
+                    self.sess.deadline,
+                )
+                .await;
+            if changed || !self.sess.evidence.workspace_visible() {
+                outcome.evidence = self.evidence_text();
+                verdict = Err(
+                    "the workspace changed or could not be checked during goal review".to_string(),
+                );
+            }
+        }
         let note = match verdict {
             Ok(Verdict::Met(reasons)) => {
                 if let Some(goal) = self.goal.as_mut() {
@@ -1573,18 +1625,21 @@ impl Agent {
         None
     }
 
-    /// Books tokens and their cost for a request that is no ordinary turn: a goal check, or a
-    /// reply cut off before the provider reported its usage.
-    fn count_usage(&mut self, usage: Usage, retries: u32) {
-        self.stats.retries += retries;
+    /// One accounting path for ordinary replies, goal checks and interrupted attempts.
+    fn count_usage(&mut self, usage: Usage, reported: bool) -> Option<f64> {
+        self.stats.estimated_usage |= !reported;
         self.stats.prompt_tokens += usage.prompt;
         self.stats.cached_tokens += usage.cached;
         self.stats.output_tokens += usage.output;
         self.stats.reasoning_tokens += usage.reasoning;
-        if let Some(p) = self.sess.prices {
-            self.stats.cost += p.cost(&usage) * peak_multiplier(&self.cfg.model, now_ms() / 1000);
-            self.stats.priced = true;
-        }
+        let Some(p) = self.sess.prices else {
+            self.stats.unpriced_usage = true;
+            return None;
+        };
+        let cost = p.cost(&usage) * peak_multiplier(&self.cfg.model, now_ms() / 1000);
+        self.stats.cost += cost;
+        self.stats.priced = true;
+        Some(cost)
     }
 }
 

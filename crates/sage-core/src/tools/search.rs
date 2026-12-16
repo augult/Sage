@@ -1,9 +1,10 @@
 //! The `search` tool: ripgrep's engine in-process, with results that are directly editable.
 
 use super::{StepOutput, str_arg, u64_arg};
-use crate::anchors::push_anchored;
+use crate::anchors::{anchor, push_anchored};
 use crate::state::Session;
 use crate::workspace::Workspace;
+use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
@@ -18,6 +19,7 @@ const MAX_PER_FILE: usize = 20;
 const MAX_COUNTED: usize = 5_000;
 const MAX_LISTED_FILES: usize = 200;
 const TIME_BUDGET: Duration = Duration::from_secs(8);
+const MAX_CONTEXT: usize = 6;
 const MAX_COLS: usize = 240;
 
 /// The parts of a comma-separated glob list. A comma inside braces belongs to its glob: `*.{rs,toml}`.
@@ -66,6 +68,15 @@ struct FileHits {
     partial: bool,
 }
 
+impl FileHits {
+    fn match_lines(&self) -> Vec<usize> {
+        self.lines
+            .iter()
+            .filter_map(|(n, hit, _)| hit.then_some(*n))
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Scan {
     hits: Vec<FileHits>,
@@ -103,7 +114,8 @@ impl Read for BoundedReader<'_> {
     }
 }
 
-struct FileSink {
+struct FileSink<'a> {
+    matcher: &'a RegexMatcher,
     lines: Vec<(usize, bool, String)>,
     shown: usize,
     count: usize,
@@ -115,12 +127,33 @@ struct FileSink {
     partial: bool,
 }
 
-impl FileSink {
+impl FileSink<'_> {
     fn save(&mut self, line: usize, matched: bool, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         let text = text.trim_end_matches(['\n', '\r']);
         let mut rendered = String::new();
-        if self.anchors {
+        // A hit past the initial preview must still be visible. The anchor
+        // belongs to the whole original line, not the excerpt around the hit.
+        if matched
+            && text.len() > MAX_COLS
+            && let Some((edge, _)) = text.char_indices().nth(MAX_COLS)
+            && let Ok(Some(hit)) = self.matcher.find(text.as_bytes())
+            && hit.end() > edge
+            && let Some((start, _)) = text[..text.floor_char_boundary(hit.start())]
+                .char_indices()
+                .rev()
+                .nth(MAX_COLS / 4 - 1)
+            && start != 0
+        {
+            let prefix = if self.anchors {
+                format!("{}|", anchor(line, text))
+            } else {
+                format!("{line}: ")
+            };
+            let skipped = text[..start].chars().count();
+            let window = crate::util::truncate_chars(&text[start..], MAX_COLS);
+            rendered = format!("{prefix}…[{skipped} chars before] {window}\n");
+        } else if self.anchors {
             push_anchored(&mut rendered, "", line, text, MAX_COLS);
         } else {
             rendered = format!("{line}: {}\n", crate::util::truncate_chars(text, MAX_COLS));
@@ -129,7 +162,7 @@ impl FileSink {
     }
 }
 
-impl Sink for FileSink {
+impl Sink for FileSink<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> io::Result<bool> {
@@ -201,6 +234,7 @@ fn scan(
         }
         let room = cap - scan.shown;
         let mut sink = FileSink {
+            matcher,
             lines: Vec::new(),
             shown: 0,
             count: 0,
@@ -232,9 +266,49 @@ fn scan(
     scan
 }
 
+/// Bound optional context, not matches. Reserve one read's worth per side,
+/// nearest lines first across all files. Count an overlapping line only once.
+fn fit_neighbors(files: &mut [FileHits], requested: usize, mut bytes: usize) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    let mut costs = [0usize; MAX_CONTEXT + 1];
+    for file in files.iter() {
+        let hits = file.match_lines();
+        for (line, matched, text) in &file.lines {
+            if *matched {
+                continue;
+            }
+            if let Some(distance) = hits.iter().map(|n| line.abs_diff(*n)).min()
+                && distance <= requested
+            {
+                costs[distance] += text.len() + 2;
+            }
+        }
+    }
+    let mut radius = 0;
+    for cost in costs.iter().skip(1).take(requested) {
+        if *cost > bytes {
+            break;
+        }
+        bytes -= *cost;
+        radius += 1;
+    }
+    if radius < requested {
+        for file in files {
+            let hits = file.match_lines();
+            file.lines.retain(|(n, matched, _)| {
+                *matched || hits.iter().any(|m| n.abs_diff(*m) <= radius)
+            });
+        }
+    }
+    radius
+}
+
 struct Scope {
     ws: Workspace,
     cap: usize,
+    context_bytes: usize,
     anchors: bool,
     /// The file that holds the API keys, as it really is, where it exists: never searched.
     keys: Option<PathBuf>,
@@ -245,6 +319,7 @@ impl Scope {
         Self {
             ws: sess.ws.clone(),
             cap: sess.limits.search_matches,
+            context_bytes: sess.limits.read_chars.saturating_mul(2),
             anchors: sess.features.anchors,
             keys: crate::util::canonical(crate::config::data_dir().join("config.json")).ok(),
         }
@@ -358,7 +433,9 @@ fn search(scope: &Scope, args: &Value, budget: &SearchBudget) -> StepOutput {
             Err(e) => return StepOutput::error(format!("cannot search for {pattern:?}: {e}")),
         },
     };
-    let context = u64_arg(args, "context").unwrap_or(0).min(6) as usize;
+    let context = u64_arg(args, "context")
+        .unwrap_or(0)
+        .min(MAX_CONTEXT as u64) as usize;
     let mut found = scan(walk, &matcher, scope, context, budget);
     // Code pasted as a pattern is a valid regex that means something else: `divide(a, b)` is a
     // group, and matches no parenthesis. Before reporting that there is nothing, look for the text.
@@ -376,6 +453,7 @@ fn search(scope: &Scope, args: &Value, budget: &SearchBudget) -> StepOutput {
             found.partial |= retry.partial;
         }
     }
+    let radius = fit_neighbors(&mut found.hits, context, scope.context_bytes);
     let Scan {
         hits,
         shown,
@@ -403,6 +481,9 @@ fn search(scope: &Scope, args: &Value, budget: &SearchBudget) -> StepOutput {
     }
 
     let mut out = String::new();
+    if radius < context {
+        out.push_str(&format!("[context reduced from {context} to {radius} lines per side; narrow the path or glob for more]\n"));
+    }
     for file in &hits {
         out.push_str(&ws.display(&file.path));
         out.push('\n');
@@ -556,6 +637,58 @@ mod tests {
             out.observation
         );
         assert_eq!(glob_parts("a.{x,y}, b ,,c"), ["a.{x,y}", "b", "c"]);
+    }
+
+    #[test]
+    fn late_matches_are_visible_with_the_original_line_anchor() {
+        let line = format!("{} alpha_target_85 {}", "界".repeat(340), "é".repeat(500));
+        for anchored in [false, true] {
+            let mut s = fixture(Features::sage());
+            s.features.anchors = anchored;
+            std::fs::write(s.ws.root.join("wide.txt"), &line).unwrap();
+            let out = run(&s, &json!({"pattern": "target_[0-9]+", "glob": "wide.txt"}));
+            let text = &out.observation;
+            assert!(text.contains("alpha_target_85"), "{text}");
+            assert!(text.chars().count() < 400);
+            if anchored {
+                assert!(text.contains(&format!("{}|", anchor(1, &line))));
+            } else {
+                assert!(text.contains("1: "));
+            }
+        }
+    }
+
+    #[test]
+    fn broad_searches_keep_matches_and_the_nearest_context_first() {
+        let mut s = fixture(Features::sage());
+        for i in 0..10 {
+            let text = (1..=13)
+                .map(|j| {
+                    format!(
+                        "{} {}\n",
+                        if j == 7 { "needle" } else { "extra" },
+                        "x".repeat(100)
+                    )
+                })
+                .collect::<String>();
+            std::fs::write(s.ws.root.join(format!("b{i}.txt")), text).unwrap();
+        }
+        let args = json!({"pattern":"needle","context":6,"glob":"*.txt"});
+        let normal = run(&s, &args).observation;
+        assert_eq!(normal.matches("extra").count(), 120);
+        s.limits.read_chars = 1500;
+        let reduced = run(&s, &args).observation;
+        assert_eq!(reduced.matches("needle").count(), 10);
+        assert!(reduced.contains("narrow"), "{reduced}");
+        assert_eq!(reduced.matches("extra").count(), 20);
+        for n in [6, 8] {
+            let expected = anchor(n, &format!("extra {}", "x".repeat(100)));
+            assert_eq!(reduced.matches(&format!("{expected}|extra")).count(), 10);
+        }
+        s.limits.read_chars = 0;
+        let just_hits = run(&s, &args).observation;
+        assert_eq!(just_hits.matches("needle").count(), 10);
+        assert_eq!(just_hits.matches("extra").count(), 0);
     }
 
     #[test]

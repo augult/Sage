@@ -406,14 +406,20 @@ pub(super) fn details(events: &[Event], width: usize, p: &Paint, verbose: bool) 
     }
     if let Some(s) = stats {
         let cost = if s.priced || s.cost > 0.0 {
-            format!(" · ${:.4}", s.cost)
+            let qualifier = if s.unpriced_usage { "partial " } else { "" };
+            format!(" · {qualifier}${:.4}", s.cost)
         } else {
             String::new()
+        };
+        let estimate = if s.estimated_usage {
+            " · includes estimates"
+        } else {
+            ""
         };
         push(
             "",
             &format!(
-                "Session · {} · {} · {} in ({} cached) · {} out{cost}",
+                "Session · {} · {} · {} in ({} cached) · {} out{cost}{estimate}",
                 fmt_duration(s.elapsed_ms),
                 count(s.turns as usize, "turn"),
                 k(s.prompt_tokens),

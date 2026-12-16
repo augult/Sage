@@ -1130,8 +1130,8 @@ impl Runner<'_> {
                         }
                     ),
                 ),
-                (None, _) if ev.fresh() => (true, ev.verified_by()),
                 (None, Some(reason)) => (false, format!("unverified: {reason}")),
+                (None, None) if ev.fresh() => (true, ev.verified_by()),
                 (None, None) => (
                     false,
                     format!(
@@ -1211,14 +1211,7 @@ impl Runner<'_> {
             };
         }
         let ev = &mut self.sess.evidence;
-        if ev.fresh() {
-            res.finished = Some(Finished {
-                summary,
-                verified: true,
-                evidence: ev.verified_by(),
-            });
-            return StepOutput::ok("[done] accepted");
-        }
+        // A passing spot check cannot erase an explicit limitation of the result.
         if let Some(reason) = unverified {
             res.finished = Some(Finished {
                 summary,
@@ -1226,6 +1219,14 @@ impl Runner<'_> {
                 evidence: format!("unverified: {reason}"),
             });
             return StepOutput::ok("[done] accepted without verification");
+        }
+        if ev.fresh() {
+            res.finished = Some(Finished {
+                summary,
+                verified: true,
+                evidence: ev.verified_by(),
+            });
+            return StepOutput::ok("[done] accepted");
         }
         // The gate asks for a check; it must not be able to trap a model that cannot produce one.
         ev.refusals += 1;
@@ -1751,6 +1752,36 @@ mod tests {
             statuses(&events),
             vec![StepStatus::Error, StepStatus::Skipped]
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_verification_limits_are_preserved_even_if_a_spot_check_passed() {
+        for landing in [false, true] {
+            for edited in [false, true] {
+                let mut s = test_session("script-explicit-limits", Features::sage());
+                let mut calls = Vec::new();
+                if edited {
+                    calls.push(("write", json!({"path":"n.txt","content":"new\n"})));
+                    calls.push((
+                        "shell",
+                        json!({"cmd":"grep -qx new n.txt","expect_exit":"0"}),
+                    ));
+                }
+                calls.push((
+                    "finish",
+                    json!({"summary":"done", "unverified":"Cannot reach integration"}),
+                ));
+                let (res, _, _) = run_as(&mut s, &calls, landing).await;
+                let done = res.finished.unwrap();
+                assert!(!done.verified);
+                assert!(
+                    done.evidence
+                        .contains("unverified: Cannot reach integration"),
+                    "{}",
+                    done.evidence
+                );
+            }
+        }
     }
 
     #[tokio::test]

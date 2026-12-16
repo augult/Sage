@@ -554,9 +554,11 @@ impl OpenAiProvider {
             }
             buf.drain(..start);
         }
-        if !buf.is_empty() {
-            ended |= acc.feed_line(&buf, on_delta)?;
+        // A break on [DONE] leaves that chunk in buf, including lines already consumed.
+        if !ended && !buf.is_empty() {
+            ended = acc.feed_line(&buf, on_delta)?;
         }
+        acc.flush_event(on_delta)?;
         // Seen live: a gateway that closes a stream in the middle of the thought, with no error.
         // What came by then is no answer: it is asked for again, like a connection that dropped.
         if !ended && acc.broke_off() {
@@ -665,6 +667,8 @@ pub(crate) struct Accum {
     fallback_prompt: u64,
     finish: String,
     saw_event: bool,
+    /// An incomplete JSON object may continue in another data line of this SSE event.
+    pending_event: String,
     raw: String,
     unchecked: usize,
     /// Characters of reasoning allowed before anything else has come; 0 stands for `REASONING_CAP`.
@@ -683,15 +687,31 @@ impl Accum {
         self.saw_event && self.finish.is_empty()
     }
 
+    fn flush_event(&mut self, on_delta: DeltaSink<'_>) -> Result<(), ProviderError> {
+        if self.pending_event.is_empty() {
+            return Ok(());
+        }
+        let v = serde_json::from_str(&self.pending_event)
+            .map_err(|_| ProviderError::Protocol("invalid JSON in streamed event".into()))?;
+        self.pending_event.clear();
+        self.saw_event = true;
+        self.apply_chunk(&v, on_delta)
+    }
+
     /// Feeds one line of the response body. Returns true once the stream signalled completion.
     pub(crate) fn feed_line(
         &mut self,
         line: &[u8],
         on_delta: DeltaSink<'_>,
     ) -> Result<bool, ProviderError> {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with(':') {
+        let line = std::str::from_utf8(line)
+            .map_err(|_| ProviderError::Protocol("invalid UTF-8 in provider response".into()))?
+            .trim_end_matches('\r');
+        if line.is_empty() {
+            self.flush_event(on_delta)?;
+            return Ok(false);
+        }
+        if line.starts_with(':') {
             return Ok(false);
         }
         let Some(payload) = line.strip_prefix("data:") else {
@@ -709,11 +729,30 @@ impl Accum {
         };
         let payload = payload.trim();
         if payload == "[DONE]" {
+            self.flush_event(on_delta)?;
             return Ok(true);
         }
+        if !self.pending_event.is_empty() {
+            self.pending_event.push('\n');
+            self.pending_event.push_str(payload);
+            return Ok(false);
+        }
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        // A missing event can turn two tool-argument fragments into a different
+        // valid call. Discard the whole attempt, not just the damaged event.
         let v: Value = match serde_json::from_str(payload) {
             Ok(v) => v,
-            Err(_) => return Ok(false),
+            Err(e) if e.is_eof() => {
+                self.pending_event.push_str(payload);
+                return Ok(false);
+            }
+            Err(_) => {
+                return Err(ProviderError::Protocol(
+                    "invalid JSON in streamed event".into(),
+                ));
+            }
         };
         self.saw_event = true;
         self.apply_chunk(&v, on_delta)?;
@@ -824,7 +863,10 @@ impl Accum {
                 if !name.is_empty() && call.name != name {
                     call.name.push_str(name);
                 }
-                call.arguments.push_str(&args);
+                if !args.is_empty() {
+                    on_delta(Delta::ToolBytes(args.len()));
+                    call.arguments.push_str(&args);
+                }
                 if let Some(extra) = tc.get("extra_content").filter(|extra| !extra.is_null()) {
                     call.extra = Some(extra.clone());
                 }
@@ -936,14 +978,56 @@ mod tests {
         let mut sink = |d: Delta| match d {
             Delta::Reasoning(t) => seen.push(format!("r:{t}")),
             Delta::Content(t) => seen.push(format!("c:{t}")),
-            Delta::Attempt | Delta::Retry { .. } => {}
+            Delta::Attempt | Delta::Retry { .. } | Delta::ToolBytes(_) => {}
         };
         for l in lines {
             if acc.feed_line(l.as_bytes(), &mut sink)? {
                 break;
             }
         }
+        acc.flush_event(&mut sink)?;
         Ok((acc.finish()?, seen))
+    }
+
+    #[test]
+    fn corrupted_streams_never_join_the_fragments_around_a_missing_event() {
+        let start = r#"data: {"choices":[{"delta":{"content":"This is "}}]}"#;
+        let end = r#"data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#;
+        for broken in ["data: {bad json}", "data: {\"choices\":["] {
+            assert!(matches!(
+                feed(&[start, "", broken, "", end, "data: [DONE]"]),
+                Err(ProviderError::Protocol(_))
+            ));
+        }
+        // A trailing damaged event at EOF cannot be silently ignored either.
+        assert!(matches!(
+            feed(&[end, "data: {"]),
+            Err(ProviderError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_utf8_in_model_data_is_not_changed_into_replacement_characters() {
+        let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\xffb\"}}]}";
+        let result = Accum::default().feed_line(line, &mut |_| {});
+        assert!(matches!(result, Err(ProviderError::Protocol(_))));
+    }
+
+    #[test]
+    fn multiline_events_and_empty_keepalives_remain_valid() {
+        let (reply, seen) = feed(&[
+            ": ping",
+            "event: message",
+            "data:",
+            "",
+            r#"data: {"choices":["#,
+            r#"data: {"delta":{"content":"hello"},"finish_reason":"stop"}]}"#,
+            "",
+            "data: [DONE]",
+        ])
+        .unwrap();
+        assert_eq!(reply.content, "hello");
+        assert_eq!(seen, ["c:hello"]);
     }
 
     /// Reads a whole request: answered before that, the answer may be lost with it.

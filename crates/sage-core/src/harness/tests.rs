@@ -1163,7 +1163,9 @@ fn logs_and_metas_that_hold_what_was_retired_still_open() {
         ..Stats::default()
     })
     .unwrap();
-    stats.as_object_mut().unwrap().remove("goal_checks");
+    for field in ["goal_checks", "estimated_usage", "unpriced_usage"] {
+        stats.as_object_mut().unwrap().remove(field);
+    }
     stats
         .as_object_mut()
         .unwrap()

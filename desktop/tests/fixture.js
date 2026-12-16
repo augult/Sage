@@ -15,7 +15,7 @@
       { type: 'turn_start', seq: 3, turn: 1, effort: 'medium', ts: session.created + 2 },
       { type: 'model', seq: 4, turn: 1, reasoning: 'Inspect the interface and verify the changes.', content: 'I checked the layout and adjusted the spacing.\n\n- Controls align consistently.\n- Long labels stay inside their panels.\n\n```js\nconst spacing = 8;\n```', ms: 1200, usage: { prompt: 1200, output: 180 }, calls: [{ id: 'edit-1', arguments: JSON.stringify({ path: 'src/components/Navigation.js', old: 'gap: 4px', new: 'gap: 8px' }) }] },
       { type: 'step_end', seq: 5, turn: 1, idx: 0, tool: 'edit', summary: 'src/components/Navigation.js', status: 'ok', observation: '[OK] Updated spacing', ms: 24, change: { path: 'src/components/Navigation.js', added: 1, removed: 1, hunks: [{ old_start: 1, new_start: 1, lines: ['-gap: 4px', '+gap: 8px'] }] } },
-      { type: 'stats', seq: 6, stats: { turns: 1, steps: 1, prompt_tokens: 1200, output_tokens: 180, context_tokens: 2048, cost: 0.003, priced: true, elapsed_ms: 1224 } },
+      { type: 'stats', seq: 6, stats: { turns: 1, steps: 1, prompt_tokens: 1200, output_tokens: 180, context_tokens: 2048, cost: 0.003, priced: true, unpriced_usage: true, estimated_usage: true, elapsed_ms: 1224 } },
       { type: 'finish', seq: 7, status: 'done', verified: true, summary: 'Spacing updated and checked.' },
       { type: 'watch', seq: 8, name: 'background-test-suite-with-a-very-long-label-that-needs-wrapping', cmd: 'npm test -- --watch', state: 'pass', detail: 'All interface checks passed in this synthetic fixture.' },
     );
@@ -136,6 +136,12 @@
         expect(!body.textContent.includes('Start or choose a session'), `${id} incorrectly rendered the sessionless placeholder`);
       }
       return 'Economy, Code and GitHub render for Hello; returned to Economy';
+    });
+    if (rich) await check('Mixed and estimated usage is identified in Economy', () => {
+      const body = document.querySelector('#inspector-body').textContent;
+      expect(body.includes('priced requests only'), 'Mixed pricing presented as a total');
+      expect(body.includes('Includes estimates'), 'Unreported model usage is not labelled');
+      return 'Partial cost and estimated token counts are labelled';
     });
     await check('Hello session title aligns with the visible folder chevron', () => {
       const title = rect('.session-item .session-title'), chev = rect('.folder-toggle svg.chev path');

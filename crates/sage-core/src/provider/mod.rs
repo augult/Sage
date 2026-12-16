@@ -169,6 +169,8 @@ pub enum Delta {
     Attempt,
     Reasoning(String),
     Content(String),
+    /// Bytes of streamed tool arguments. Counts only; not displayable text.
+    ToolBytes(usize),
     /// The attempt failed and will be retried; anything streamed so far is void.
     Retry {
         attempt: u32,

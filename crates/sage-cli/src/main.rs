@@ -184,9 +184,19 @@ impl Printer {
         let cost = if simulated {
             "simulated run: token counts are fabricated".to_string()
         } else if s.priced {
-            format!("cost ${:.4} at list price", s.cost)
+            let label = if s.unpriced_usage {
+                "partial cost"
+            } else {
+                "cost"
+            };
+            format!("{label} ${:.4} at list price", s.cost)
         } else {
             "no price table for this model".to_string()
+        };
+        let estimate = if !simulated && s.estimated_usage {
+            " (includes estimates)"
+        } else {
+            ""
         };
         let preds = if s.predictions > 0 {
             format!(
@@ -208,7 +218,7 @@ impl Printer {
         };
         [
             format!("turns {} · requests {} · steps {}{skipped} · surprises {}{preds}{checks}", s.turns, s.requests, s.steps, s.surprises),
-            format!("tokens: in {} ({} cached) · out {} ({} thinking) · {cost}", k(s.prompt_tokens), pct(s.cached_tokens, s.prompt_tokens), k(s.output_tokens), k(s.reasoning_tokens)),
+            format!("tokens{estimate}: in {} ({} cached) · out {} ({} thinking) · {cost}", k(s.prompt_tokens), pct(s.cached_tokens, s.prompt_tokens), k(s.output_tokens), k(s.reasoning_tokens)),
             format!(
                 "time {} (model {}, tools {}) · output kept out of context {} · repairs {} · retries {} · cache misses {}",
                 fmt_duration(s.elapsed_ms),
@@ -815,6 +825,31 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn costs_and_tokens_name_partial_and_estimated_totals() {
+        let printer = Printer {
+            paint: Paint { on: false },
+            verbose: false,
+            pending: None,
+            width: 0,
+        };
+        let mut s = Stats {
+            priced: true,
+            cost: 0.25,
+            ..Stats::default()
+        };
+        let block = printer.stats_block(&s, false);
+        assert!(block.contains("cost $0.2500 at list price"));
+        assert!(!block.contains("partial") && !block.contains("estimates"));
+        s.estimated_usage = true;
+        s.unpriced_usage = true;
+        let block = printer.stats_block(&s, false);
+        assert!(block.contains("partial cost $0.2500"));
+        assert!(block.contains("includes estimates"));
+        let block = printer.stats_block(&s, true);
+        assert!(block.contains("fabricated") && !block.contains("$0.2500"));
     }
 
     #[test]

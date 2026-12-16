@@ -65,7 +65,8 @@ function economy(model) {
   const badge = simulated && h('span.badge', 'Simulated');
   if (!s) return section('Economy', badge, h('p.side-note', 'No data'));
 
-  const cost = simulated ? stat('Cost', 'fabricated', null, 'alert') : s.priced ? stat('Cost', `$${s.cost.toFixed(4)}`, 'at list price') : stat('Cost', 'unpriced', null, 'plain');
+  const priceNote = s.unpriced_usage ? 'priced requests only' : 'at list price';
+  const cost = simulated ? stat('Cost', 'fabricated', null, 'alert') : s.priced ? stat('Cost', `$${s.cost.toFixed(4)}`, priceNote) : stat('Cost', 'unpriced', null, 'plain');
   return section(
     'Economy',
     badge,
@@ -79,6 +80,7 @@ function economy(model) {
     bar(s.cached_tokens, s.prompt_tokens, 'good'),
     stat('Output tokens', k(s.output_tokens), s.output_tokens > 0 && `${pct(s.reasoning_tokens, s.output_tokens)} thinking`),
     bar(s.reasoning_tokens, s.output_tokens, 'quiet'),
+    !simulated && s.estimated_usage && stat('Usage', 'Includes estimates'),
     cost,
     stat('Context', `${k(s.context_tokens)} tokens`),
     stat('Time', duration(s.elapsed_ms), `model ${duration(s.model_ms)} · tools ${duration(s.tool_ms)}`),

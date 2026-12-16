@@ -1662,6 +1662,180 @@ async fn a_check_that_fails_or_cannot_be_read_leaves_the_run_incomplete() {
 }
 
 #[tokio::test]
+async fn stale_goal_review_does_not_certify_the_new_file() {
+    let mut r = rig("agent-stale-goal", AgentConfig::new("mock"), vec![]);
+    let path = r.agent.sess.ws.root.join("n.txt");
+    let change: TurnFn = Box::new(move |_| {
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        MockTurn::say("MET\nIt passed when checked.")
+    });
+    r.agent.provider = Arc::new(Provider::Mock(MockProvider::new(vec![
+        upper("beta", "BETA"),
+        change,
+    ])));
+    with_goal(&mut r, "beta is upper case");
+    let out = r.agent.run(TASK.into(), &CancellationToken::new()).await;
+    assert_eq!(
+        (out.status, out.verified),
+        (FinishStatus::Incomplete, false)
+    );
+    assert!(
+        out.evidence.contains("workspace changed"),
+        "{}",
+        out.evidence
+    );
+    assert!(!out.evidence.contains("verified by"), "{}", out.evidence);
+    assert!(!r.agent.sess.evidence.fresh());
+    assert_eq!(r.agent.goal().map(|g| g.met), Some(false));
+    assert!(matches!(
+        goal_events(&r).last(),
+        Some((GoalState::Unchecked, ..))
+    ));
+    assert_eq!(r.agent.stats.requests, 2);
+}
+
+#[tokio::test]
+async fn truncated_goal_verdict_stays_unchecked_and_usage_is_kept() {
+    let mut r = rig(
+        "agent-truncated-goal",
+        AgentConfig::new("mock"),
+        vec![
+            upper("beta", "BETA"),
+            fixed(MockTurn {
+                finish: Some("length".into()),
+                ..MockTurn::say("MET")
+            }),
+        ],
+    );
+    with_goal(&mut r, "beta is upper case");
+    let out = r.agent.run(TASK.into(), &CancellationToken::new()).await;
+    assert_eq!(
+        (out.status, out.verified),
+        (FinishStatus::Incomplete, false)
+    );
+    assert!(out.evidence.contains("cut off"), "{}", out.evidence);
+    assert_eq!(r.agent.goal().map(|g| g.met), Some(false));
+    assert_eq!(r.agent.stats.requests, 2);
+    let worker_tokens: u64 = events(&r)
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::Model { usage, .. } => Some(usage.output),
+            _ => None,
+        })
+        .sum();
+    assert!(r.agent.stats.output_tokens > worker_tokens);
+}
+
+#[tokio::test]
+async fn goal_judge_receives_the_full_condition_and_explicit_limitations() {
+    let mut r = rig(
+        "agent-full-goal",
+        AgentConfig::new("mock"),
+        vec![
+            fixed(MockTurn::calls(
+                "",
+                vec![(
+                    "finish",
+                    json!({"summary":"partial", "unverified":"The integration is offline"}),
+                )],
+            )),
+            fixed(MockTurn::say("NOT MET\nOffline.")),
+        ],
+    );
+    let condition = format!(
+        "{} Check the integration too.",
+        "Test all cases. ".repeat(150)
+    );
+    with_goal(&mut r, &condition);
+    r.agent.cfg.max_turns = 1;
+    let out = r.agent.run(TASK.into(), &CancellationToken::new()).await;
+    let material = &requests(&r)[1][1].content;
+    assert!(material.contains(&condition));
+    assert!(
+        material.contains("unverified: The integration is offline"),
+        "{material}"
+    );
+    assert_eq!(
+        (out.status, out.verified),
+        (FinishStatus::Incomplete, false)
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_goal_does_not_spend_a_request_judging_an_excerpt() {
+    let mut cfg = AgentConfig::new("mock");
+    cfg.context_limit = 12_000;
+    let mut r = rig(
+        "agent-oversized-goal",
+        cfg,
+        vec![finish(), fixed(MockTurn::say("MET"))],
+    );
+    with_goal(&mut r, &"Check all reports. ".repeat(3000));
+    let out = r.agent.run(TASK.into(), &CancellationToken::new()).await;
+    assert_eq!(
+        (out.status, out.verified),
+        (FinishStatus::Incomplete, false)
+    );
+    assert!(out.evidence.contains("context budget"), "{}", out.evidence);
+    assert_eq!(r.agent.stats.requests, 1);
+    assert_eq!(r.agent.stats.goal_checks, 0);
+    assert_eq!(r.agent.goal().map(|g| g.met), Some(false));
+}
+
+#[tokio::test]
+async fn goal_material_is_redacted_before_and_after_shortening() {
+    // This fabricated marker would straddle the summary's cutoff.
+    let marker = "demo-marker-private";
+    let summary = format!("{}{}", "a".repeat(3990), marker);
+    let mut r = rig(
+        "agent-goal-redaction",
+        AgentConfig::new("mock"),
+        vec![
+            fixed(MockTurn::calls(
+                "",
+                vec![("finish", json!({"summary":summary,"unverified":marker}))],
+            )),
+            fixed(MockTurn::say("NOT MET")),
+        ],
+    );
+    r.agent.sess.secrets = vec![marker.into()];
+    r.agent.cfg.max_turns = 1;
+    with_goal(&mut r, &format!("Check {marker}."));
+    r.agent.run(TASK.into(), &CancellationToken::new()).await;
+    let material = &requests(&r)[1][1].content;
+    assert!(!material.contains("demo-mark"));
+    assert_eq!(material.matches("[redacted]").count(), 3);
+}
+
+#[tokio::test]
+async fn a_terminal_contract_failure_does_not_spend_a_goal_request() {
+    let mut cfg = AgentConfig::new("mock");
+    cfg.features.protect = true;
+    cfg.max_turns = 1;
+    let mut r = rig(
+        "agent-contract-goal",
+        cfg,
+        vec![upper("beta", "BETA"), fixed(MockTurn::say("MET"))],
+    );
+    with_goal(&mut r, "Read the existing file only.");
+    let out = r
+        .agent
+        .run(
+            "Audit `n.txt`. Do not edit `n.txt`.".into(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        (out.status, out.verified),
+        (FinishStatus::Incomplete, false)
+    );
+    assert!(out.evidence.contains("contract unmet"), "{}", out.evidence);
+    assert_eq!(r.agent.stats.requests, 1);
+    assert_eq!(r.agent.stats.goal_checks, 0);
+    assert_eq!(r.agent.goal().map(|g| g.met), Some(false));
+}
+
+#[tokio::test]
 async fn stopping_during_the_check_stops_the_run() {
     let cancel = CancellationToken::new();
     let stop = {
@@ -2349,6 +2523,75 @@ async fn a_file_the_task_asks_for_is_left_to_the_model() {
 }
 
 #[tokio::test]
+async fn broad_search_does_not_exhaust_the_context_before_the_next_request() {
+    for (name, glyph, patterns) in [
+        ("agent-unicode-search", "🍏", vec!["needle"]),
+        ("agent-batched-search", "x", vec!["needle", "eedl", "edle"]),
+    ] {
+        let queries = patterns
+            .iter()
+            .map(|p| ("search", json!({"pattern":p,"context":6})))
+            .collect();
+        let mut r = rig(
+            name,
+            AgentConfig::new("mock"),
+            vec![fixed(MockTurn::calls("", queries)), finish()],
+        );
+        let body = (0..13)
+            .map(|j| {
+                format!(
+                    "{} {}\n",
+                    if j == 6 { "needle" } else { "nearby" },
+                    glyph.repeat(230)
+                )
+            })
+            .collect::<String>();
+        for i in 0..60 {
+            std::fs::write(r.agent.sess.ws.root.join(format!("snippet{i}.txt")), &body).unwrap();
+        }
+        let out = r
+            .agent
+            .run("Review the project.".into(), &CancellationToken::new())
+            .await;
+        assert_eq!(out.status, FinishStatus::Done, "{name}: {}", out.summary);
+        let sent = requests(&r);
+        assert_eq!(sent.len(), 2);
+        let tools: Vec<_> = sent[1].iter().filter(|m| m.role == Role::Tool).collect();
+        assert_eq!(tools.len(), patterns.len());
+        for tool in tools {
+            assert_eq!(tool.content.matches("|needle ").count(), 60);
+            assert!(tool.content.contains("narrow"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_first_message_states_the_actual_wall_time_and_request_cap() {
+    for (i, secs, time) in [
+        (0, 1, "1 second"),
+        (1, 12, "12 seconds"),
+        (2, 60, "1 minute"),
+        (3, 119, "119 seconds"),
+        (4, 180, "3 minutes"),
+    ] {
+        let mut cfg = AgentConfig::new("mock");
+        cfg.time_budget = Some(Duration::from_secs(secs));
+        cfg.max_requests = Some(1);
+        let mut r = rig(&format!("agent-budget-{i}"), cfg, vec![finish()]);
+        r.agent
+            .run("Check.".into(), &CancellationToken::new())
+            .await;
+        let sent = requests(&r);
+        let expected = format!("Budget: 1 reply and {time}.");
+        assert!(
+            sent[0][1].content.contains(&expected),
+            "{}",
+            sent[0][1].content
+        );
+    }
+}
+
+#[tokio::test]
 async fn oversized_history_drops_sealed_exchanges_and_retains_the_task() {
     let think = "reasoning ".repeat(2_000);
     let mut turns: Vec<TurnFn> = (0..4)
@@ -2454,6 +2697,78 @@ async fn streaming_endpoint(bodies: Vec<String>) -> (String, Arc<std::sync::atom
         }
     });
     (format!("http://{address}/v1"), served)
+}
+
+#[tokio::test]
+async fn streamed_tool_arguments_and_real_retries_count_even_on_terminal_failure() {
+    use crate::provider::openai::{Dialect, OpenAiProvider};
+    let fragment = json!({"choices":[{"delta":{"tool_calls":[{
+        "index":0,"function":{"name":"finish","arguments":"x".repeat(4096)}
+    }]}}]});
+    let cut = format!("data: {fragment}\n\n");
+    let refused = r#"data: {"error":{"code":400,"message":"invalid"}}
+
+"#;
+    let complete = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f1","function":{"name":"finish","arguments":"{\"summary\":\"done\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":20}}
+
+data: [DONE]
+
+"#;
+    for (name, last, status, extra) in [
+        ("agent-cost-retry-ok", complete, FinishStatus::Done, 20),
+        ("agent-cost-retry-error", refused, FinishStatus::Error, 0),
+    ] {
+        let (url, served) = streaming_endpoint(vec![cut.clone(), last.to_string()]).await;
+        let mut provider = OpenAiProvider::new(&url, "", "m", Dialect::OpenAi).unwrap();
+        provider.max_retries = 1;
+        let mut r = rig(name, AgentConfig::new("m"), vec![]);
+        r.agent.provider = Arc::new(Provider::OpenAi(provider));
+        let out = r
+            .agent
+            .run("Finish.".into(), &CancellationToken::new())
+            .await;
+        assert_eq!(out.status, status);
+        let s = &r.agent.stats;
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        assert_eq!((s.requests, s.retries), (2, 1));
+        assert_eq!(s.output_tokens, 1024 + extra);
+        assert!(s.prompt_tokens > 200);
+        assert_eq!(s.reasoning_tokens, 0);
+        assert!(s.estimated_usage);
+        assert!(
+            !events(&r)
+                .iter()
+                .any(|e| matches!(e, EventKind::Delta { text, .. } if text.contains("xxxxxxxx")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn unpriced_requests_in_a_mixed_session_are_not_a_total_price() {
+    let mut r = rig(
+        "agent-cost-mixed",
+        AgentConfig::new("gpt-6-luna"),
+        vec![finish()],
+    );
+    r.agent.sess.prices = prices_for("gpt-6-luna");
+    let cancel = CancellationToken::new();
+    r.agent.run("First".into(), &cancel).await;
+    let first = r.agent.stats.cost;
+    assert!(r.agent.stats.priced && first > 0.0);
+    r.agent.retune(Retune {
+        provider: Some((
+            Provider::Mock(MockProvider::new(vec![finish()])),
+            "other".into(),
+            "fixture".into(),
+        )),
+        ..Retune::default()
+    });
+    r.agent.run("Second".into(), &cancel).await;
+    let s = &r.agent.stats;
+    assert_eq!(s.cost, first);
+    assert_eq!(s.requests, 2);
+    assert!(s.unpriced_usage && s.priced);
+    assert!(!s.estimated_usage);
 }
 
 #[tokio::test]
