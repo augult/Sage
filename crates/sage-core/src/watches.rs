@@ -4,13 +4,13 @@
 //! it instead, and speaks up only when the result *changes*: a regression is announced the moment it
 //! is introduced, a fix is confirmed without being asked for, and "still passing" costs one line.
 
-use crate::guard::{self, Expect};
+use crate::guard::Expect;
 use crate::locate;
 use crate::state::Session;
 use crate::text::{bound, squeeze, tail};
 use crate::tools::Completed;
 use crate::tools::jobs::kill_group;
-use crate::tools::shell::{ExecEnd, StateKind, exec};
+use crate::tools::shell::{ExecEnd, StateKind, check_script, exec};
 use crate::util::{fnv64, one_line};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -258,6 +258,9 @@ async fn run_within(
     } else {
         None
     };
+    let masked_script_error = result
+        .as_ref()
+        .is_ok_and(|ex| ex.masked_script_error(&w.cmd));
     let (state, text, why, spill, code) = match result {
         Err(e) => (
             WatchState::Fail,
@@ -268,11 +271,12 @@ async fn run_within(
         ),
         Ok(ex) => match ex.end {
             ExecEnd::Exited(exit) => {
-                let verdict = guard::check_capture(
+                let verdict = check_script(
                     w.expect.as_ref(),
                     exit.code,
                     predicate_text.as_deref().unwrap_or(&ex.text),
                     ex.output_complete || predicate_text.is_some(),
+                    masked_script_error,
                 );
                 let state = if verdict.held {
                     WatchState::Pass
@@ -358,6 +362,7 @@ fn settle(
         let Some(spill) = spill else {
             return String::new();
         };
+        let lines = crate::text::fold_failure(lines, spill);
         let view = bound(
             &lines,
             sess.limits.fail_head / 2,
@@ -520,11 +525,12 @@ pub(crate) fn observe_with_promotion(
         .filter(|i| sess.watches.items[*i].cmd == cmd && sess.watches.items[*i].cwd == run.cwd)
         .collect();
     for idx in &same {
-        let verdict = guard::check_capture(
+        let verdict = check_script(
             sess.watches.items[*idx].expect.as_ref(),
             run.code,
             run.predicate_text.as_deref().unwrap_or(&run.text),
             run.output_complete || run.predicate_text.is_some(),
+            run.masked_script_error,
         );
         let state = if verdict.held {
             WatchState::Pass
@@ -547,6 +553,10 @@ pub(crate) fn observe_with_promotion(
         }
     }
 
+    // Keep an explicit watch, but never start replaying a line that hid an earlier failure.
+    if run.masked_script_error {
+        return out;
+    }
     // Surface this even for an existing watch whose empty result did not change.
     if run.code == Some(0) && test_like(cmd) && ran_no_tests(&run.text) {
         let shown = one_line(cmd, 80);
@@ -613,16 +623,49 @@ pub(crate) fn observe_with_promotion(
     out
 }
 
+/// A positive count can include skipped cases. Match the runner's own summary
+/// to that count, never to a later suite in the same command.
+fn all_skipped(header: &str, count: &str, body: &str) -> bool {
+    body.lines().map(str::trim).any(|line| {
+        let skipped = if header.starts_with("running ") {
+            line.strip_prefix("test result: ok. 0 passed; 0 failed; ")
+                .and_then(|s| s.split_once(" ignored;").map(|(n, _)| n))
+        } else if header.starts_with("Ran ") {
+            line.strip_prefix("OK (skipped=")
+                .and_then(|s| s.strip_suffix(')'))
+        } else if header.starts_with("collected ") {
+            line.trim_start_matches(['=', ' '])
+                .split_once(" skipped in ")
+                .map(|(n, _)| n)
+        } else {
+            line.strip_prefix("# skipped ")
+                .or_else(|| line.strip_prefix("ℹ skipped "))
+        };
+        skipped == Some(count)
+    })
+}
+
 /// True when a test runner's output shows that zero test cases were executed.
 pub fn ran_no_tests(text: &str) -> bool {
     static COUNTS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^\s*(?:(?:running|Ran|collected) +([0-9]+) (?:tests?|items?)\b|(?:#|ℹ) tests ([0-9]+)[ \t\r]*$)").unwrap()
     });
     let mut saw_zero = false;
-    for captures in COUNTS.captures_iter(text) {
+    let mut suites = COUNTS.captures_iter(text).peekable();
+    while let Some(captures) = suites.next() {
         let count = captures.get(1).or_else(|| captures.get(2)).unwrap();
         if count.as_str().bytes().any(|b| b != b'0') {
-            return false;
+            let header = captures.get(0).unwrap();
+            let end = suites
+                .peek()
+                .map_or(text.len(), |c| c.get(0).unwrap().start());
+            if !all_skipped(
+                header.as_str().trim_start(),
+                count.as_str(),
+                &text[header.end()..end],
+            ) {
+                return false;
+            }
         }
         saw_zero = true;
     }
@@ -880,6 +923,36 @@ pub fn test_like(cmd: &str) -> bool {
 
 #[cfg(test)]
 #[test]
+fn all_skipped_is_empty_but_one_executed_case_counts() {
+    let rust = "running 2 tests\ntest result: ok. 0 passed; 0 failed; 2 ignored; 0 measured";
+    let python = "Ran 2 tests in 0.002s\r\n\r\nOK (skipped=2)";
+    let pytest = "collected 2 items\n=== 2 skipped in 0.02s ===";
+    let node = "# tests 2\n# pass 0\n# skipped 2";
+    for (empty, real) in [
+        (
+            rust,
+            "running 2 tests\ntest result: ok. 1 passed; 0 failed; 1 ignored",
+        ),
+        (python, "Ran 2 tests in 0.002s\n\nOK (skipped=1)"),
+        (
+            pytest,
+            "collected 2 items\n=== 1 passed, 1 skipped in 0.02s ===",
+        ),
+        (node, "# tests 2\n# pass 1\n# skipped 1"),
+    ] {
+        assert!(ran_no_tests(empty), "{empty}");
+        assert!(!ran_no_tests(real), "{real}");
+        assert!(!ran_no_tests(&format!("{empty}\n{real}")));
+        assert!(!ran_no_tests(&format!("{real}\n{empty}")));
+    }
+    assert!(ran_no_tests(&format!("{rust}\n{python}\n{pytest}\n{node}")));
+    assert!(!ran_no_tests(
+        "running 2 tests\noutput stopped before the summary"
+    ));
+}
+
+#[cfg(test)]
+#[test]
 fn a_watched_command_that_runs_zero_tests_cannot_certify_the_edit() {
     use crate::state::{Features, test_session};
 
@@ -1084,6 +1157,7 @@ mod tests {
         Completed {
             cwd: sess.ws.cwd.clone(),
             code: Some(code),
+            masked_script_error: false,
             ms: 40,
             text: text.to_string(),
             output_complete: true,
@@ -1451,6 +1525,7 @@ mod tests {
                 predicate_text: None,
                 output_complete: true,
                 ms: 10,
+                masked_script_error: false,
             },
             0,
         );

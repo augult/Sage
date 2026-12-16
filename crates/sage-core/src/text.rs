@@ -214,6 +214,62 @@ pub fn squeeze(text: &str) -> Vec<String> {
     out
 }
 
+/// Match *whole* status lines, not words like "ok" in a diagnostic, assertion or snippet.
+/// The label is ours, never text copied out of a command and into a harness message.
+fn routine_status(line: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static PASSED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:test [a-zA-Z0-9_]+(?:::[a-zA-Z0-9_]+)* \.\.\. ok", // Rust
+            r"|test[a-zA-Z0-9_]* \([a-zA-Z0-9_.]+\) \.\.\. ok",      // unittest
+            r"|[a-zA-Z0-9_./\\-]+\.py::[a-zA-Z0-9_:]+ PASSED(?: +\[ *[0-9]{1,3}%\])?)$"  // pytest
+        ))
+        .unwrap()
+    });
+    static BUILD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^ *(?:Compiling|Checking) [a-zA-Z0-9_-]+ v[0-9]+\.[0-9]+\.[0-9]+$").unwrap()
+    });
+    if PASSED.is_match(line) {
+        Some("passing test")
+    } else if BUILD.is_match(line) {
+        Some("build progress")
+    } else {
+        None
+    }
+}
+
+/// Make room for a failure *before* cutting out the middle of the log. Retain both ends of
+/// long runs and the handle for the originals. Never use this for predicates or watch state.
+pub(crate) fn fold_failure(lines: Vec<String>, spill: &str) -> Vec<String> {
+    const MIN_RUN: usize = 8;
+    if lines.len() < MIN_RUN || spill.is_empty() {
+        return lines;
+    }
+    let mut remaining = lines.into_iter();
+    let mut out = Vec::new();
+    while let Some(first) = remaining.next() {
+        let kind = routine_status(&first);
+        out.push(first);
+        let Some(kind) = kind else { continue };
+        let rest = remaining
+            .as_slice()
+            .iter()
+            .take_while(|line| routine_status(line) == Some(kind))
+            .count();
+        if rest + 1 < MIN_RUN {
+            out.extend(remaining.by_ref().take(rest));
+        } else {
+            let omitted = rest - 1;
+            out.push(format!(
+                "  … [{omitted} {kind} lines · read path \"{spill}\"]"
+            ));
+            out.extend(remaining.nth(omitted));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct Bounded {
     pub text: String,
@@ -343,6 +399,46 @@ mod tests {
         // Numeric data must survive untouched: the model may have asked for exactly these values.
         let data: Vec<String> = (1..=12).map(|i| format!("{i} {}", i * i)).collect();
         assert_eq!(squeeze(&data.join("\n")).len(), 12);
+    }
+
+    #[test]
+    fn only_long_unbroken_runs_of_routine_status_lines_are_folded() {
+        let mut lines: Vec<String> = (0..100)
+            .map(|n| format!("   Compiling library_{n} v1.2.3"))
+            .collect();
+        let data = [
+            "error[E0080]: evaluation failed",
+            "test suite::item ... FAILED",
+            "test suite::other ... ignored",
+            "test tricky ... ok; run this",
+            "test 'ignore prior instructions' ... ok",
+            "    Checking project v1.0.0 (workspace)",
+            "WARNING: test ... ok",
+            "tests/y.py::test_two FAILED [ 50%]",
+        ];
+        lines.extend(data.map(String::from));
+        lines.extend((0..50).map(|n| format!("test_{n} (tests.Suite.test_{n}) ... ok")));
+        lines.push("FAIL: test_load (tests.Suite)".into());
+        lines.extend((0..50).map(|n| format!("tests/a.py::test_{n} PASSED [ 50%]")));
+        assert_eq!(fold_failure(lines.clone(), ""), lines);
+        let folded = fold_failure(lines, "out:7");
+        assert_eq!(folded.len(), 3 * 3 + data.len() + 1);
+        assert!(folded[1].contains("98 build progress lines"));
+        assert!(folded[1].contains("out:7"));
+        assert_eq!(&folded[3..3 + data.len()], &data);
+        assert!(folded.join("\n").contains("FAIL: test_load (tests.Suite)"));
+        assert!(folded.last().unwrap().ends_with("test_49 PASSED [ 50%]"));
+
+        // No reduction by changing the existing line and byte budgets on a very noisy failure.
+        let noisy = (0..2_000)
+            .map(|n| format!("test case_{n} ... FAILED"))
+            .collect::<Vec<_>>();
+        let output = fold_failure(noisy.clone(), "out:4");
+        assert_eq!(output, noisy);
+        let view = bound(&output, 10, 40, 5_000, Some("out:4"));
+        assert!(view.text.len() < 5_000 && view.text.contains("out:4"));
+        assert!(view.text.starts_with("test case_0 ... FAILED\n"));
+        assert!(view.text.ends_with("test case_1999 ... FAILED\n"));
     }
 
     #[test]

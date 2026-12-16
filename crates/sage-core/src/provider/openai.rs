@@ -417,7 +417,6 @@ impl OpenAiProvider {
             serde_json::to_vec(&self.body(&req))
         }
         .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-        let fallback_prompt = est_tokens(std::str::from_utf8(&body).unwrap_or(""));
         let mut attempt = 0u32;
         loop {
             if cancel.is_cancelled() {
@@ -431,9 +430,6 @@ impl OpenAiProvider {
             {
                 Ok(mut r) => {
                     r.retries = attempt - 1;
-                    if !r.usage_reported {
-                        r.usage.prompt = fallback_prompt;
-                    }
                     return Ok(r);
                 }
                 Err(e)
@@ -523,6 +519,7 @@ impl OpenAiProvider {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
         let mut acc = Accum {
+            fallback_prompt: est_tokens(std::str::from_utf8(body).unwrap_or("")),
             reasoning_cap,
             ..Accum::default()
         };
@@ -595,32 +592,57 @@ fn u64_at(v: &Value, path: &[&str]) -> Option<u64> {
 /// The benchmark's metering proxy reads other harnesses' traffic with this too, so every harness
 /// is counted the same way.
 pub fn parse_usage(u: &Value) -> Usage {
-    // Anthropic's `input_tokens` are only what was neither read from the cache nor written to it:
-    // the prompt is all three. The Responses API's `input_tokens` already include the cached ones.
-    let anthropic_input = || {
-        let read = u64_at(u, &["cache_read_input_tokens"]);
-        let written = u64_at(u, &["cache_creation_input_tokens"]);
-        (read.is_some() || written.is_some()).then(|| {
-            u64_at(u, &["input_tokens"]).unwrap_or(0) + read.unwrap_or(0) + written.unwrap_or(0)
-        })
-    };
-    Usage {
-        prompt: u64_at(u, &["prompt_tokens"])
-            .or_else(anthropic_input)
-            .or_else(|| u64_at(u, &["input_tokens"]))
-            .unwrap_or(0),
-        cached: u64_at(u, &["prompt_tokens_details", "cached_tokens"])
+    let mut report = UsageReport::default();
+    report.update(u);
+    report.counts()
+}
+
+/// Providers can send cumulative counters on several different chunks. A later
+/// snapshot replaces only the counters it supplies; a missing field is not a zero.
+#[derive(Default)]
+struct UsageReport {
+    prompt: Option<u64>,
+    input: Option<u64>,
+    read: Option<u64>,
+    written: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl UsageReport {
+    fn update(&mut self, u: &Value) {
+        self.prompt = u64_at(u, &["prompt_tokens"]).or(self.prompt);
+        self.input = u64_at(u, &["input_tokens"]).or(self.input);
+        self.read = u64_at(u, &["cache_read_input_tokens"]).or(self.read);
+        self.written = u64_at(u, &["cache_creation_input_tokens"]).or(self.written);
+        self.cached = u64_at(u, &["prompt_tokens_details", "cached_tokens"])
             .or_else(|| u64_at(u, &["prompt_cache_hit_tokens"]))
             .or_else(|| u64_at(u, &["input_tokens_details", "cached_tokens"]))
-            .or_else(|| u64_at(u, &["cache_read_input_tokens"]))
-            .unwrap_or(0),
-        output: u64_at(u, &["completion_tokens"])
+            .or(self.cached);
+        self.output = u64_at(u, &["completion_tokens"])
             .or_else(|| u64_at(u, &["output_tokens"]))
-            .unwrap_or(0),
-        reasoning: u64_at(u, &["completion_tokens_details", "reasoning_tokens"])
+            .or(self.output);
+        self.reasoning = u64_at(u, &["completion_tokens_details", "reasoning_tokens"])
             .or_else(|| u64_at(u, &["output_tokens_details", "reasoning_tokens"]))
             .or_else(|| u64_at(u, &["reasoning_tokens"]))
-            .unwrap_or(0),
+            .or(self.reasoning);
+    }
+
+    fn counts(&self) -> Usage {
+        // Anthropic's input count excludes cache reads and writes. The Responses
+        // API includes them and does not send those two separate counters.
+        Usage {
+            prompt: self.prompt.unwrap_or_else(|| {
+                self.input
+                    .unwrap_or(0)
+                    .saturating_add(self.read.unwrap_or(0))
+                    .saturating_add(self.written.unwrap_or(0))
+            }),
+            cached: self.cached.or(self.read).unwrap_or(0),
+            output: self.output.unwrap_or(0),
+            reasoning: self.reasoning.unwrap_or(0),
+        }
     }
 }
 
@@ -639,7 +661,8 @@ pub(crate) struct Accum {
     content: String,
     reasoning: String,
     calls: Vec<PartialCall>,
-    usage: Option<Usage>,
+    usage: Option<UsageReport>,
+    fallback_prompt: u64,
     finish: String,
     saw_event: bool,
     raw: String,
@@ -716,7 +739,7 @@ impl Accum {
             });
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            self.usage = Some(parse_usage(u));
+            self.usage.get_or_insert_default().update(u);
         }
         let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
             return Ok(());
@@ -854,17 +877,23 @@ impl Accum {
         if self.content.is_empty() && self.reasoning.is_empty() && calls.is_empty() && !ended {
             return Err(ProviderError::Protocol("empty response".into()));
         }
-        let usage_reported = self.usage.is_some();
-        let usage = self.usage.unwrap_or_else(|| {
-            let reasoning = est_tokens(&self.reasoning);
+        let report = self.usage.unwrap_or_default();
+        let has_prompt = report.prompt.is_some() || report.input.is_some();
+        let usage_reported = has_prompt && report.output.is_some();
+        let mut usage = report.counts();
+        if !has_prompt {
+            // A separately reported cache count is a lower bound on the prompt.
+            usage.prompt = self.fallback_prompt.max(usage.prompt).max(usage.cached);
+        }
+        if report.output.is_none() {
+            usage.reasoning = report
+                .reasoning
+                .unwrap_or_else(|| est_tokens(&self.reasoning));
             let args: u64 = calls.iter().map(|c| est_tokens(&c.arguments) + 8).sum();
-            Usage {
-                prompt: 0,
-                cached: 0,
-                output: reasoning + est_tokens(&self.content) + args,
-                reasoning,
-            }
-        });
+            usage.output = usage
+                .reasoning
+                .saturating_add(est_tokens(&self.content) + args);
+        }
         Ok((
             ChatResponse {
                 content: self.content,
@@ -1541,6 +1570,134 @@ mod tests {
             tool_call_id: None,
         }]);
         assert_eq!(wire[0]["reasoning"], json!("r"));
+    }
+
+    #[test]
+    fn streamed_usage_totals_merge_by_field_without_adding_snapshots() {
+        let (r, _) = feed(&[
+            r#"data: {"choices":[{"delta":{"content":"yes"}}],"usage":{"prompt_tokens":2500,"prompt_tokens_details":{"cached_tokens":1200},"completion_tokens":2}}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":41,"completion_tokens_details":{"reasoning_tokens":21}}}"#,
+            r#"data: {"choices":[],"usage":{"completion_tokens":41,"prompt_tokens":null}}"#,
+            r#"data: {"choices":[],"usage":{}}"#,
+            "data: [DONE]",
+        ]).unwrap();
+        assert_eq!(
+            r.usage,
+            Usage {
+                prompt: 2500,
+                cached: 1200,
+                output: 41,
+                reasoning: 21
+            }
+        );
+        assert!(r.usage_reported);
+
+        let (r, _) = feed(&[
+            r#"data: {"choices":[],"usage":{"input_tokens":10,"cache_read_input_tokens":60}}"#,
+            r#"data: {"choices":[],"usage":{"cache_creation_input_tokens":30,"output_tokens":40}}"#,
+            r#"data: {"choices":[],"usage":{"cache_read_input_tokens":0,"output_tokens":80}}"#,
+            "data: [DONE]",
+        ])
+        .unwrap();
+        assert!(r.usage_reported);
+        assert_eq!(
+            r.usage,
+            Usage {
+                prompt: 40,
+                cached: 0,
+                output: 80,
+                reasoning: 0
+            }
+        );
+    }
+
+    #[test]
+    fn partial_usage_estimates_missing_totals_but_keeps_reported_components() {
+        let (r, _) = feed(&[
+            r#"data: {"choices":[{"delta":{"content":"12345678","reasoning":"abcd"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"reasoning_tokens":11}}"#,
+            "data: [DONE]",
+        ]).unwrap();
+        assert!(!r.usage_reported);
+        assert_eq!(
+            r.usage,
+            Usage {
+                prompt: 500,
+                cached: 0,
+                output: 13,
+                reasoning: 11
+            }
+        );
+        let (r, _) = feed(&[
+            r#"{"choices":[{"message":{"content":"12345678"},"finish_reason":"stop"}],"usage":{}}"#,
+        ])
+        .unwrap();
+        assert!(!r.usage_reported);
+        assert_eq!(r.usage.output, 2);
+    }
+
+    #[test]
+    fn partial_usage_is_not_a_measured_cache_miss_and_zero_is_not_missing() {
+        let (r, _) = feed(&[
+            r#"data: {"choices":[],"usage":{"output_tokens":5,"input_tokens_details":{"cached_tokens":600}}}"#,
+            "data: [DONE]",
+        ]).unwrap();
+        assert!(!r.usage_reported);
+        assert_eq!((r.usage.prompt, r.usage.cached), (600, 600));
+        let mut ctx = crate::context::Context::new("system");
+        let (_, verdict) = ctx.audit(&r.usage, r.usage_reported, true);
+        assert_eq!(verdict, crate::events::CacheVerdict::Unknown);
+
+        let (zero, _) = feed(&[
+            r#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":0}}"#,
+            "data: [DONE]",
+        ])
+        .unwrap();
+        assert!(zero.usage_reported);
+        assert_eq!(zero.usage.output, 0);
+    }
+
+    #[tokio::test]
+    async fn partial_usage_books_the_actual_prompt_or_output_and_never_prompts_a_retry() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for usage in [
+                json!({"output_tokens": 72}),
+                json!({"prompt_tokens": 500}),
+                json!({}),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                whole_request(&mut socket).await;
+                let body = json!({"choices":[{"message":{"content":"12345678"},"finish_reason":"stop"}],"usage":usage}).to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let mut p = OpenAiProvider::new(&format!("http://{address}/v1"), "k", "m", Dialect::OpenAi)
+            .unwrap();
+        p.max_retries = 0;
+        let messages = [Message::user("hi")];
+        let tools = json!([]);
+        let ask = || ChatRequest {
+            messages: &messages,
+            tools: &tools,
+            effort: Effort::High,
+            max_tokens: 80,
+            reasoning_cap: 0,
+        };
+        let estimate = est_tokens(&p.body(&ask()).to_string());
+        let cancel = CancellationToken::new();
+        for expected in [(estimate, 72), (500, 2), (estimate, 2)] {
+            let r = p.chat(ask(), &mut |_| {}, &cancel).await.unwrap();
+            assert_eq!(r.retries, 0);
+            assert!(!r.usage_reported);
+            assert_eq!((r.usage.prompt, r.usage.output), expected);
+        }
+        server.await.unwrap();
     }
 
     #[test]

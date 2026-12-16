@@ -72,6 +72,8 @@ pub struct ScriptResult {
     pub failed_steps: Vec<u64>,
     pub edited: Vec<String>,
     empty_test_epoch: Option<u64>,
+    /// A completed command already compared the files with the previous fingerprint.
+    saw_workspace: bool,
 }
 
 pub struct Runner<'a> {
@@ -903,6 +905,7 @@ impl Runner<'_> {
             res.edited.push(path);
         }
         if let Some(meta) = &out.shell {
+            res.saw_workspace |= meta.completed.is_some();
             let input = str_arg(args, "stdin");
             let python_source = tools::shell::python_reads_source(&meta.cmd);
             let empty_source = python_source && input.is_none_or(|code| code.trim().is_empty());
@@ -925,19 +928,25 @@ impl Runner<'_> {
                     .evidence
                     .passed(format!("`{}`", one_line(&meta.cmd, 100)));
             }
-            if verified
+            let mut independent = verified
                 && !inspection_only(&meta.cmd)
                 && !loads_only(&meta.cmd)
                 && !input.is_some_and(imports_only)
                 && self.sess.evidence.epoch == epoch_before
-                && !self.sess.watches.is_auto_cmd(&meta.cmd, &self.sess.ws.cwd)
-            {
-                self.sess.evidence.passed_beyond_watch();
-            }
+                && !self.sess.watches.is_auto_cmd(
+                    &meta.cmd,
+                    meta.completed
+                        .as_ref()
+                        .map_or(&self.sess.ws.cwd, |r| &r.cwd),
+                );
             // An explicit run satisfies a standing check only for the state it observed. It still
             // counts as an attempt if it changed the workspace.
-            if let Some(run) = meta.completed.as_ref().filter(|_| input.is_none()) {
+            if self.sess.features.watches
+                && input.is_none()
+                && let Some(run) = &meta.completed
+            {
                 let promote = args.get("watch").and_then(Value::as_bool) != Some(false);
+                let had_auto = self.sess.watches.items.iter().any(|w| w.auto);
                 let seen = watches::observe_with_promotion(
                     self.sess,
                     &meta.cmd,
@@ -945,6 +954,11 @@ impl Runner<'_> {
                     epoch_before,
                     promote,
                 );
+                // Adopting the project's first test command establishes the baseline.
+                // It cannot also be a second, independent check of the spec.
+                if !had_auto && self.sess.watches.is_auto_cmd(&meta.cmd, &run.cwd) {
+                    independent = false;
+                }
                 for r in &seen.reports {
                     self.sink.emit(EventKind::Watch {
                         turn: self.turn,
@@ -967,6 +981,9 @@ impl Runner<'_> {
                         self.sess.evidence.passed_beyond_watch();
                     }
                 }
+            }
+            if independent {
+                self.sess.evidence.passed_beyond_watch();
             }
         }
         out
@@ -1061,6 +1078,8 @@ impl Runner<'_> {
                 .evidence
                 .after_command(&self.sess.ws, "a background job", self.sess.deadline)
                 .await;
+        } else if !res.saw_workspace {
+            self.sess.recheck_workspace().await;
         }
         let unverified = str_arg(args, "unverified")
             .map(str::trim)
@@ -2438,6 +2457,180 @@ mod tests {
         ] {
             let (_, _, events) = run(&mut s, &[("shell", json!({"cmd": cmd}))]).await;
             assert_eq!(statuses(&events), vec![StepStatus::Ok], "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_masked_script_error_cannot_be_promoted_to_a_passing_watch() {
+        let mut s = test_session("script-masked-auto", Features::sage());
+        std::fs::write(s.ws.root.join("tests.sh"), "grep -qx changed file\n").unwrap();
+        let cmd = "python3 -c '('\nsh tests.sh";
+        assert!(watches::test_like(cmd));
+        let (_, _, events) = run(
+            &mut s,
+            &[
+                ("write", json!({"path": "file", "content": "changed\n"})),
+                ("shell", json!({"cmd": cmd, "expect_exit": "0"})),
+            ],
+        )
+        .await;
+        assert_eq!(
+            statuses(&events),
+            vec![StepStatus::Ok, StepStatus::Surprise]
+        );
+        assert!(
+            !s.evidence.fresh(),
+            "the same failed command certified the change"
+        );
+        let (next, _, _) = run(&mut s, &[("finish", json!({"summary":"done"}))]).await;
+        assert!(next.finished.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_masked_script_error_fails_both_a_watch_and_a_manual_rerun() {
+        let mut s = test_session("script-masked-watch", Features::sage());
+        std::fs::write(s.ws.root.join("tests.sh"), "echo finished\n").unwrap();
+        let cmd = "python3 -c '1/0'; sh tests.sh";
+        let expect = Expect::from_args(&json!({"expect_has":"finished"}));
+        s.watches.set("check", cmd, s.ws.cwd.clone(), expect);
+        let (report, _, _) = run(
+            &mut s,
+            &[
+                ("write", json!({"path":"file","content":"new"})),
+                ("finish", json!({"summary":"done"})),
+            ],
+        )
+        .await;
+        assert_eq!(s.watches.items[0].state, WatchState::Fail);
+        assert!(report.finished.is_none());
+        let (_, _, events) = run(&mut s, &[("shell", json!({"cmd":cmd}))]).await;
+        assert_eq!(statuses(&events), vec![StepStatus::Surprise]);
+        assert_eq!(s.watches.items[0].state, WatchState::Fail);
+        assert!(!s.evidence.fresh());
+    }
+
+    #[tokio::test]
+    async fn a_restored_check_covers_only_the_files_it_observed() {
+        let mut s = test_session("script-restored-check", Features::sage());
+        run(
+            &mut s,
+            &[
+                ("write", json!({"path":"file","content":"changed\n"})),
+                (
+                    "shell",
+                    json!({"cmd":"grep -qx changed file","expect_exit":"0"}),
+                ),
+            ],
+        )
+        .await;
+        assert!(s.evidence.fresh() && s.watches.items.is_empty());
+        let saved = s.checkpoint();
+        let finish = [("finish", json!({"summary":"done"}))];
+        let mut legacy = saved.clone();
+        legacy.evidence.as_mut().unwrap().fingerprint = None;
+        s.restore(legacy);
+        assert!(
+            !s.evidence.fresh(),
+            "a saved result alone cannot identify the files"
+        );
+        for changed in [false, true] {
+            let mut resumed = Session::new(s.ws.clone(), s.dir.clone(), s.features, None).unwrap();
+            if changed {
+                std::fs::write(s.ws.root.join("file"), "external\n").unwrap();
+            }
+            resumed.restore(saved.clone());
+            let (out, _, _) = run(&mut resumed, &finish).await;
+            assert_eq!(out.finished.is_some_and(|f| f.verified), !changed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watched_check_is_invalidated_by_an_out_of_band_edit() {
+        let mut s = test_session("script-external-edit", Features::sage());
+        std::fs::write(s.ws.root.join("tests.sh"), "grep -qx changed file\n").unwrap();
+        run(
+            &mut s,
+            &[
+                ("write", json!({"path":"file","content":"changed\n"})),
+                ("shell", json!({"cmd":"sh tests.sh","expect_exit":"0"})),
+            ],
+        )
+        .await;
+        assert!(s.watches.all_pass_at(s.evidence.epoch));
+        std::fs::write(s.ws.root.join("file"), "external\n").unwrap();
+        let (out, _, _) = run(&mut s, &[("finish", json!({"summary":"done"}))]).await;
+        assert!(out.finished.is_none());
+        assert_eq!(s.watches.items[0].state, WatchState::Fail);
+    }
+
+    #[tokio::test]
+    async fn the_first_auto_watch_is_not_its_own_independent_check() {
+        for (spec, promote) in [(true, true), (true, false), (false, true)] {
+            let mut s = test_session("script-first-watch", Features::sage());
+            if spec {
+                std::fs::write(s.ws.root.join("SPEC.md"), "Rules\n").unwrap();
+            }
+            std::fs::write(s.ws.root.join("tests.sh"), "grep -qx changed file\n").unwrap();
+            let (result, _, _) = run(
+                &mut s,
+                &[
+                    ("write", json!({"path": "file", "content": "changed\n"})),
+                    (
+                        "shell",
+                        json!({"cmd": "sh tests.sh", "expect_exit": "0", "watch": promote}),
+                    ),
+                    ("finish", json!({"summary": "done"})),
+                ],
+            )
+            .await;
+            assert_eq!(s.watches.items.len(), usize::from(promote));
+            if spec && promote {
+                assert!(result.finished.is_none());
+                assert!(result.observations[2].1.starts_with("[review]"));
+                assert!(!s.evidence.verified_beyond_watch());
+                // One review only: the gate cannot force an endless loop.
+                let (next, _, _) = run(&mut s, &[("finish", json!({"summary": "reviewed"}))]).await;
+                assert!(next.finished.is_some_and(|f| f.verified));
+            } else {
+                assert!(result.finished.is_some_and(|f| f.verified));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_suite_does_not_verify_a_change_even_without_watches() {
+        for features in [
+            Features::sage(),
+            Features::sage().without("watches").unwrap(),
+        ] {
+            let mut s = test_session("script-skipped", features);
+            std::fs::write(s.ws.root.join("tests.sh"), "cat results\n").unwrap();
+            let (result, _, _) = run(
+                &mut s,
+                &[
+                    ("write", json!({"path":"results", "content":"Ran 2 tests in 0.01s\n\nOK (skipped=2)\n"})),
+                    ("shell", json!({"cmd":"sh tests.sh","expect_exit":"0"})),
+                    ("finish", json!({"summary":"done"})),
+                ],
+            ).await;
+            assert!(result.finished.is_none());
+            assert!(!s.evidence.fresh());
+            assert!(s.watches.items.is_empty());
+            assert!(result.observations[2].1.contains("ran 0 tests"));
+            let (result, _, _) = run(
+                &mut s,
+                &[
+                    (
+                        "edit",
+                        json!({"path":"results", "old":"skipped=2","new":"skipped=1"}),
+                    ),
+                    ("shell", json!({"cmd":"sh tests.sh","expect_exit":"0"})),
+                    ("finish", json!({"summary":"done"})),
+                ],
+            )
+            .await;
+            assert!(result.finished.is_some_and(|f| f.verified));
+            assert_eq!(s.watches.items.len(), usize::from(features.watches));
         }
     }
 

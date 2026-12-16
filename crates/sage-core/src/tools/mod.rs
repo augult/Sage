@@ -113,6 +113,8 @@ pub struct Completed {
     /// Directory the command started in.
     pub cwd: std::path::PathBuf,
     pub code: Option<i32>,
+    /// The line exited zero after a failed script, so its status cannot certify a watch.
+    pub masked_script_error: bool,
     pub ms: u64,
     /// The bounded display excerpt.
     pub text: String,
@@ -127,7 +129,7 @@ pub struct ShellMeta {
     pub ok: bool,
     /// The model predicted the outcome and was right: this counts as evidence.
     pub held_explicit: bool,
-    /// Present only while watches are in use.
+    /// Also used by the finish gate to detect empty test runs without watches.
     pub completed: Option<Completed>,
 }
 
