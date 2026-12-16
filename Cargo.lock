@@ -3010,6 +3010,7 @@ version = "0.4.3"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "ignore",

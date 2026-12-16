@@ -283,8 +283,13 @@ pub struct EvidenceState {
 const PARTIAL_VIEW: &str = " (the workspace is too large to see every change a command makes)";
 
 impl Evidence {
-    pub fn fresh(&self) -> bool {
+    /// Whether a workspace check could see all changes.
+    pub(crate) fn workspace_visible(&self) -> bool {
         !self.partial_view
+    }
+
+    pub fn fresh(&self) -> bool {
+        self.workspace_visible()
             && (self.epoch == 0
                 || self
                     .verified

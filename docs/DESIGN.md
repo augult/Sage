@@ -61,10 +61,11 @@ start of a task or of any follow-up message, in the CLI's task and in the deskto
 The goal belongs to the session and is kept with it. It stays active across follow-up messages until
 a check finds it met (recorded as met, and it no longer gates what follows) or it is cleared. A run
 that is about to end gets one check per attempt, at most three per message: a `NOT MET` answer sends
-the model back with its reasons; after the third the run ends as usual, says in its evidence that the
-goal is not met, and the goal stays active. A check that cannot be made or read never fails the run.
-On the last reply the budget allows the check is still made so that the result is recorded, but
-nothing can follow it. The checks are paid for like any request and show in the session's figures
+the model back with its reasons. If there are no checks or replies left, the run ends incomplete
+and the goal stays active. An unavailable or truncated check also leaves the run incomplete.
+The judge sees the full condition, or no check runs if that would exceed the context budget. A
+verdict cannot certify files that changed during review. A terminal file-contract failure skips
+the judge entirely. The checks are paid for like any request and show in the session's figures
 (`goal_checks`). They work the same in every mode.
 
 ## Continuing a session

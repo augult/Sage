@@ -108,6 +108,12 @@ pub struct Stats {
     /// USD at list prices; meaningful only when `priced`.
     pub cost: f64,
     pub priced: bool,
+    /// At least one request had no applicable price. If also priced, cost is a subtotal.
+    #[serde(default)]
+    pub unpriced_usage: bool,
+    /// Some token counts were estimated instead of returned by the provider.
+    #[serde(default)]
+    pub estimated_usage: bool,
     /// Tool output that exists on disk but was never put in front of the model.
     pub hidden_bytes: u64,
     pub repairs: u32,
