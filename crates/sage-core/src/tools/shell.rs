@@ -161,6 +161,18 @@ async fn exec_with_input(
 }
 
 impl Exec {
+    // A traceback a program caught and printed itself is no failure: where the shell notes
+    // failures, a command has to have failed too.
+    pub(crate) fn masked_script_error(&self, cmd: &str) -> bool {
+        matches!(&self.end, ExecEnd::Exited(exit) if exit.code == Some(0))
+            && self.failed_before_end != Some(false)
+            && (cmd.contains('\n') || cmd.contains(';'))
+            && (self.text.contains("\nSyntaxError:")
+                || self.text.contains("Traceback (most recent call last):"))
+            && !cmd.contains("SyntaxError")
+            && !cmd.contains("Traceback")
+    }
+
     /// Recover a complete capture for predicates without expanding the model's excerpt.
     pub async fn predicate_text(&self, sess: &Session, needed: bool) -> Option<String> {
         const MAX_PREDICATE_BYTES: u64 = 16 * 1024 * 1024;
@@ -456,6 +468,7 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
                 .is_some_and(Expect::has_output_predicates)
         });
     let predicate_text = ex.predicate_text(sess, needs_output).await;
+    let masked_script_err = ex.masked_script_error(&cmd);
     match ex.end {
         ExecEnd::Budget => StepOutput::error("the run's time budget expired"),
         ExecEnd::Cancelled => StepOutput {
@@ -494,28 +507,13 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
             }
         }
         ExecEnd::Exited(exit) => {
-            let mut verdict = guard::check_capture(
+            let verdict = check_script(
                 expect.as_ref(),
                 exit.code,
                 predicate_text.as_deref().unwrap_or(&ex.text),
                 ex.output_complete || predicate_text.is_some(),
+                masked_script_err,
             );
-            // A traceback printed by a command that then failed, with the line going on to exit 0.
-            // One that a program caught and printed itself is no failure: where the shell notes
-            // failures, a command has to have failed too.
-            let masked_script_err = exit.code == Some(0)
-                && ex.failed_before_end != Some(false)
-                && (cmd.contains('\n') || cmd.contains(';'))
-                && (ex.text.contains("\nSyntaxError:")
-                    || ex.text.contains("Traceback (most recent call last):"))
-                && !cmd.contains("SyntaxError")
-                && !cmd.contains("Traceback");
-            if masked_script_err {
-                verdict.held = false;
-                verdict
-                    .violations
-                    .push("an earlier command in the multi-line script failed with an unhandled Python error before the final command exited 0".into());
-            }
             let ok = exit.code == Some(0) && !masked_script_err;
             let dur = fmt_duration(ex.ms);
             // Unpredicted, `grep` that finds nothing or `diff` of files that differ has answered,
@@ -568,6 +566,11 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
                 return out;
             }
 
+            let lines = if !ok && answer.is_none() {
+                crate::text::fold_failure(lines, &ex.spill)
+            } else {
+                lines
+            };
             if held {
                 let head = format!(
                     "[ok] {}{} · {dur}",
@@ -657,10 +660,13 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
                 out.observation = obs;
             }
             out.hidden_bytes = shown_all.saturating_sub(out.observation.len() as u64);
-            if let (true, Some(meta)) = (sess.features.watches, out.shell.as_mut()) {
+            if (sess.features.watches || sess.features.gate)
+                && let Some(meta) = out.shell.as_mut()
+            {
                 meta.completed = Some(Completed {
                     cwd,
                     code: exit.code,
+                    masked_script_error: masked_script_err,
                     ms: ex.ms,
                     text: ex.text,
                     output_complete: ex.output_complete,
@@ -670,6 +676,22 @@ pub async fn run(sess: &mut Session, args: &Value, cancel: &CancellationToken) -
             out
         }
     }
+}
+
+/// Foreground runs and watches must agree when a line hides an earlier script error.
+pub(crate) fn check_script(
+    expect: Option<&Expect>,
+    code: Option<i32>,
+    text: &str,
+    complete: bool,
+    masked_script_error: bool,
+) -> guard::Verdict {
+    let mut verdict = guard::check_capture(expect, code, text, complete);
+    if masked_script_error {
+        verdict.held = false;
+        verdict.violations.push("an earlier command in the multi-line script failed with an unhandled Python error before the final command exited 0".into());
+    }
+    verdict
 }
 
 #[cfg(test)]
@@ -850,6 +872,70 @@ mod tests {
         )
         .await;
         assert_eq!(small.observation.lines().nth(1), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn a_buried_failure_survives_without_changing_predicates_or_the_saved_log() {
+        let mut s = test_session("buried-failure", Features::sage());
+        let cmd = "for i in {1..100}; do echo \"test suite::item_$i ... ok\"; done; \
+                   echo 'test suite::broken ... FAILED'; echo 'AssertionError: expected 3, got 4'; \
+                   for i in {101..200}; do echo \"test suite::item_$i ... ok\"; done; \
+                   echo 'test result: FAILED'; exit 1";
+        let out = sh(
+            &mut s,
+            json!({"cmd": cmd, "expect_exit": "0", "expect_has": "suite::item_50 ... ok"}),
+        )
+        .await;
+        assert_eq!(out.status, StepStatus::Surprise);
+        assert_eq!(out.violations, ["expected exit 0, got exit 1"]);
+        let text = &out.observation;
+        assert!(text.contains("AssertionError: expected 3, got 4"), "{text}");
+        assert!(text.contains("suite::broken ... FAILED"));
+        assert!(text.contains("suite::item_1 ... ok") && text.contains("suite::item_200 ... ok"));
+        assert!(text.ends_with("test result: FAILED") && text.contains("out:1"));
+        assert!(!text.contains("suite::item_50 ... ok"));
+        assert!(text.len() < 500, "{text}");
+        let saved = std::fs::read_to_string(s.spill_path("out:1").unwrap()).unwrap();
+        assert_eq!(saved.lines().count(), 203);
+        assert!(saved.contains("suite::item_50 ... ok"));
+
+        let original = bound(
+            &squeeze(&saved),
+            s.limits.fail_head,
+            s.limits.fail_tail,
+            s.limits.fail_chars,
+            Some("out:1"),
+        );
+        assert!(!original.text.contains("AssertionError"));
+        let shown = text.split_once('\n').unwrap().1;
+        assert!(shown.len() * 5 < original.text.len());
+
+        // The same compression on a failed watch must not affect its digest or verdict.
+        let idx = s.watches.set("noisy", cmd, s.ws.cwd.clone(), None);
+        let report = crate::watches::run_one(&mut s, idx, &CancellationToken::new()).await;
+        assert_eq!(report.state, crate::watches::WatchState::Fail);
+        assert!(report.detail.contains("AssertionError: expected 3, got 4"));
+        assert!(report.detail.contains("out:2"));
+        let again = crate::watches::run_one(&mut s, idx, &CancellationToken::new()).await;
+        assert_eq!(again.change, crate::watches::WatchChange::Same);
+        assert!(!again.detail.contains("AssertionError"));
+
+        let predicted = sh(&mut s, json!({"cmd": cmd, "expect_exit": "1"})).await;
+        assert_eq!(predicted.status, StepStatus::Ok);
+        assert!(
+            predicted
+                .observation
+                .contains("AssertionError: expected 3, got 4")
+        );
+
+        // A successful inspection is not a failure excerpt, even when it prints test rows.
+        let inspect = sh(
+            &mut s,
+            json!({"cmd": "for i in {1..12}; do echo \"test suite::item_$i ... ok\"; done"}),
+        )
+        .await;
+        assert_eq!(inspect.status, StepStatus::Ok);
+        assert!(inspect.observation.contains("suite::item_6 ... ok"));
     }
 
     #[tokio::test]

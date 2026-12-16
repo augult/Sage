@@ -451,7 +451,28 @@ impl Agent {
             .map(|max| max.saturating_sub(self.stats.requests - self.requests_before))
     }
 
+    /// An exit other than `finish` must not claim success on the strength of a single spot
+    /// check while a standing check is failing or has not seen the final files.
+    fn unchecked_watch(&self) -> Option<&str> {
+        if !self.sess.features.watches {
+            return None;
+        }
+        self.sess
+            .watches
+            .items
+            .iter()
+            .find(|w| w.state != watches::WatchState::Pass || w.epoch != self.sess.evidence.epoch)
+            .map(|w| w.name.as_str())
+    }
+
+    fn verified(&self) -> bool {
+        self.sess.evidence.fresh() && self.unchecked_watch().is_none()
+    }
+
     fn evidence_text(&self) -> String {
+        if let Some(name) = self.unchecked_watch() {
+            return format!("watch {name} has no passing result for the current files");
+        }
         let ev = &self.sess.evidence;
         match &ev.verified {
             _ if !ev.caveat().is_empty() => {
@@ -503,13 +524,14 @@ impl Agent {
     }
 
     /// The replies this run can still be expected to ask for, the next one included: with no better
-    /// information about as many again as it has had (at least four), and never more than its turn
-    /// limit and the time it has left allow at the pace so far.
+    /// information about as many again as it has had (at least four), capped by the remaining
+    /// turns, requests (including retries already spent) and time at the pace so far.
     fn replies_left(&self, turns_used: u32, run_started: Instant) -> f64 {
         let mut left = f64::from(
             turns_used
                 .max(4)
-                .min(self.cfg.max_turns.saturating_sub(turns_used)),
+                .min(self.cfg.max_turns.saturating_sub(turns_used))
+                .min(self.remaining_requests().unwrap_or(u32::MAX)),
         );
         if let (Some(at), true) = (self.sess.deadline, turns_used > 0) {
             let per_reply = run_started.elapsed().as_secs_f64() / f64::from(turns_used);
@@ -526,7 +548,7 @@ impl Agent {
         Outcome {
             status: FinishStatus::Budget,
             summary: format!("Stopped: the {what} was reached before the task was finished."),
-            verified: self.sess.evidence.fresh(),
+            verified: self.verified(),
             evidence: self.evidence_text(),
         }
     }
@@ -799,7 +821,7 @@ impl Agent {
                 break Outcome {
                     status: FinishStatus::Stopped,
                     summary: "Stopped by the user.".into(),
-                    verified: self.sess.evidence.fresh(),
+                    verified: self.verified(),
                     evidence: self.evidence_text(),
                 };
             }
@@ -815,7 +837,7 @@ impl Agent {
                 break Outcome {
                     status: FinishStatus::Budget,
                     summary: "Stopped: the model was cut off three times in a row for reasoning without acting, and the reply it was given after that was the last.".into(),
-                    verified: self.sess.evidence.fresh(),
+                    verified: self.verified(),
                     evidence: self.evidence_text(),
                 };
             }
@@ -992,7 +1014,7 @@ impl Agent {
                     break Outcome {
                         status: FinishStatus::Error,
                         summary: e.to_string(),
-                        verified: self.sess.evidence.fresh(),
+                        verified: self.verified(),
                         evidence: self.evidence_text(),
                     };
                 }
@@ -1111,7 +1133,7 @@ impl Agent {
                         break Outcome {
                             status: FinishStatus::Error,
                             summary: message,
-                            verified: self.sess.evidence.fresh(),
+                            verified: self.verified(),
                             evidence: self.evidence_text(),
                         };
                     }
@@ -1151,10 +1173,11 @@ impl Agent {
                     self.ctx.push(Message::user(format!("[harness] {msg}")));
                     continue;
                 }
+                self.sess.recheck_workspace().await;
                 let outcome = Outcome {
                     status: FinishStatus::Yielded,
                     summary: resp.content,
-                    verified: self.sess.evidence.fresh(),
+                    verified: self.verified(),
                     evidence: self.evidence_text(),
                 };
                 match self
@@ -1212,7 +1235,7 @@ impl Agent {
                 let tools: Vec<Tool> = calls.iter().filter_map(|c| c.tool).collect();
                 let only_changes = !tools.is_empty()
                     && tools.iter().all(|t| matches!(t, Tool::Edit | Tool::Write));
-                let checked = self.sess.evidence.epoch > 0 && self.sess.evidence.fresh();
+                let checked = self.sess.evidence.epoch > 0 && self.verified();
                 let needs_spec_check = checked
                     && !self.sess.evidence.verified_beyond_watch()
                     && !self.sess.evidence.reviewed
@@ -1294,7 +1317,7 @@ impl Agent {
                 break Outcome {
                     status: FinishStatus::Yielded,
                     summary: asked.question,
-                    verified: self.sess.evidence.fresh(),
+                    verified: self.verified(),
                     evidence: self.evidence_text(),
                 };
             }
@@ -1502,7 +1525,7 @@ impl Agent {
                     *outcome = Outcome {
                         status: FinishStatus::Stopped,
                         summary: "Stopped by the user.".into(),
-                        verified: self.sess.evidence.fresh(),
+                        verified: self.verified(),
                         evidence: self.evidence_text(),
                     };
                     return None;

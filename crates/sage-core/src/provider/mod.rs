@@ -157,7 +157,7 @@ pub struct ChatResponse {
     pub reasoning: String,
     pub calls: Vec<ToolCall>,
     pub usage: Usage,
-    /// False when the provider sent no usage block and the numbers are estimates.
+    /// False if either the input or output total had to be estimated.
     pub usage_reported: bool,
     pub finish: String,
     pub retries: u32,

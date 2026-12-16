@@ -337,6 +337,9 @@ impl Evidence {
         self.git_first = state.fingerprint.as_ref().is_some_and(|f| f.via_git);
         self.fingerprint = state.fingerprint;
         self.partial_view = state.partial_view;
+        if self.epoch > 0 && self.fresh() && self.fingerprint.is_none() {
+            self.changed("a restart without a saved workspace fingerprint");
+        }
         self.message_epoch = state.epoch;
         self.beyond_watch_epoch = None;
         self.reviewed = false;
@@ -619,6 +622,29 @@ impl Session {
                 .evidence
                 .changed("the work before a restart, whose checks were not kept"),
             None => {}
+        }
+    }
+
+    /// Before reusing a result from an earlier reply or a checkpoint, confirm that it still
+    /// describes the files on disk. A check in this same reply already took that look.
+    pub(crate) async fn recheck_workspace(&mut self) {
+        let ev = &mut self.evidence;
+        if !self.features.gate || ev.fingerprint.is_none() {
+            return;
+        }
+        let checked = ev
+            .verified
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == ev.epoch);
+        let watched = self.features.watches
+            && self
+                .watches
+                .items
+                .iter()
+                .any(|w| w.state != crate::watches::WatchState::Unknown && w.epoch == ev.epoch);
+        if checked || watched {
+            ev.after_command(&self.ws, "a change outside this reply", self.deadline)
+                .await;
         }
     }
 

@@ -431,6 +431,111 @@ async fn a_question_ends_the_run_and_the_answer_is_the_next_message() {
 }
 
 #[tokio::test]
+async fn an_expected_negative_watch_needs_no_retry_or_extra_request() {
+    let turns = vec![
+        fixed(MockTurn::calls(
+            "",
+            vec![
+                ("edit", json!({"path":"n.txt","old":"beta","new":"BETA"})),
+                (
+                    "shell",
+                    json!({"cmd":"grep -qx beta n.txt","expect_exit":"1"}),
+                ),
+            ],
+        )),
+        fixed(MockTurn::calls(
+            "",
+            vec![("finish", json!({"summary":"done"}))],
+        )),
+    ];
+    let mut r = rig("agent-watch-negative", AgentConfig::new("mock"), turns);
+    let sess = &mut r.agent.sess;
+    let expect = crate::guard::Expect::from_args(&json!({"expect_exit":"1"}));
+    sess.watches.set(
+        "no-beta",
+        "grep -qx beta n.txt",
+        sess.ws.cwd.clone(),
+        expect,
+    );
+    let original = sess.watches.specs();
+    let out = r.agent.run("fix".into(), &CancellationToken::new()).await;
+    assert_eq!(
+        (out.status, out.verified),
+        (FinishStatus::Done, true),
+        "{}",
+        out.evidence
+    );
+    assert_eq!(r.agent.sess.watches.specs(), original);
+    assert_eq!(requests(&r).len(), 2);
+    assert_eq!(
+        events(&r)
+            .iter()
+            .filter(|e| matches!(e, EventKind::Watch { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn prose_does_not_reuse_evidence_after_an_external_edit() {
+    let turns = vec![
+        fixed(MockTurn::calls(
+            "",
+            vec![
+                ("edit", json!({"path":"n.txt","old":"beta","new":"BETA"})),
+                (
+                    "shell",
+                    json!({"cmd":"grep -qx BETA n.txt","expect_exit":"0"}),
+                ),
+                ("finish", json!({"summary":"done"})),
+            ],
+        )),
+        fixed(MockTurn::say("Reported.")),
+    ];
+    let mut cfg = AgentConfig::new("mock");
+    cfg.interactive = true;
+    let mut r = rig("agent-watch-prose", cfg, turns);
+    let cancel = CancellationToken::new();
+    let first = r.agent.run("fix".into(), &cancel).await;
+    assert!(first.verified && requests(&r).len() == 1);
+    std::fs::write(r.agent.sess.ws.root.join("n.txt"), "external\n").unwrap();
+    let out = r.agent.run("report".into(), &cancel).await;
+    assert_eq!((out.status, out.verified), (FinishStatus::Yielded, false));
+    assert_eq!(requests(&r).len(), 2);
+}
+
+#[tokio::test]
+async fn a_failing_watch_overrides_a_passing_spot_check_on_prose_exit() {
+    let turns = vec![
+        fixed(MockTurn::calls(
+            "",
+            vec![
+                ("edit", json!({"path":"n.txt","old":"beta","new":"BETA"})),
+                (
+                    "shell",
+                    json!({"cmd":"grep -qx BETA n.txt","expect_exit":"0"}),
+                ),
+            ],
+        )),
+        fixed(MockTurn::say("Done.")),
+    ];
+    let mut cfg = AgentConfig::new("mock");
+    cfg.interactive = true;
+    let mut r = rig("agent-watch-exit", cfg, turns);
+    let sess = &mut r.agent.sess;
+    sess.watches
+        .set("check", "grep -qx beta n.txt", sess.ws.cwd.clone(), None);
+    let out = r.agent.run("fix".into(), &CancellationToken::new()).await;
+    assert_eq!(out.status, FinishStatus::Yielded);
+    assert_eq!(
+        r.agent.sess.watches.items[0].state,
+        crate::watches::WatchState::Fail
+    );
+    assert!(!out.verified, "{}", out.evidence);
+    assert!(out.evidence.contains("watch") && out.evidence.contains("check"));
+}
+
+#[tokio::test]
 async fn prose_with_unchecked_changes_gets_one_reminder_then_is_accepted_as_unverified() {
     let turns = vec![
         fixed(MockTurn::calls(
@@ -2145,6 +2250,46 @@ async fn what_a_cut_or_failed_reply_streamed_is_booked() {
         ),
         (1000, 900, 100, 100)
     );
+}
+
+#[tokio::test]
+async fn the_request_cap_after_retries_limits_whether_rebuying_the_prefix_can_pay() {
+    // At these prices and sizes two more readings cannot pay for rewriting the
+    // suffix, but three can. Ten replies consumed twelve requests in this run.
+    for (cap, pays) in [(14, false), (15, true)] {
+        let cfg = AgentConfig {
+            max_requests: Some(cap),
+            ..AgentConfig::new("mock")
+        };
+        let mut r = rig(&format!("decay-cap-{cap}"), cfg, vec![]);
+        r.agent.sess.prices = prices_for("glm-5.3");
+        r.agent.requests_before = 5;
+        r.agent.stats.requests = 17;
+        r.agent
+            .ctx
+            .push_tool("old", "x".repeat(40_000), "[old]".into());
+        for i in 0..KEEP_RECENT_MESSAGES {
+            r.agent
+                .ctx
+                .push_tool(&format!("new{i}"), "y".repeat(2_000), "[new]".into());
+        }
+        let (drop, suffix) = r.agent.ctx.decay_estimate(KEEP_RECENT_MESSAGES, true);
+        let prices = r.agent.sess.prices.unwrap();
+        assert_eq!(
+            prices.decay_pays_off(drop / 4, suffix / 4, f64::from(cap - 12)),
+            pays
+        );
+        let before = r.agent.provider.wire_messages(&r.agent.ctx.messages);
+        r.agent.maybe_decay(10, false, Instant::now());
+        let after = r.agent.provider.wire_messages(&r.agent.ctx.messages);
+        assert_eq!(before != after, pays, "request limit {cap}");
+        assert_eq!(
+            events(&r)
+                .iter()
+                .any(|e| matches!(e, EventKind::Decay { .. })),
+            pays
+        );
+    }
 }
 
 #[tokio::test]
