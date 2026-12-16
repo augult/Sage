@@ -4,19 +4,24 @@
 //! one, and its run is followed here until it ends: Ctrl-C stops it, an approval is one key, and
 //! a question the model asks is answered with the next message (a number picks a choice).
 
-use super::{Paint, Printer, k, parse_run, pct};
+mod activity;
+mod markdown;
+mod panel;
+
+use super::{Paint, Printer, parse_run};
 use crossterm::event::{self as term, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    ColumnarMenu, Completer, CompletionResult, DefaultHinter, EditCommand, EditMode, Emacs,
-    FileBackedHistory, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
-    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, Signal,
-    Span, StatusLine, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
+    Completer, CompletionResult, DefaultHinter, EditCommand, EditMode, Emacs, ExampleHighlighter,
+    FileBackedHistory, Highlighter, IdeMenu, MenuBuilder, Prompt, PromptEditMode,
+    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
+    ReedlineRawEvent, Signal, Span, StatusLine, StyledText, Suggestion, ValidationResult,
+    Validator, default_emacs_keybindings,
 };
-use sage_core::events::{Channel, Event, EventKind, FinishStatus, Stats};
+use sage_core::events::{Channel, Event, EventKind, FinishStatus, GoalState};
 use sage_core::harness::{Changes, Harness, SessionMeta, SessionStatus, StartRequest};
-use sage_core::util::{fmt_duration, one_line};
+use sage_core::util::one_line;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
@@ -24,10 +29,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 /// Sage green, from the 256-colour palette.
 const ACCENT: u8 = 108;
 const MENU: &str = "complete";
+const MENU_ROWS: u16 = 5;
 
 struct Command {
     name: &'static str,
@@ -127,6 +134,16 @@ const COMMANDS: &[Command] = &[
         about: "tokens, cost and time of this session",
     },
     Command {
+        name: "details",
+        args: "[reply]",
+        about: "expand activity for the latest or a numbered reply",
+    },
+    Command {
+        name: "progress",
+        args: "[on|off]",
+        about: "toggle midway messages while Sage works",
+    },
+    Command {
         name: "verbose",
         args: "",
         about: "show reasoning and every observation",
@@ -149,6 +166,7 @@ struct View {
     cwd: PathBuf,
     /// The line as the completer last saw it: what Enter decides by while a menu is open.
     typed: String,
+    sending: bool,
     footer: String,
     providers: Vec<(String, String)>,
     models: Vec<String>,
@@ -358,6 +376,10 @@ impl Completer for Complete {
                 ("auto", "edit and run commands without asking"),
                 ("ask", "ask before every edit and command"),
             ]),
+            "progress" => fixed(&[
+                ("on", "show midway messages"),
+                ("off", "keep them in activity only"),
+            ]),
             "goal" => fixed(&[("clear", "drop the goal")]),
             _ => Vec::new(),
         };
@@ -370,7 +392,22 @@ impl Completer for Complete {
     }
 }
 
-struct Line;
+const SENT_GRAY: Color = Color::Fixed(236);
+
+fn sent_marker(marker: &str) -> String {
+    Style::new()
+        .on(SENT_GRAY)
+        .fg(Color::Fixed(ACCENT))
+        .bold()
+        .paint(marker)
+        .to_string()
+}
+
+fn sent_style() -> Style {
+    Style::new().fg(Color::Fixed(255)).on(SENT_GRAY)
+}
+
+struct Line(Shared);
 
 impl Prompt for Line {
     fn render_prompt_left(&self) -> Cow<'_, str> {
@@ -380,10 +417,18 @@ impl Prompt for Line {
         Cow::Borrowed("")
     }
     fn render_prompt_indicator(&self, _mode: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed("› ")
+        if self.0.lock().unwrap().sending {
+            Cow::Owned(sent_marker(" ›  "))
+        } else {
+            Cow::Borrowed("› ")
+        }
     }
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("  ")
+        if self.0.lock().unwrap().sending {
+            Cow::Owned(sent_marker("    "))
+        } else {
+            Cow::Borrowed("  ")
+        }
     }
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
         let failing = match search.status {
@@ -404,15 +449,21 @@ struct Footer {
 }
 
 impl StatusLine for Footer {
-    fn status(&mut self, _line: &str, _pos: usize, columns: u16, _ansi: bool) -> String {
+    fn status(&mut self, line: &str, _pos: usize, columns: u16, _ansi: bool) -> String {
         let columns = (columns as usize).max(20);
+        // The picker replaces the usual footer. Reserve its footprint before
+        // opening it so the conversation stays anchored even at the bottom.
+        if line.starts_with('/') && !line.starts_with("//") {
+            let hint = markdown::clip("  ↑ ↓ browse    Enter select    Esc dismiss", columns - 1);
+            return Paint { on: self.color }.dim(hint);
+        }
         let rule = "─".repeat(columns - 1);
         let info = one_line(&self.view.lock().unwrap().footer, columns.saturating_sub(4));
-        if self.color {
-            format!("\x1b[2m{rule}\n  {info}\x1b[0m")
-        } else {
-            format!("{rule}\n  {info}")
-        }
+        let padding = "\n ".repeat(usize::from(MENU_ROWS - 1));
+        format!(
+            "{}{padding}",
+            Paint { on: self.color }.dim(&format!("{rule}\n  {info}"))
+        )
     }
 }
 
@@ -453,13 +504,35 @@ impl EditMode for Keys {
 }
 
 /// A line that ends in `\` goes on to the next.
-struct Continues;
+struct Continues(Shared, bool);
+
+struct SentHighlight(Shared, ExampleHighlighter);
+
+impl Highlighter for SentHighlight {
+    fn highlight(&self, line: &str, cursor: usize) -> StyledText {
+        if !self.0.lock().unwrap().sending {
+            return self.1.highlight(line, cursor);
+        }
+        // Only pad the final paint. The original buffer goes to history and the agent.
+        let mut painted = StyledText::new();
+        painted.push((sent_style(), line.to_owned()));
+        let used = line.rsplit('\n').next().unwrap_or("").width() + 4;
+        let padding = width().saturating_sub(used + 1).min(2);
+        painted.push((sent_style(), " ".repeat(padding)));
+        painted
+    }
+}
 
 impl Validator for Continues {
     fn validate(&self, line: &str) -> ValidationResult {
         if line.ends_with('\\') {
             ValidationResult::Incomplete
         } else {
+            let text = line.trim();
+            self.0.lock().unwrap().sending = self.1
+                && !text.is_empty()
+                && !text.starts_with('!')
+                && (!text.starts_with('/') || text.starts_with("//"));
             ValidationResult::Complete
         }
     }
@@ -467,6 +540,16 @@ impl Validator for Continues {
 
 fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
     let mut keys = default_emacs_keybindings();
+    for (modifiers, key) in [
+        (KeyModifiers::CONTROL, KeyCode::Char('o')),
+        (KeyModifiers::NONE, KeyCode::F(2)),
+    ] {
+        keys.add_binding(
+            modifiers,
+            key,
+            ReedlineEvent::ExecuteHostCommand("details".into()),
+        );
+    }
     keys.add_binding(
         KeyModifiers::NONE,
         KeyCode::Tab,
@@ -501,7 +584,11 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
         );
     }
-    let menu = ColumnarMenu::default()
+    let menu = IdeMenu::default()
+        .with_max_completion_height(MENU_ROWS)
+        .with_max_description_height(1)
+        .with_max_description_width(78)
+        .with_padding(1)
         .with_name(MENU)
         .with_marker("› ")
         .with_text_style(Style::new())
@@ -544,7 +631,11 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .with_hinter(Box::new(
             DefaultHinter::default().with_style(Style::new().dimmed()),
         ))
-        .with_validator(Box::new(Continues))
+        .with_validator(Box::new(Continues(view.clone(), color)))
+        .with_highlighter(Box::new(SentHighlight(
+            view.clone(),
+            ExampleHighlighter::new(vec![]),
+        )))
         .with_status_line(Box::new(Footer {
             view: view.clone(),
             color,
@@ -636,32 +727,96 @@ struct Spinner {
     frame: usize,
     since: Instant,
     doing: String,
+    color: bool,
+    updates: VecDeque<String>,
+    displayed: usize,
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl Spinner {
     const FRAMES: [&'static str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-    fn draw(&mut self) {
+    fn draw(&mut self, counts: &activity::Counts) {
         if !self.on {
             return;
+        }
+        if !self.shown {
+            eprint!("\x1b[?25l");
+            let (cols, height) = terminal::size().unwrap_or((80, 24));
+            let max_rows = (height as usize).saturating_sub(5);
+            let mut rows = VecDeque::new();
+            for message in self.updates.iter().rev() {
+                let lines = markdown::render(
+                    message,
+                    (cols as usize).saturating_sub(6).min(112),
+                    self.color,
+                );
+                for line in lines.into_iter().rev().take(max_rows - rows.len()) {
+                    rows.push_front(line);
+                }
+                if rows.len() == max_rows {
+                    break;
+                }
+            }
+            self.displayed = rows.len();
+            for row in rows {
+                eprintln!("  {row}");
+            }
         }
         let frame = Self::FRAMES[self.frame % Self::FRAMES.len()];
         self.frame += 1;
         let secs = self.since.elapsed().as_secs();
+        let mut detail = counts.description();
+        if !detail.is_empty() {
+            detail.insert_str(0, " · ");
+        }
         let text = one_line(
-            &format!("{} · {secs}s · ctrl-c stops", self.doing),
+            &format!("{}{detail} · {secs}s · ctrl-c stops", self.doing),
             width().saturating_sub(6),
         );
-        eprint!("\r\x1b[2K  \x1b[38;5;{ACCENT}m{frame}\x1b[0m \x1b[2m{text}\x1b[0m");
+        if self.color {
+            eprint!("\r\x1b[2K  \x1b[38;5;{ACCENT}m{frame}\x1b[0m \x1b[2m{text}\x1b[0m");
+        } else {
+            eprint!("\r\x1b[2K  {frame} {text}");
+        }
         let _ = std::io::stderr().flush();
         self.shown = true;
     }
 
+    fn update(&mut self, message: &str, counts: &activity::Counts) {
+        let message = message.trim();
+        if message.is_empty() || self.updates.back().is_some_and(|s| s == message) {
+            return;
+        }
+        self.erase();
+        self.updates.push_back(message.to_owned());
+        let limit = terminal::size().map_or(24, |(_, h)| h as usize);
+        while self.updates.len() > limit {
+            self.updates.pop_front();
+        }
+        self.draw(counts);
+    }
+
+    fn erase(&mut self) {
+        if self.shown {
+            if self.displayed > 0 {
+                eprint!("\x1b[{}A", self.displayed);
+            }
+            eprint!("\r\x1b[J");
+            self.shown = false;
+        }
+    }
+
     fn clear(&mut self) {
         if self.shown {
-            eprint!("\r\x1b[2K");
+            self.erase();
+            eprint!("\x1b[?25h");
             let _ = std::io::stderr().flush();
-            self.shown = false;
         }
     }
 }
@@ -682,6 +837,7 @@ struct Chat {
     /// What changes about the session with the next message to it.
     pending: Changes,
     verbose: bool,
+    progress: bool,
     /// The choices of the question the last run ended on, for an answer by number.
     choices: Vec<String>,
     /// Ctrl-C pressed at an empty prompt: a second one quits.
@@ -823,6 +979,7 @@ impl Chat {
         *self.view.lock().unwrap() = View {
             cwd: self.cwd.clone(),
             typed: String::new(),
+            sending: false,
             footer: parts.join(" · "),
             providers,
             models,
@@ -834,7 +991,7 @@ impl Chat {
     fn banner(&self) {
         let state = self.h.state();
         let (provider, model) = self.target();
-        let inner = width().clamp(44, 78) - 4;
+        let inner = width().saturating_sub(1).min(78) - 4;
         let rows: Vec<(String, String)> = vec![
             (
                 format!("◆ Sage {}", state.version),
@@ -887,11 +1044,11 @@ impl Chat {
         for (plain, painted) in &rows {
             // Too long for the box (a deep folder): cut the plain text, as cutting the painted
             // one could split a colour code.
-            let (painted, plain) = if plain.chars().count() > inner {
-                let cut = one_line(plain, inner - 1);
-                (cut.clone(), cut.chars().count())
+            let (painted, plain) = if plain.width() > inner {
+                let cut = format!("{}…", markdown::clip(plain, inner - 1));
+                (cut.clone(), cut.width())
             } else {
-                (painted.clone(), plain.chars().count())
+                (painted.clone(), plain.width())
             };
             eprintln!(
                 "{} {painted}{} {}",
@@ -909,16 +1066,14 @@ impl Chat {
                 self.accent("/connect openrouter"),
             );
         }
-        eprintln!(
-            "  {}",
-            self.paint
-                .dim("Type a task, or / for commands · @ attaches a file · ! runs a shell command")
-        );
-        eprintln!(
-            "  {}",
-            self.paint
-                .dim("Ctrl-C stops a run · Ctrl-D quits · a line ending in \\ continues")
-        );
+        for hint in [
+            "Type a task, or / for commands · @ attaches a file · ! runs a shell command",
+            "Ctrl+O activity · Ctrl+C stop · Ctrl+D quit · End a line with \\ to continue",
+        ] {
+            for line in markdown::literal(hint, width().saturating_sub(4)) {
+                eprintln!("  {}", self.paint.dim(&line));
+            }
+        }
     }
 
     fn help(&self) {
@@ -939,6 +1094,10 @@ impl Chat {
                 "run a shell command yourself; the model does not see it",
             ),
             ("Tab", "complete a command, an argument or a path"),
+            (
+                "Ctrl-O, F2",
+                "toggle activity above the answer (←/→ for other replies)",
+            ),
             ("Ctrl-R", "search earlier messages"),
             ("Alt-Enter, \\", "new line"),
             ("Ctrl-C", "stop a run; twice at an empty prompt quits"),
@@ -1010,6 +1169,27 @@ impl Chat {
             "diff" => self.diff(),
             "status" => self.status(),
             "cost" | "stats" | "usage" => self.cost(),
+            "details" | "tools" => self.details(arg, false),
+            "progress" => {
+                let enabled = match arg {
+                    "" => !self.progress,
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        self.fail("Use /progress, /progress on or /progress off.");
+                        return Flow::Go;
+                    }
+                };
+                self.progress = enabled;
+                let path = PathBuf::from(self.h.state().data_dir).join("cli-progress.txt");
+                let value = if enabled { "on" } else { "off" };
+                self.ok(&format!("Midway messages {value}"));
+                if let Err(e) = std::fs::write(path, value) {
+                    self.fail(&format!(
+                        "Changed for this session only. Could not save preference ({e})"
+                    ));
+                }
+            }
             "verbose" => {
                 self.verbose = !self.verbose;
                 self.ok(if self.verbose {
@@ -1117,15 +1297,60 @@ impl Chat {
             meta.stats.turns,
             tilde(&self.cwd)
         ));
-        let last = events.into_iter().rev().find_map(|e| match e.kind {
-            EventKind::Finish { summary, .. } if !summary.trim().is_empty() => Some(summary),
-            _ => None,
-        });
-        if let Some(summary) = last {
-            eprintln!(
-                "{}",
-                self.paint.dim(&super::indent(summary.trim(), "    ", 8))
-            );
+        self.choices.clear();
+        if let Some(last) = activity::replies(&events).last() {
+            if let Some(labels) = last.iter().rev().find_map(|e| match &e.kind {
+                EventKind::Question { choices, .. } => {
+                    Some(choices.iter().map(|c| c.label.clone()).collect())
+                }
+                _ => None,
+            }) {
+                self.choices = labels;
+            }
+            activity::print_reply(last, width(), &self.paint);
+        }
+    }
+
+    fn details(&self, arg: &str, hotkey: bool) {
+        let Some(id) = &self.session else {
+            if !hotkey {
+                self.note("Send a message first.");
+            }
+            return;
+        };
+        let events = match self.h.events(id) {
+            Ok(events) => events,
+            Err(e) => return self.fail(&e),
+        };
+        let replies = activity::replies(&events);
+        if replies.is_empty() {
+            if !hotkey {
+                self.note("No completed replies yet.");
+            }
+            return;
+        }
+        let index = if arg.is_empty() {
+            replies.len() - 1
+        } else if let Ok(n) = arg.trim_start_matches('#').parse::<usize>()
+            && (1..=replies.len()).contains(&n)
+        {
+            n - 1
+        } else {
+            return self.fail(&format!(
+                "Use /details with a reply number from 1 to {}.",
+                replies.len()
+            ));
+        };
+        if !std::io::stderr().is_terminal() {
+            for line in activity::details(replies[index], width(), &self.paint, self.verbose) {
+                eprintln!("{line}");
+            }
+            return;
+        }
+        if let Err(e) =
+            tokio::task::block_in_place(|| panel::show(&replies, index, &self.paint, self.verbose))
+        {
+            self.fail(&format!("Cannot display activity ({e})"));
         }
     }
 
@@ -1541,6 +1766,16 @@ impl Chat {
 
     /// Sends a message to the session, or opens one with it.
     async fn message(&mut self, typed: &str) {
+        // A greeting is a UI interaction. Starting the project agent here would
+        // eagerly gather workspace context and could even run preflight checks.
+        if self.choices.is_empty()
+            && self.start.goal.is_none()
+            && self.start.skills.is_empty()
+            && greeting(typed)
+        {
+            eprintln!("\n  Hello! What would you like to work on?");
+            return;
+        }
         let mut text = typed.to_string();
         if let Ok(n) = text.trim().parse::<usize>()
             && (1..=self.choices.len()).contains(&n)
@@ -1612,22 +1847,27 @@ impl Chat {
         };
         let started = Instant::now();
         let mut spinner = Spinner {
-            on: self.color,
+            on: std::io::stderr().is_terminal(),
+            color: self.color,
+            updates: VecDeque::new(),
+            displayed: 0,
             shown: false,
             frame: 0,
             since: started,
             doing: "starting".into(),
         };
         let mut queue: VecDeque<Event> = backlog.into_iter().filter(|e| e.seq > after).collect();
-        let mut stats = Stats::default();
-        let mut ended: Option<FinishStatus> = None;
+        let mut events = Vec::new();
+        let mut counts = activity::Counts::default();
+        let mut last_seq = after;
         let mut stopping = false;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut interrupt = Box::pin(tokio::signal::ctrl_c());
         eprintln!();
+        spinner.draw(&counts);
         'run: loop {
             while let Some(ev) = queue.pop_front() {
-                if ev.seq != 0 && ev.seq <= after {
+                if ev.seq != 0 && ev.seq <= last_seq {
                     continue;
                 }
                 spinner.doing = match &ev.kind {
@@ -1640,16 +1880,17 @@ impl Chat {
                         channel: Channel::Content,
                         ..
                     } => "writing".into(),
-                    EventKind::StepStart { tool, summary, .. } => {
-                        one_line(&format!("{tool} {summary}"), 60)
-                    }
-                    EventKind::StepEnd { .. } | EventKind::Watch { .. } => "working".into(),
+                    EventKind::StepStart { .. }
+                    | EventKind::StepEnd { .. }
+                    | EventKind::Watch { .. } => "working".into(),
+                    EventKind::Retry { .. } => "retrying".into(),
                     _ => std::mem::take(&mut spinner.doing),
                 };
                 if ev.kind.transient() {
                     continue;
                 }
-                spinner.clear();
+                last_seq = last_seq.max(ev.seq);
+                counts.record(&ev.kind);
                 match &ev.kind {
                     EventKind::SessionStart { .. } | EventKind::User { .. } => {}
                     EventKind::Approval {
@@ -1659,12 +1900,13 @@ impl Chat {
                         reason,
                         ..
                     } => {
+                        spinner.clear();
                         eprintln!(
                             "    {} {} {}  {}",
                             self.paint.yellow("?"),
-                            self.paint.bold(tool),
-                            summary,
-                            self.paint.dim(&format!("({reason})"))
+                            self.paint.bold(&markdown::clean(tool)),
+                            markdown::clean(summary),
+                            self.paint.dim(&format!("({})", markdown::clean(reason)))
                         );
                         eprint!(
                             "      allow? {} {}  ",
@@ -1691,48 +1933,64 @@ impl Chat {
                         }
                     }
                     EventKind::Question { choices, .. } => {
-                        printer.print(&ev);
                         self.choices = choices.iter().map(|c| c.label.clone()).collect();
                     }
-                    // The question is shown on its own, with its choices: not as a step too.
-                    EventKind::StepEnd { .. }
-                        if printer
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(tool, ..)| tool == "ask") =>
-                    {
-                        printer.pending = None;
+                    EventKind::Finish { .. } => {
+                        events.push(ev);
+                        spinner.clear();
+                        activity::print_reply(&events, width(), &self.paint);
+                        return;
                     }
-                    // What a watch tells the model runs long; a person needs its first words.
-                    EventKind::Watch { detail, name, .. } if !self.verbose => {
-                        let line = match detail.lines().next() {
-                            Some(first) if !first.is_empty() => first.to_string(),
-                            _ => format!("watch {name}: still passing"),
-                        };
-                        eprintln!(
-                            "    {} {}",
-                            self.paint.cyan("◦"),
-                            one_line(&line, width().saturating_sub(7))
-                        );
+                    // Show/clear are local commands. They never emit a Finish.
+                    EventKind::Goal {
+                        state: GoalState::Shown | GoalState::Cleared,
+                        ..
+                    } => {
+                        spinner.clear();
+                        printer.print(&ev);
+                        return;
                     }
-                    EventKind::Stats { stats: now } => stats = now.clone(),
-                    EventKind::Finish { status, .. } => {
-                        // A run that ends on a question has said everything in asking it.
-                        if !(*status == FinishStatus::Yielded && !self.choices.is_empty()) {
-                            printer.print(&ev);
+                    EventKind::Model {
+                        reasoning,
+                        calls,
+                        content,
+                        ..
+                    } => {
+                        if self.verbose && !reasoning.trim().is_empty() {
+                            spinner.clear();
+                            for line in
+                                markdown::literal(reasoning.trim(), width().saturating_sub(6))
+                            {
+                                eprintln!("    {}", self.paint.dim(&line));
+                            }
                         }
-                        ended = Some(*status);
+                        if self.progress
+                            && !calls.is_empty()
+                            && !content.contains("<tool_call>")
+                            && !calls.iter().any(|c| c.id.starts_with("text_"))
+                        {
+                            spinner.update(content, &counts);
+                        }
                     }
-                    _ => printer.print(&ev),
+                    EventKind::Error { .. } => {}
+                    _ if self.verbose => {
+                        spinner.clear();
+                        printer.print(&ev);
+                    }
+                    _ => {}
                 }
-            }
-            if ended.is_some() {
-                break;
+                events.push(ev);
             }
             tokio::select! {
                 ev = rx.recv() => match ev {
                     Ok(ev) => queue.push_back(ev),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Transient text can overrun the channel. Recover persisted events
+                        // so the disclosure, approval prompts and final reply stay complete.
+                        if let Ok(missed) = self.h.events_since(id, last_seq) {
+                            queue.extend(missed);
+                        }
+                    }
                     Err(_) => break 'run,
                 },
                 _ = &mut interrupt => {
@@ -1746,30 +2004,36 @@ impl Chat {
                     eprintln!("  {}", self.paint.yellow("stopping… (Ctrl-C again to return to the prompt)"));
                     let _ = self.h.stop(id);
                 },
-                _ = tick.tick() => spinner.draw(),
+                _ = tick.tick() => spinner.draw(&counts),
             }
         }
         spinner.clear();
-        let cost = if stats.cost <= 0.0 && !stats.priced {
-            String::new()
-        } else {
-            format!(" · ${:.4} so far", stats.cost)
-        };
-        eprintln!(
-            "  {}",
-            self.paint.dim(&format!(
-                "└ {} · {} turns · {} tokens in ({} cached), {} out{cost}",
-                fmt_duration(started.elapsed().as_millis() as u64),
-                stats.turns,
-                k(stats.prompt_tokens),
-                pct(stats.cached_tokens, stats.prompt_tokens),
-                k(stats.output_tokens),
-            ))
-        );
-        if !self.choices.is_empty() {
-            self.note("answer with a number, or in your own words");
+        if !stopping {
+            self.fail("Session closed before a reply arrived.");
         }
     }
+}
+
+fn greeting(text: &str) -> bool {
+    let words = text
+        .trim()
+        .trim_end_matches(['!', '.', '?', ' ', '👋'])
+        .to_ascii_lowercase();
+    matches!(
+        words.as_str(),
+        "hello"
+            | "hi"
+            | "hey"
+            | "hello there"
+            | "hi there"
+            | "hey there"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+            | "howdy"
+            | "yo"
+            | "hej"
+    ) || text.trim() == "👋"
 }
 
 /// The commands that begin as `typed` does, by its first two characters: what an unknown command
@@ -1865,6 +2129,11 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         autonomy: if ask { "ask".into() } else { "auto".into() },
         pending: Changes::default(),
         verbose: opts.verbose,
+        progress: std::fs::read_to_string(
+            PathBuf::from(h.state().data_dir).join("cli-progress.txt"),
+        )
+        .ok()
+        .is_none_or(|s| s.trim() != "off"),
         choices: Vec::new(),
         quitting: false,
     };
@@ -1886,13 +2155,30 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         } else {
             first
         };
-        eprintln!("{} {first}", chat.accent("›"));
+        if color {
+            eprintln!(
+                "{}{}",
+                sent_marker(" ›  "),
+                sent_style().paint(format!("{}  ", markdown::clean(&first)))
+            );
+        } else {
+            eprintln!("› {first}");
+        }
         chat.message(&first).await;
     }
     loop {
         chat.refresh();
         eprintln!();
-        let read = tokio::task::block_in_place(|| line_editor.read_line(&Line));
+        let prompt = Line(view.clone());
+        let read = loop {
+            let signal = tokio::task::block_in_place(|| line_editor.read_line(&prompt));
+            match signal {
+                // Reedline suspends the edit buffer for a host command. Resume
+                // without adding a blank line or submitting the current draft.
+                Ok(Signal::HostCommand(cmd)) if cmd == "details" => chat.details("", true),
+                other => break other,
+            }
+        };
         let text = match read {
             Ok(Signal::Success(text)) => {
                 if names_a_key(&text) {
@@ -1961,7 +2247,10 @@ mod tests {
     #[test]
     fn a_slash_lists_the_commands_and_an_argument_lists_its_values() {
         assert_eq!(complete("/").len(), COMMANDS.len());
-        assert_eq!(complete("/pro"), ["/provider"]);
+        assert_eq!(complete("/pro"), ["/provider", "/progress"]);
+        assert_eq!(complete("/prov"), ["/provider"]);
+        assert_eq!(complete("/prog"), ["/progress"]);
+        assert_eq!(complete("/progress o"), ["on", "off"]);
         assert_eq!(
             complete("/mode"),
             ["/model"],
@@ -2031,6 +2320,22 @@ mod tests {
         assert!(close_commands("日本語で説明して").is_empty());
         assert!(close_commands("é").is_empty());
         assert_eq!(close_commands("").len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn greetings_do_not_swallow_tasks() {
+        for line in ["Hello!", "HI there 👋", "hey...", "Hej!"] {
+            assert!(greeting(line));
+        }
+        for line in [
+            "Hello! Read the docs",
+            "Hi @note.txt",
+            "hello.rs",
+            "hello world",
+            "",
+        ] {
+            assert!(!greeting(line));
+        }
     }
 
     #[test]

@@ -515,6 +515,36 @@ pub fn normalize_args(tool: Tool, args: Value) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
+/// A provider left an XML function request in prose. Never pass its parameters
+/// to the text-to-tool repair path. Preserve fenced examples and inline code.
+pub(crate) fn leaked_function(text: &str) -> bool {
+    let mut fence = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| line.starts_with(m)) {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if line.starts_with("<function=") && text.contains("<tool_call>") {
+            return true;
+        }
+        if let Some((before, after)) = line.split_once("<tool_call>")
+            && before.matches('`').count() % 2 == 0
+            && after.trim_start().starts_with("<function=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Tool calls written into the reply text instead of the structured field.
 pub fn calls_in_text(content: &str) -> Vec<ToolCall> {
     fn push(found: &mut Vec<ToolCall>, v: &Value) {
@@ -882,6 +912,16 @@ mod tests {
             repairs, 2,
             "the tool alias and the argument alias on call 1"
         );
+    }
+
+    #[test]
+    fn xml_tool_leaks_are_distinct_from_examples() {
+        let xml = "<tool_call>\n<function=shell>\n<parameter=command>echo test</parameter>\n</function>\n</tool_call>";
+        assert!(leaked_function(&format!("Checking.{xml}")));
+        assert!(leaked_function("<tool_call><function=read>"));
+        assert!(!leaked_function(&format!("```xml\n{xml}\n```")));
+        assert!(!leaked_function("Example: `<tool_call><function=shell>`"));
+        assert!(!leaked_function("<tool_call>{\"name\":\"read\"}</tool_call>"));
     }
 
     #[test]

@@ -1017,6 +1017,15 @@ impl Agent {
                 self.stats.priced = true;
             }
 
+            if self.cfg.interactive && repair::leaked_function(&resp.content) {
+                break Outcome {
+                    status: FinishStatus::Incomplete,
+                    summary: "Sage received a malformed tool request and did not run that step."
+                        .into(),
+                    verified: false,
+                    evidence: self.evidence_text(),
+                };
+            }
             let mut raw_calls = resp.calls.clone();
             let mut repairs = 0u32;
             if raw_calls.is_empty() {
