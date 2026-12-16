@@ -169,6 +169,11 @@ mod tests {
         );
 
         let out = agent.run(TASK.into(), &CancellationToken::new()).await;
+        let events = sink.events.lock().unwrap();
+        let trace: Vec<_> = events
+            .iter()
+            .filter(|kind| matches!(kind, EventKind::StepEnd { .. } | EventKind::Watch { .. }))
+            .collect();
         assert_eq!(out.status, FinishStatus::Done);
         assert!(out.verified);
         assert_eq!(out.evidence, "verified by watch tests");
@@ -178,10 +183,10 @@ mod tests {
                 agent.stats.surprises,
                 agent.stats.skipped
             ),
-            (3, 1, 1)
+            (3, 1, 1),
+            "walkthrough steps and watch results: {trace:#?}"
         );
 
-        let events = sink.events.lock().unwrap();
         let steps: Vec<(String, StepStatus)> = events
             .iter()
             .filter_map(|e| {
@@ -204,7 +209,8 @@ mod tests {
                 expect("finish", StepStatus::Skipped),
                 expect("edit", StepStatus::Ok),
                 expect("finish", StepStatus::Ok),
-            ]
+            ],
+            "walkthrough steps and watch results: {trace:#?}"
         );
         // The task is the whole first message but for the environment: the stand-in's first reply
         // reads the script and gets it, not a note that it was shown already.
