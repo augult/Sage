@@ -407,6 +407,25 @@ fn sent_style() -> Style {
     Style::new().fg(Color::Fixed(255)).on(SENT_GRAY)
 }
 
+// Fill to the terminal edge without printing into the last cell, which
+// would wrap on terminals with automatic margins.
+const GRAY_ROW: &str = "\x1b[48;5;236m\x1b[2K\x1b[0m";
+
+fn sent_message(text: &str) {
+    for (i, row) in markdown::literal(text, width().saturating_sub(6))
+        .iter()
+        .enumerate()
+    {
+        let marker = if i == 0 { " ›  " } else { "    " };
+        eprintln!(
+            "{GRAY_ROW}{}{}",
+            sent_marker(marker),
+            sent_style().paint(row)
+        );
+    }
+    eprintln!("{GRAY_ROW}");
+}
+
 struct Line(Shared);
 
 impl Prompt for Line {
@@ -418,7 +437,7 @@ impl Prompt for Line {
     }
     fn render_prompt_indicator(&self, _mode: PromptEditMode) -> Cow<'_, str> {
         if self.0.lock().unwrap().sending {
-            Cow::Owned(sent_marker(" ›  "))
+            Cow::Borrowed("")
         } else {
             Cow::Borrowed("› ")
         }
@@ -513,13 +532,9 @@ impl Highlighter for SentHighlight {
         if !self.0.lock().unwrap().sending {
             return self.1.highlight(line, cursor);
         }
-        // Only pad the final paint. The original buffer goes to history and the agent.
-        let mut painted = StyledText::new();
-        painted.push((sent_style(), line.to_owned()));
-        let used = line.rsplit('\n').next().unwrap_or("").width() + 4;
-        let padding = width().saturating_sub(used + 1).min(2);
-        painted.push((sent_style(), " ".repeat(padding)));
-        painted
+        // Reedline leaves a blank row on submit. Draw the message after
+        // read_line returns, so wrapping never changes the editable buffer.
+        StyledText::new()
     }
 }
 
@@ -2156,11 +2171,8 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             first
         };
         if color {
-            eprintln!(
-                "{}{}",
-                sent_marker(" ›  "),
-                sent_style().paint(format!("{}  ", markdown::clean(&first)))
-            );
+            eprintln!("{GRAY_ROW}");
+            sent_message(&first);
         } else {
             eprintln!("› {first}");
         }
@@ -2181,6 +2193,10 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         };
         let text = match read {
             Ok(Signal::Success(text)) => {
+                if view.lock().unwrap().sending {
+                    eprintln!("\x1b[1A{GRAY_ROW}");
+                    sent_message(&text);
+                }
                 if names_a_key(&text) {
                     let _ = line_editor.sync_history();
                     forget(&history, &text);
