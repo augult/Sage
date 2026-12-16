@@ -921,7 +921,9 @@ mod tests {
         assert!(leaked_function("<tool_call><function=read>"));
         assert!(!leaked_function(&format!("```xml\n{xml}\n```")));
         assert!(!leaked_function("Example: `<tool_call><function=shell>`"));
-        assert!(!leaked_function("<tool_call>{\"name\":\"read\"}</tool_call>"));
+        assert!(!leaked_function(
+            "<tool_call>{\"name\":\"read\"}</tool_call>"
+        ));
     }
 
     #[test]
