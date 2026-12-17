@@ -2823,8 +2823,8 @@ mod tests {
         ));
         std::fs::remove_dir_all(&cwd).unwrap();
         assert_eq!(
-            found,
-            [target.to_string_lossy(), punctuation.to_string_lossy()]
+            found.iter().map(Path::new).collect::<Vec<_>>(),
+            [target.as_path(), punctuation.as_path()]
         );
     }
 
