@@ -226,10 +226,30 @@ pub(super) fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
     lines
 }
 
+/// Activity for a completed reply is immutable. Keep one width's wrapped rows
+/// so PageUp/PageDown render a slice instead of re-wrapping the whole reply.
+#[derive(Default)]
+pub(super) struct DetailCache(Option<(usize, Vec<String>)>);
+
+impl DetailCache {
+    fn get(&mut self, events: &[Event], width: usize, p: &Paint, verbose: bool) -> &[String] {
+        if self.0.as_ref().is_none_or(|(w, _)| *w != width) {
+            self.0 = Some((width, details(events, width, p, verbose)));
+        }
+        &self.0.as_ref().expect("width was just populated").1
+    }
+}
+
+pub(super) struct PageView<'a> {
+    pub room: usize,
+    pub index: &'a mut usize,
+    pub cache: &'a mut DetailCache,
+}
+
 pub(super) fn print_reply(events: &[Event], width: usize, p: &Paint) {
     eprintln!(
         "{}",
-        reply_block(events, width, p, false, false, false, (0, &mut 0))
+        reply_block(events, width, p, false, false, false, None)
     );
 }
 
@@ -240,13 +260,12 @@ pub(super) fn reply_block(
     live: bool,
     open: bool,
     verbose: bool,
-    pager: (usize, &mut usize),
+    pager: Option<PageView<'_>>,
 ) -> String {
-    let (detail_room, page) = pager;
     let room = width.saturating_sub(4).max(1);
     let mut lines = vec![format!("  {}", header(events, room, p, live, open))];
-    if open && detail_room >= 2 {
-        lines.extend(boxed_page(events, width, p, verbose, detail_room, page));
+    if let Some(pager) = pager.filter(|pager| open && pager.room >= 2) {
+        lines.extend(boxed_page(events, width, p, verbose, pager));
     }
     lines.push(String::new());
     lines.extend(
@@ -262,16 +281,23 @@ fn boxed_page(
     width: usize,
     p: &Paint,
     verbose: bool,
-    detail_room: usize,
-    page: &mut usize,
+    PageView {
+        room: detail_room,
+        index: page,
+        cache,
+    }: PageView<'_>,
 ) -> Vec<String> {
     // Match the info banner's width and leave the terminal's final column
     // untouched. A narrow or tall history entry wraps inside its box.
     let inner = width.saturating_sub(3).min(78).saturating_sub(4);
-    let mut log = details(events, inner, p, verbose);
-    if log.is_empty() {
-        log.push(p.dim("No activity details."));
-    }
+    let log = cache.get(events, inner, p, verbose);
+    let fallback;
+    let log = if log.is_empty() {
+        fallback = [p.dim("No activity details.")];
+        &fallback
+    } else {
+        log
+    };
     let per_page = if log.len() > detail_room {
         detail_room - 1
     } else {
@@ -279,11 +305,10 @@ fn boxed_page(
     };
     let pages = log.len().div_ceil(per_page);
     *page = (*page).min(pages - 1);
-    let mut rows = log
-        .into_iter()
-        .skip(*page * per_page)
-        .take(per_page)
-        .map(|painted| (markdown::clean(&painted), painted))
+    let offset = *page * per_page;
+    let mut rows = log[offset..log.len().min(offset + per_page)]
+        .iter()
+        .map(|painted| (markdown::clean(painted), painted.clone()))
         .collect::<Vec<_>>();
     if pages > 1 {
         let label = format!("{}/{} · PgUp/PgDn", *page + 1, pages);
@@ -307,13 +332,13 @@ pub(super) fn preview(
     width: usize,
     p: &Paint,
     verbose: bool,
-    detail_room: usize,
-    page: &mut usize,
+    pager: PageView<'_>,
     shrunk: bool,
 ) -> String {
     let width = width.saturating_sub(1);
-    if width < 22 || detail_room < 2 {
-        let log = details(events, width.max(1), p, verbose);
+    if width < 22 || pager.room < 2 {
+        let log = pager.cache.get(events, width.max(1), p, verbose);
+        let page = pager.index;
         if log.is_empty() {
             return p.dim(markdown::clip("Activity · no details", width));
         }
@@ -334,7 +359,7 @@ pub(super) fn preview(
         heading
     };
     let mut lines = vec![p.dim(markdown::clip(title, width))];
-    lines.extend(boxed_page(events, width + 1, p, verbose, detail_room, page));
+    lines.extend(boxed_page(events, width + 1, p, verbose, pager));
     lines.join("\n")
 }
 
@@ -587,7 +612,19 @@ mod tests {
             note("漢字 👩‍💻 e\u{301} turned off"),
             note("this second note fills the preview"),
         ];
-        let open = reply_block(&events, 24, &p, true, true, false, (2, &mut 0));
+        let open = reply_block(
+            &events,
+            24,
+            &p,
+            true,
+            true,
+            false,
+            Some(PageView {
+                room: 2,
+                index: &mut 0,
+                cache: &mut DetailCache::default(),
+            }),
+        );
         let plain_rows: Vec<_> = open.lines().map(markdown::clean).collect();
         assert!(plain_rows[0].contains("2 notices"));
         assert!(plain_rows[1].starts_with("  ╭") && plain_rows[1].ends_with('╮'));
@@ -596,7 +633,7 @@ mod tests {
         assert!(plain_rows[4].starts_with("  ╰") && plain_rows[4].ends_with('╯'));
         assert!(plain_rows[1..5].iter().all(|row| row.width() == 23));
         assert!(open.contains("\x1b[2m╭"));
-        let closed = reply_block(&events, 24, &p, true, false, false, (2, &mut 0));
+        let closed = reply_block(&events, 24, &p, true, false, false, None);
         assert!(closed.contains("2 notices") && !closed.contains('╭'));
     }
 
@@ -607,9 +644,35 @@ mod tests {
             .map(|i| note(&format!("activity item {i}")))
             .collect::<Vec<_>>();
         let mut viewed = Vec::new();
+        let mut cache = DetailCache::default();
         for requested in 0..4 {
             let mut page = requested;
-            let block = preview(&events, 54, &p, false, 3, &mut page, false);
+            let block = preview(
+                &events,
+                54,
+                &p,
+                false,
+                PageView {
+                    room: 3,
+                    index: &mut page,
+                    cache: &mut cache,
+                },
+                false,
+            );
+            let mut same_page = requested;
+            let fresh = preview(
+                &events,
+                54,
+                &p,
+                false,
+                PageView {
+                    room: 3,
+                    index: &mut same_page,
+                    cache: &mut DetailCache::default(),
+                },
+                false,
+            );
+            assert_eq!(block, fresh);
             assert_eq!(page, requested);
             assert!(block.contains(&format!("{}/4 · PgUp/PgDn", page + 1)));
             assert!(!block.contains("/details"));
@@ -625,7 +688,46 @@ mod tests {
             );
         }
         let mut page = usize::MAX;
-        assert!(preview(&events, 54, &p, false, 3, &mut page, true).contains("activity item 7"));
+        assert!(
+            preview(
+                &events,
+                54,
+                &p,
+                false,
+                PageView {
+                    room: 3,
+                    index: &mut page,
+                    cache: &mut cache
+                },
+                true
+            )
+            .contains("activity item 7")
+        );
+        let narrow = preview(
+            &events,
+            16,
+            &p,
+            false,
+            PageView {
+                room: 1,
+                index: &mut 0,
+                cache: &mut cache,
+            },
+            true,
+        );
+        let fresh = preview(
+            &events,
+            16,
+            &p,
+            false,
+            PageView {
+                room: 1,
+                index: &mut 0,
+                cache: &mut DetailCache::default(),
+            },
+            true,
+        );
+        assert_eq!(narrow, fresh);
         assert_eq!(page, 3);
         let historical = inline_block(&events, 1, 3, 80, &p, false);
         assert!(

@@ -595,6 +595,7 @@ struct LiveReply {
     verbose: bool,
     color: bool,
     cache: Option<(usize, usize, bool, usize, String)>,
+    detail_cache: activity::DetailCache,
 }
 
 impl LiveReply {
@@ -638,7 +639,11 @@ impl LiveReply {
                     true,
                     self.open,
                     self.verbose,
-                    (detail_room, &mut self.page),
+                    Some(activity::PageView {
+                        room: detail_room,
+                        index: &mut self.page,
+                        cache: &mut self.detail_cache,
+                    }),
                 );
                 separator = "\r\n\r\n";
             } else {
@@ -654,8 +659,11 @@ impl LiveReply {
                 columns,
                 &paint,
                 self.verbose,
-                room,
-                &mut self.page,
+                activity::PageView {
+                    room,
+                    index: &mut self.page,
+                    cache: &mut self.detail_cache,
+                },
                 self.placement == ReplyPlacement::Shrunk,
             );
         }
@@ -676,7 +684,7 @@ impl LiveReply {
             false,
             false,
             self.verbose,
-            (0, &mut 0),
+            None,
         )
     }
 }
@@ -1676,6 +1684,7 @@ impl Chat {
             verbose: self.verbose,
             color: self.paint.on,
             cache: None,
+            detail_cache: activity::DetailCache::default(),
         };
         let (w, h) = terminal::size().unwrap_or((80, 24));
         if !std::io::stderr().is_terminal() || reply.detail_room(w as usize, h as usize).is_none() {
@@ -2654,6 +2663,45 @@ mod tests {
             .iter()
             .map(|s| s.value.clone())
             .collect()
+    }
+
+    #[test]
+    #[ignore = "synthetic timing probe"]
+    fn activity_page_timing_probe() {
+        let events: Vec<_> = (0..160)
+            .map(|seq| Event {
+                seq,
+                ts: seq,
+                kind: EventKind::Note {
+                    turn: 1,
+                    kind: "fixture".into(),
+                    text: format!(
+                        "{seq:03}: {}",
+                        "Measured example work and a separate test result. ".repeat(18)
+                    ),
+                },
+            })
+            .collect();
+        let mut reply = LiveReply {
+            events,
+            open: true,
+            page: 0,
+            placement: ReplyPlacement::Committed,
+            verbose: false,
+            color: false,
+            cache: None,
+            detail_cache: activity::DetailCache::default(),
+        };
+        std::hint::black_box(reply.prompt(80, 31));
+        let start = Instant::now();
+        for page in 1..=35 {
+            reply.page = page;
+            std::hint::black_box(reply.prompt(80, 31));
+        }
+        println!(
+            "35 page changes: {:.3}ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     #[test]
