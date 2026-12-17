@@ -5,7 +5,7 @@ Only responses for `index.html` are modified: the server injects `fixture.js`
 and the optional `audit.js` runner before `js/main.js`. No production entry point or production IPC code changes.
 The fixture implements synthetic Tauri IPC and window APIs in the browser.
 It does **not** exercise the Rust backend, real files, Git, network providers,
-streaming, native windows, or API credentials.
+real provider streams, native windows, or API credentials.
 
 ## Run
 
@@ -48,6 +48,8 @@ Use `/?test&audit&rich` at 940×600 and 1320×860 in both appearances.
 CI also runs the suites headlessly at both of those sizes, full HD, 1440p and 4K.
 To run it locally, run `npm install --no-save --no-package-lock playwright@1.63.0`,
 `npx playwright install chromium`, then `node check-browser.mjs` in this directory.
+
+The headless runner additionally injects synthetic live start and stream events: it checks recovery after a first or overlapping delivery gap, a failed catch-up with a visible retry beside the composer, permission prompts dismissed by an engine resolution, and navigating to a successfully started session without waiting for another listing. These scenarios use the same production app JavaScript and mock backend responses.
 
 Tests wait for app mounting and fonts, use real navigation and tab clicks,
 and compare rendered element bounds/computed styles. A failed assertion is

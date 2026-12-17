@@ -8,6 +8,14 @@ import { apply, replay, seal } from './model.js';
 
 const entries = new Map();
 const listeners = new Set();
+// Only the latest buffered text is useful during a long IPC outage. Durable events that
+// fall out can be read again; a final model event replaces any missing transient text.
+const BUFFER_LIMIT = 1024;
+
+function buffer(entry, event) {
+  if (entry.queue.length >= BUFFER_LIMIT) entry.queue.splice(0, BUFFER_LIMIT / 2);
+  entry.queue.push(event);
+}
 
 /** `listener(entry)` runs after every change to any opened session. Returns the unsubscribe function. */
 export function onChange(listener) {
@@ -40,7 +48,7 @@ export function open(meta) {
   let entry = entries.get(meta.id);
   if (!entry) {
     const stored = meta.status === 'closed' || meta.status === 'resumable';
-    entry = { id: meta.id, meta, live: !stored, resumable: meta.status === 'resumable', model: null, error: null, subscribed: false, syncing: false, queue: [], lastLive: 0 };
+    entry = { id: meta.id, meta, live: !stored, resumable: meta.status === 'resumable', model: null, error: null, subscribed: false, syncing: false, queue: [] };
     entries.set(meta.id, entry);
     sync(entry);
   }
@@ -55,10 +63,20 @@ export function open(meta) {
 async function sync(entry, incremental = false) {
   if (entry.syncing) return;
   entry.syncing = true;
+  if (entry.error) notify(entry);
+  const catchUp = incremental && entry.model && entry.subscribed;
   try {
-    if (incremental && entry.model && entry.subscribed) {
+    if (catchUp) {
+      const through = entry.queue.at(-1)?.seq ?? entry.model.lastSeq;
       const stored = await api.sessionEvents(entry.id, entry.model.lastSeq);
-      for (const event of stored) apply(entry.model, event);
+      // The snapshot includes every retained event through the event that initiated the
+      // request, or later. Do not mask a *new* dropout after the snapshot was taken.
+      const covered = Math.max(through, stored.at(-1)?.seq ?? 0);
+      const queued = entry.queue.splice(0);
+      const events = stored.concat(queued.filter((event) => event.seq <= covered));
+      events.sort((left, right) => left.seq - right.seq);
+      for (const event of events) apply(entry.model, event);
+      entry.queue = queued.filter((event) => event.seq > covered);
     } else {
       const stored = entry.live && !entry.subscribed ? await api.subscribe(entry.id, (event) => receive(entry, event)) : await api.sessionEvents(entry.id);
       entry.subscribed = entry.live;
@@ -67,15 +85,19 @@ async function sync(entry, incremental = false) {
     if (!entry.live) seal(entry.model);
     entry.error = null;
   } catch (error) {
+    // Leave the cursor and buffer in place. Applying a later event before retrying would
+    // make every missing earlier event look like a duplicate forever.
     entry.error = String(error);
+  } finally {
+    entry.syncing = false;
   }
-  entry.syncing = false;
-  entry.lastLive = 0;
-  for (const event of entry.queue.splice(0)) receive(entry, event);
+  if (!entry.error) {
+    for (const event of entry.queue.splice(0)) receive(entry, event);
+  }
   notify(entry);
 }
 
-export const reload = (entry) => sync(entry);
+export const reload = (entry) => sync(entry, Boolean(entry.model && entry.live && entry.subscribed));
 
 /**
  * A stored session that was sent a message is the engine's to run from now on: subscribe, and
@@ -92,19 +114,19 @@ export function resume(entry) {
 }
 
 function receive(entry, event) {
-  if (entry.syncing) {
-    entry.queue.push(event);
+  if (!event || !Number.isSafeInteger(event.seq)) return;
+  if (entry.syncing || entry.error) {
+    buffer(entry, event);
     return;
   }
-  if (!entry.model) return;
-  // The live feed numbers every event consecutively, so a jump means the feed lagged and events
-  // were dropped. The stored log has them: rebuild from it.
-  const lagged = entry.lastLive > 0 && event.seq > entry.lastLive + 1;
-  entry.lastLive = event.seq;
-  if (lagged) {
-    entry.queue.push(event);
+  const model = entry.model;
+  if (!model || event.seq <= model.lastSeq) return;
+  // Use the replay cursor, not the last live packet: the very first live event could
+  // already follow a gap. A transient gap costs one read; durable history is restored.
+  if (event.seq > model.lastSeq + 1) {
+    buffer(entry, event);
     sync(entry, true);
-  } else if (apply(entry.model, event)) {
+  } else if (apply(model, event)) {
     notify(entry, event);
   }
 }

@@ -109,10 +109,11 @@ const app = {
   },
 
   /** Shows a session that was just started. */
-  async opened(meta) {
-    // Subscribe before anything else: text streamed before the subscription cannot be recovered.
+  opened(meta) {
+    // Start returned the authoritative new session. Open it right away: a second IPC
+    // call would delay the view and can strand an already-running session on failure.
     store.open(meta);
-    app.sessions = await api.listSessions();
+    app.sessions = [meta, ...app.sessions.filter(({ id }) => id !== meta.id)];
     app.show({ name: 'session', id: meta.id });
   },
 
@@ -180,7 +181,10 @@ async function initialize() {
   forwardLink.addEventListener('click', () => step(1));
   mountMenuBar(document.getElementById('menubar'), { app, go, back: () => step(-1), forward: () => step(1), canGoBack: () => at > 0, canGoForward: () => at < trail.length - 1 });
   let listFrame = 0;
-  store.onChange(() => (listFrame ||= requestAnimationFrame(() => ((listFrame = 0), drawSessionList()))));
+  store.onChange((_entry, event) => {
+    // Text deltas do not change a session's sidebar title, phase, outcome or approvals.
+    if (event?.type !== 'delta') listFrame ||= requestAnimationFrame(() => ((listFrame = 0), drawSessionList()));
+  });
   try {
     await applyHooks(app);
   } catch (problem) {

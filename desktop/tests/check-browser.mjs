@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
+import { checkLive, checkStart } from './live-browser.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 process.env.HOST = '127.0.0.1';
@@ -36,6 +37,14 @@ try {
       } finally {
         await page.close();
       }
+    }
+  }
+  for (const check of [checkLive, checkStart]) {
+    try {
+      await check(browser, port);
+    } catch (error) {
+      process.exitCode = 1;
+      console.error(`${check.name} regression:`, error);
     }
   }
 } finally {

@@ -22,7 +22,9 @@ const drafts = new Map();
 export function mountSession(main, side, app, meta) {
   const entry = store.open(meta);
   const panel = mountPanel(document.getElementById('inspector-tabs'), side, { id: entry.id, title: meta.title });
-  const notice = h('div.view-message', { hidden: true });
+  const noticeText = h('p');
+  const tryAgain = h('button.btn', { type: 'button', hidden: true, onclick: () => store.reload(entry) }, 'Try again');
+  const notice = h('div.view-message', { hidden: true }, noticeText, tryAgain);
   const timelineEl = h('div.timeline');
   const scroller = h('div.timeline-scroll', notice, timelineEl);
   const jump = h('button.jump', { type: 'button', hidden: true, onclick: () => follow(true) });
@@ -32,10 +34,10 @@ export function mountSession(main, side, app, meta) {
   if (!unfolded.has(entry.id)) unfolded.set(entry.id, new Map());
   const timeline = createTimeline(timelineEl, {
     expanded: unfolded.get(entry.id),
-    canAnswer: () => entry.live && entry.model.running,
+    canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
-    canReply: () => !entry.model.running,
+    canReply: () => !entry.model.running && !entry.error,
     reply: (text) => send(text),
     openOutput: (handle) => openOutput(entry.id, handle),
   });
@@ -239,7 +241,7 @@ export function mountSession(main, side, app, meta) {
     if (awaitingRun !== null && messages() > awaitingRun) awaitingRun = null;
     if (!model.running) stopping = false;
     sendButton.hidden = model.running;
-    sendButton.disabled = sending || awaitingRun !== null;
+    sendButton.disabled = sending || awaitingRun !== null || Boolean(entry.error);
     stopButton.hidden = !model.running;
     stopButton.disabled = stopping;
     if (stopShown !== String(stopping)) {
@@ -255,7 +257,10 @@ export function mountSession(main, side, app, meta) {
 
   const tick = () => {
     const now = Date.now();
-    for (const el of main.querySelectorAll('[data-since]')) el.textContent = duration(Math.max(0, now - Number(el.dataset.since)));
+    for (const el of main.querySelectorAll('[data-since]')) {
+      const text = duration(Math.max(0, now - Number(el.dataset.since)));
+      if (el.textContent !== text) el.textContent = text;
+    }
   };
 
   let gone = false;
@@ -265,13 +270,23 @@ export function mountSession(main, side, app, meta) {
     // A send or a stop that settles after the view was left has nothing to draw into.
     if (gone) return;
     const model = entry.model;
-    notice.hidden = Boolean(model);
-    if (!model) {
-      notice.replaceChildren(
-        ...(entry.error ? [h('p', entry.error), h('button.btn', { type: 'button', onclick: () => store.reload(entry) }, 'Try again')] : [h('p', 'Loading…')]),
-      );
-      return;
+    // Initial loading belongs in the conversation. Once loaded, a reconnect error
+    // belongs beside the composer, where it stays visible regardless of scroll position.
+    if (model && notice.parentNode === scroller) {
+      main.insertBefore(notice, foot);
+      notice.classList.add('session-sync');
     }
+    notice.hidden = Boolean(model) && !entry.error;
+    if (!notice.hidden) {
+      const text = entry.error ? `${model ? 'Could not catch up with this session. ' : ''}${entry.error}` : 'Loading…';
+      if (noticeText.textContent !== text) {
+        noticeText.setAttribute('role', entry.error ? 'alert' : 'status');
+        noticeText.textContent = text;
+      }
+      tryAgain.hidden = !entry.error;
+      tryAgain.disabled = entry.syncing;
+    }
+    if (!model) return;
     timeline.update(model.items);
     renderFoot(model);
     // A run that has just ended may have changed the files and left something to push.
@@ -299,12 +314,8 @@ export function mountSession(main, side, app, meta) {
       const patched = !fullRender && timeline.stream(turn);
       fullRender = false;
       streamTurn = null;
-      if (patched) {
-        follow();
-        tick();
-      } else {
-        render();
-      }
+      if (patched) follow();
+      else render();
     });
   });
   const ticker = setInterval(tick, 200);

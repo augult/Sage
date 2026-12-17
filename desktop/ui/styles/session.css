@@ -716,6 +716,26 @@ button.row-line:focus-visible {
    effort, the model, the microphone and what sends or stops. Under the bar are the pickers for
    what is the session's rather than the message's. */
 
+.view-message.session-sync {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  margin: 0 auto;
+  padding: 4px 24px;
+  text-align: start;
+}
+
+.session-sync p {
+  max-height: 4.5em;
+  overflow: auto;
+}
+
+.session-sync .btn {
+  flex: none;
+  margin-top: 0;
+}
+
 .session-foot {
   flex: none;
   padding: 8px 24px 10px;
