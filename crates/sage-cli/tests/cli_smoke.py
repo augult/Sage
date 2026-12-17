@@ -72,6 +72,18 @@ def main():
                 first = json.loads(result.stdout)["id"]
                 saved = json.loads((state / "sessions" / first / "snapshot.json").read_bytes())
                 assert saved["autonomy"] == "auto" and not saved["interactive"]
+                for command, summary in [
+                    (["/goal"], "no goal is set"),
+                    (["/goal", "clear"], "there was no goal to clear"),
+                ]:
+                    local = subprocess.run([binary, "resume", first, "--json", *command],
+                                           cwd=work, env=env, capture_output=True, text=True, timeout=5)
+                    assert local.returncode == 0, local
+                    report = json.loads(local.stdout)
+                    assert (report["id"], report["status"], report["summary"]) == (first, "done", summary), report
+                    assert not report["verified"], report
+                    checkpoint = json.loads((state / "sessions" / first / "snapshot.json").read_bytes())
+                    assert checkpoint["turn"] == saved["turn"], checkpoint
                 session, resumed = chat(binary, ["--ask", "--resume", first, "--max-turns", "3",
                                                   "--time-budget", "19"], env, work, state, saved["turn"])
                 assert session == first and resumed["autonomy"] == "ask" and resumed["interactive"]

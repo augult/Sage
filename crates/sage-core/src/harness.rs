@@ -1200,14 +1200,31 @@ impl Harness {
         files: &[String],
         changes: Changes,
     ) -> Result<(), String> {
-        let live = match self.live(id) {
-            Ok(live) => live,
-            Err(_) if text.trim().is_empty() => return Err("the message is empty".into()),
-            Err(_) => self.revive(id, None, &changes)?,
-        };
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
+        // Reject invalid options before reviving a stored session: revival takes its lock,
+        // updates its metadata and appends a Resumed event even if no message is sent.
+        let effort = changes
+            .effort
+            .as_deref()
+            .map(|effort| {
+                EffortPolicy::parse(effort).ok_or_else(|| {
+                    format!("unknown effort {effort:?}; use low, high, max or ratchet")
+                })
+            })
+            .transpose()?;
+        let autonomy = match changes.autonomy.as_deref() {
+            Some("ask") => Some(Autonomy::Ask),
+            Some("auto") => Some(Autonomy::Auto),
+            Some(other) => return Err(format!("unknown autonomy {other:?}; use auto or ask")),
+            None => None,
+        };
+        let files = attachable(files)?;
+        let live = match self.live(id) {
+            Ok(live) => live,
+            Err(_) => self.revive(id, None, &changes)?,
+        };
         let command = goal::parse_command(text);
         let (cwd, simulated, provider, model) = {
             let meta = live.meta.lock().unwrap();
@@ -1219,7 +1236,6 @@ impl Harness {
             )
         };
         let mut added = skills::resolve(&self.inner.data_dir, Some(Path::new(&cwd)), skills)?;
-        let files = attachable(files)?;
         if matches!(command, Some(goal::Command::Show | goal::Command::Clear))
             && (!added.is_empty() || !files.is_empty())
         {
@@ -1228,6 +1244,8 @@ impl Harness {
             );
         }
         let mut retune = Retune {
+            effort,
+            autonomy,
             interactive: changes.interactive,
             max_turns: changes.max_turns,
             time_budget_secs: changes.time_budget_secs,
@@ -1253,17 +1271,6 @@ impl Harness {
             )?;
             retune.provider = Some((self.client(&resolved)?, resolved.id, resolved.model));
         }
-        if let Some(effort) = &changes.effort {
-            retune.effort = Some(EffortPolicy::parse(effort).ok_or_else(|| {
-                format!("unknown effort {effort:?}; use low, high, max or ratchet")
-            })?);
-        }
-        retune.autonomy = match changes.autonomy.as_deref() {
-            Some("ask") => Some(Autonomy::Ask),
-            Some("auto") => Some(Autonomy::Auto),
-            Some(other) => return Err(format!("unknown autonomy {other:?}; use auto or ask")),
-            None => None,
-        };
         let saved = {
             let mut meta = live.meta.lock().unwrap();
             if live.closed.is_cancelled() {

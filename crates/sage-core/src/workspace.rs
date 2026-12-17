@@ -514,8 +514,8 @@ fn stat_hash(md: &std::fs::Metadata) -> u64 {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Fingerprint {
     pub digest: u64,
-    /// Every file that counts was seen. False only for a tree too large to walk that is not a git
-    /// repository: there a change a command makes may go unnoticed.
+    /// Every file that counts was seen, or git could cover the tree. False when a walk ran out
+    /// of time, hit the file cap, or could not read an entry and git could not fill in the gaps.
     pub complete: bool,
     /// Files changed so shortly before the look that a rewrite of the same size could keep their
     /// times (`RACY_WINDOW`), with a hash of what they held.
@@ -590,8 +590,8 @@ fn content_hash(path: &Path) -> Option<u64> {
 ///
 /// It is metadata-only, but for files changed in the last moments before it (`RACY_WINDOW`), whose
 /// content is kept too: the question is "was anything touched", and it is asked around every
-/// command. The walk goes in path order, so a tree too large for it is always cut at the same
-/// files; in a git repository, what git says has changed then stands in for the whole tree.
+/// command. In a repository, git stands in for a walk that could not finish. Otherwise the
+/// file-limited prefix is taken in path order, so it is stable unless the time budget intervenes.
 pub fn fingerprint(root: &Path) -> Fingerprint {
     fingerprint_within(root, FINGERPRINT_MAX_FILES, FINGERPRINT_BUDGET)
 }
@@ -633,45 +633,27 @@ fn fingerprint_with(root: &Path, max_files: u32, budget: Duration, git_first: bo
             return from_git(racy, digest);
         }
     }
-    // The digest does not depend on the order files come in, so the walk takes them as the disk
-    // gives them, which is fastest. Only one that is cut short needs them in path order.
-    let mut racy = Racy::default();
-    if let Some(digest) = walk_digest(root, max_files, budget, &mut racy) {
-        return Fingerprint {
-            digest,
-            complete: true,
-            racy: racy.files,
-            via_git: false,
-        };
+    // The digest is order-independent, so take the files as the disk gives them. Only a walk
+    // that was cut short, rather than reaching the end with errors, needs a sorted second pass.
+    let (walked, exhausted) = walk_fingerprint(root, max_files, budget, false);
+    if walked.complete {
+        return walked;
     }
-    let mut racy = Racy::default();
-    if let Some(digest) = git_changes(root, &mut racy) {
-        return from_git(racy, digest);
-    }
-    let mut racy = Racy::default();
-    // No git to speak for the rest: the first files in path order, the same ones every time unless
-    // the clock cuts this walk too.
-    let start = Instant::now();
-    let (mut acc, mut count) = (0u64, 0u32);
-    for (path, md) in walk(root, true) {
-        if count >= max_files || (count.is_multiple_of(256) && start.elapsed() > budget) {
-            break;
+    if !git_first {
+        let mut racy = Racy::default();
+        if let Some(digest) = git_changes(root, &mut racy) {
+            return from_git(racy, digest);
         }
-        acc = acc.wrapping_add(file_digest(&path, &md));
-        racy.see(&path, &md);
-        count += 1;
     }
-    Fingerprint {
-        digest: acc ^ u64::from(count),
-        complete: false,
-        racy: racy.files,
-        via_git: false,
+    if exhausted {
+        walked
+    } else {
+        walk_fingerprint(root, max_files, budget, true).0
     }
 }
 
-/// The files under `root` that count, with their metadata: what is ignored and the derived
-/// directories are left out. `sorted` puts them in path order.
-fn walk(root: &Path, sorted: bool) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> {
+/// The entries under `root` that count: what is ignored and derived directories are left out.
+fn walk(root: &Path, sorted: bool) -> ignore::Walk {
     let mut builder = ignore::WalkBuilder::new(root);
     builder.hidden(false).follow_links(false).filter_entry(|e| {
         !e.file_name()
@@ -681,30 +663,69 @@ fn walk(root: &Path, sorted: bool) -> impl Iterator<Item = (PathBuf, std::fs::Me
     if sorted {
         builder.sort_by_file_name(|a, b| a.cmp(b));
     }
-    builder.build().flatten().filter_map(|entry| {
-        let md = entry.metadata().ok()?;
-        (!md.is_dir()).then(|| (entry.into_path(), md))
-    })
+    builder.build()
 }
 
 fn file_digest(path: &Path, md: &std::fs::Metadata) -> u64 {
     mix(fnv64(path.as_os_str().as_encoded_bytes()) ^ stat_hash(md))
 }
 
-/// The digest of every file that counts, or `None` when there are more than `max_files` or the walk
-/// takes longer than `budget`.
-fn walk_digest(root: &Path, max_files: u32, budget: Duration, racy: &mut Racy) -> Option<u64> {
+/// The digest and whether we reached the end of the iterator. Filesystem work is cooperative:
+/// a directory read cannot be interrupted, but time is checked even if no files have been found.
+fn walk_fingerprint(
+    root: &Path,
+    max_files: u32,
+    budget: Duration,
+    sorted: bool,
+) -> (Fingerprint, bool) {
     let start = Instant::now();
+    let mut entries = walk(root, sorted);
     let (mut acc, mut count) = (0u64, 0u32);
-    for (path, md) in walk(root, false) {
-        if count >= max_files || (count.is_multiple_of(256) && start.elapsed() > budget) {
-            return None;
+    let mut readable = true;
+    let mut racy = Racy::default();
+    let exhausted = loop {
+        if start.elapsed() >= budget {
+            break false;
         }
-        acc = acc.wrapping_add(file_digest(&path, &md));
-        racy.see(&path, &md);
+        let entry = entries.next();
+        if start.elapsed() >= budget {
+            break false;
+        }
+        let Some(entry) = entry else {
+            break true;
+        };
+        let Ok(entry) = entry else {
+            readable = false;
+            continue;
+        };
+        // The walker already knows the type, so don't stat every directory just to skip it.
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else {
+            readable = false;
+            continue;
+        };
+        if md.is_dir() {
+            continue;
+        }
+        if count >= max_files {
+            break false;
+        }
+        let path = entry.path();
+        acc = acc.wrapping_add(file_digest(path, &md));
+        racy.see(path, &md);
         count += 1;
-    }
-    Some(acc ^ u64::from(count))
+    };
+    (
+        Fingerprint {
+            digest: acc ^ u64::from(count),
+            complete: exhausted && readable,
+            racy: racy.files,
+            via_git: false,
+        },
+        exhausted,
+    )
 }
 
 /// `git -C root <args>`, looking only, given up on after `GIT_TIMEOUT`. Its output if it succeeded.
@@ -1149,6 +1170,46 @@ mod tests {
             fs::write(root.join("build").join(format!("{n}.js")), "x").unwrap();
         }
         assert!(small_tree(&root, 2).is_some());
+    }
+
+    #[test]
+    fn fingerprint_budget_also_covers_directories_without_files() {
+        let root = tmp("fp-empty-budget");
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        let within_budget = fingerprint_within(&root, 10, Duration::from_secs(5));
+        assert!(within_budget.complete, "there are no files to count");
+        let timed_out = fingerprint_within(&root, 10, Duration::ZERO);
+        assert!(
+            !timed_out.complete,
+            "an expired scan is not a complete look"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_does_not_claim_unreadable_directories_are_covered() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("fp-unreadable");
+        let hidden = root.join("unreadable");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("not-seen.txt"), "one").unwrap();
+        fs::write(root.join("seen.txt"), "a").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        let inaccessible = fs::read_dir(&hidden).is_err();
+        let before = fingerprint(&root);
+        fs::write(root.join("seen.txt"), "still detected").unwrap();
+        let after = fingerprint(&root);
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        // Administrators can still read mode-000 directories.
+        if inaccessible {
+            assert!(!before.complete && !after.complete);
+            assert_ne!(
+                before.digest, after.digest,
+                "accessible changes still count"
+            );
+        }
     }
 
     #[test]

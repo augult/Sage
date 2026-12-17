@@ -640,15 +640,14 @@ struct LiveReply {
     color: bool,
     cache: Option<(usize, usize, bool, usize, String)>,
     detail_cache: activity::DetailCache,
+    answer_cache: activity::AnswerCache,
 }
 
 impl LiveReply {
-    fn detail_room(&self, columns: usize, rows: usize) -> Option<usize> {
+    fn detail_room(columns: usize, rows: usize, body_rows: usize) -> Option<usize> {
         // Leave the native editor, its footer and the cursor space. An answer
         // too tall for the viewport is committed once, not partially repeated.
-        let room = columns.saturating_sub(4).max(1);
-        let body = activity::answer(&self.events, room.min(112), &Paint { on: self.color });
-        let remaining = rows.checked_sub(usize::from(MENU_ROWS) + 6 + body.len() + 4)?;
+        let remaining = rows.checked_sub(usize::from(MENU_ROWS) + 6 + body_rows + 4)?;
         (columns >= 24 && remaining >= 2).then_some(remaining.min(12))
     }
 
@@ -663,6 +662,7 @@ impl LiveReply {
         }
         self.close();
         self.cache = None;
+        self.answer_cache = activity::AnswerCache::default();
     }
 
     fn prompt(&mut self, columns: usize, rows: usize) -> String {
@@ -675,18 +675,19 @@ impl LiveReply {
         let mut block = String::new();
         let mut separator = "\r\n";
         if self.placement == ReplyPlacement::InPlace {
-            if let Some(detail_room) = self.detail_room(columns, rows) {
+            let body = self.answer_cache.rows(&self.events, columns, &paint);
+            if let Some(detail_room) = Self::detail_room(columns, rows, body.len()) {
                 block = activity::reply_block(
                     &self.events,
                     columns,
                     &paint,
+                    body,
                     true,
-                    self.open,
-                    self.verbose,
-                    Some(activity::PageView {
+                    self.open.then_some(activity::PageView {
                         room: detail_room,
                         index: &mut self.page,
                         cache: &mut self.detail_cache,
+                        verbose: self.verbose,
                     }),
                 );
                 separator = "\r\n\r\n";
@@ -694,6 +695,7 @@ impl LiveReply {
                 // Older viewport rows may already be in native scrollback.
                 // Never reprint them automatically after a shrink.
                 self.placement = ReplyPlacement::Shrunk;
+                self.answer_cache = activity::AnswerCache::default();
             }
         }
         if self.placement != ReplyPlacement::InPlace && self.open {
@@ -702,11 +704,11 @@ impl LiveReply {
                 &self.events,
                 columns,
                 &paint,
-                self.verbose,
                 activity::PageView {
                     room,
                     index: &mut self.page,
                     cache: &mut self.detail_cache,
+                    verbose: self.verbose,
                 },
                 self.placement == ReplyPlacement::Shrunk,
             );
@@ -720,16 +722,11 @@ impl LiveReply {
         painted
     }
 
-    fn static_block(&self) -> String {
-        activity::reply_block(
-            &self.events,
-            width(),
-            &Paint { on: self.color },
-            false,
-            false,
-            self.verbose,
-            None,
-        )
+    fn static_block(&mut self) -> String {
+        let columns = width();
+        let paint = Paint { on: self.color };
+        let body = self.answer_cache.rows(&self.events, columns, &paint);
+        activity::reply_block(&self.events, columns, &paint, body, false, None)
     }
 }
 
@@ -1723,11 +1720,22 @@ impl Chat {
             color: self.paint.on,
             cache: None,
             detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
         };
         let (w, h) = terminal::size().unwrap_or((80, 24));
-        if !std::io::stderr().is_terminal() || reply.detail_room(w as usize, h as usize).is_none() {
+        if !std::io::stderr().is_terminal()
+            || LiveReply::detail_room(
+                w as usize,
+                h as usize,
+                reply
+                    .answer_cache
+                    .rows(&reply.events, w as usize, &self.paint)
+                    .len(),
+            )
+            .is_none()
+        {
+            eprintln!("{}", reply.static_block());
             reply.commit();
-            activity::print_reply(&reply.events, width(), &self.paint);
         }
         self.view.lock().unwrap().live_reply = Some(reply);
     }
@@ -2729,6 +2737,7 @@ mod tests {
             color: false,
             cache: None,
             detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
         };
         std::hint::black_box(reply.prompt(80, 31));
         let start = Instant::now();
@@ -2738,6 +2747,55 @@ mod tests {
         }
         println!(
             "35 page changes: {:.3}ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    #[ignore = "synthetic timing probe"]
+    fn inline_reply_timing_probe() {
+        let mut events: Vec<_> = (0..1000)
+            .map(|seq| Event {
+                seq,
+                ts: seq,
+                kind: EventKind::Note {
+                    turn: 1,
+                    kind: "fixture".into(),
+                    text: format!("{seq:03}: An example observation to fill the activity panel."),
+                },
+            })
+            .collect();
+        events.push(Event {
+            seq: 1000,
+            ts: 1000,
+            kind: EventKind::Finish {
+                status: FinishStatus::Done,
+                summary: "Detailed **structured** answer with `source` and _emphasis_.\n"
+                    .repeat(100),
+                verified: true,
+                evidence: String::new(),
+            },
+        });
+        let mut reply = LiveReply {
+            events,
+            open: true,
+            page: 0,
+            placement: ReplyPlacement::InPlace,
+            verbose: false,
+            color: true,
+            cache: None,
+            detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
+        };
+        let initial = reply.prompt(90, 130);
+        assert!(initial.contains("structured") && initial.contains("PgUp/PgDn"));
+        let start = Instant::now();
+        for page in 1..=500 {
+            reply.page = page % 70;
+            std::hint::black_box(reply.prompt(90, 130));
+        }
+        println!(
+            "500 inline page changes: {:.3}ms",
             start.elapsed().as_secs_f64() * 1000.0
         );
     }

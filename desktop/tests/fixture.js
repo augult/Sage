@@ -53,7 +53,8 @@
       return target;
     },
     delete_session: ({ id }) => { removedSessions.add(id); },
-    start_session: ({ req }) => {
+    start_session: async ({ req }) => {
+      await window.uiFixture.onStart?.(req);
       started = { ...session, ...req, id: 'fixture-started', title: 'Started session', status: 'running' };
       startedEvents.push({ type: 'user', seq: 1, ts: Date.now(), text: req.task });
       return started;

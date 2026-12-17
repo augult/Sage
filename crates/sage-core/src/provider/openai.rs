@@ -531,14 +531,13 @@ impl OpenAiProvider {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             };
             let chunk = match next {
-                Err(_)
+                Err(_) | Ok(Some(Err(_)))
                     if !acc.finish.is_empty()
                         && lines.partial.is_empty()
                         && acc.pending_event.is_empty() =>
                 {
-                    // The provider already ended this reply at a complete event boundary.
-                    // Give its optional usage/DONE tail the normal idle interval, but do
-                    // not retry a completed answer just because the tail never arrived.
+                    // A completed reply is already available. A stall or HTTP body error
+                    // between events can lose optional usage/DONE, but not the answer.
                     break;
                 }
                 Err(_) => {
@@ -657,6 +656,12 @@ struct PartialCall {
     arguments: String,
     /// `extra_content`: where Gemini puts a call's thought signature.
     extra: Option<Value>,
+}
+
+impl PartialCall {
+    fn has_payload(&self) -> bool {
+        !self.name.is_empty() || !self.arguments.trim().is_empty()
+    }
 }
 
 /// Frame SSE (or plain JSON) lines without rescanning a prefix on every network read.
@@ -861,18 +866,11 @@ impl Accum {
             self.unchecked += c.len();
             on_delta(Delta::Content(c.to_string()));
         }
-        if self.unchecked >= LOOP_CHECK_EVERY {
+        let check_output = self.unchecked >= LOOP_CHECK_EVERY;
+        if check_output {
             self.unchecked = 0;
             if is_looping(&self.reasoning) || is_looping(&self.content) {
                 return Err(ProviderError::Degenerate);
-            }
-            let cap = if self.reasoning_cap == 0 {
-                REASONING_CAP
-            } else {
-                self.reasoning_cap
-            };
-            if self.reasoning.len() > cap && self.content.is_empty() && self.calls.is_empty() {
-                return Err(ProviderError::Overthinking(self.reasoning.len()));
             }
         }
 
@@ -922,6 +920,18 @@ impl Accum {
                 }
             }
         }
+        // A single event can deliver the last reasoning and first tool call together.
+        // Account for both before deciding the reply is thinking without acting.
+        if check_output && self.content.is_empty() {
+            let cap = if self.reasoning_cap == 0 {
+                REASONING_CAP
+            } else {
+                self.reasoning_cap
+            };
+            if self.reasoning.len() > cap && !self.calls.iter().any(PartialCall::has_payload) {
+                return Err(ProviderError::Overthinking(self.reasoning.len()));
+            }
+        }
         Ok(())
     }
 
@@ -943,7 +953,7 @@ impl Accum {
         let calls: Vec<ToolCall> = self
             .calls
             .into_iter()
-            .filter(|c| !c.name.is_empty() || !c.arguments.trim().is_empty())
+            .filter(PartialCall::has_payload)
             .enumerate()
             .map(|(i, c)| {
                 let call = ToolCall {
@@ -1378,6 +1388,73 @@ mod tests {
         assert!(matches!(two, Err(ProviderError::Network(_))));
     }
 
+    async fn reply_with_dropped_http_tail(
+        body: &'static str,
+    ) -> Result<ChatResponse, ProviderError> {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            whole_request(&mut socket).await;
+            // The connection drops after one complete HTTP chunk but before the terminal chunk.
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut p = OpenAiProvider::new(&format!("http://{address}/v1"), "k", "m", Dialect::OpenAi)
+            .unwrap();
+        p.max_retries = 0;
+        let result = p
+            .chat(
+                ChatRequest {
+                    messages: &[Message::user("hi")],
+                    tools: &json!([]),
+                    effort: Effort::High,
+                    max_tokens: 64,
+                    reasoning_cap: 0,
+                },
+                &mut |_| {},
+                &CancellationToken::new(),
+            )
+            .await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn preserves_a_finished_answer_if_the_optional_http_tail_drops() {
+        let result = reply_with_dropped_http_tail(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"full answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":79,\"completion_tokens\":2}}\n\n",
+        ))
+        .await
+        .expect("a transport drop after a completed answer must not erase the outcome");
+        assert_eq!(result.content, "full answer");
+        assert_eq!(result.finish, "stop");
+        assert_eq!(result.retries, 0);
+        assert!(result.usage_reported);
+        assert_eq!(result.usage.prompt, 79);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_http_tail_is_still_an_error_when_the_reply_or_event_is_incomplete() {
+        let (reply, event) = tokio::join!(
+            reply_with_dropped_http_tail(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"unfinished reply\"}}]}\n\n"
+            ),
+            reply_with_dropped_http_tail(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"full answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":",
+            )),
+        );
+        assert!(matches!(reply, Err(ProviderError::Network(_))));
+        assert!(matches!(event, Err(ProviderError::Network(_))));
+    }
+
     #[tokio::test]
     async fn a_stream_that_breaks_off_is_asked_for_again() {
         use tokio::io::AsyncWriteExt;
@@ -1518,6 +1595,43 @@ mod tests {
         assert!(matches!(
             feed(&["data: [DONE]"]).unwrap_err(),
             ProviderError::Protocol(_)
+        ));
+    }
+
+    #[test]
+    fn a_tool_call_in_the_same_event_counts_as_acting_for_the_reasoning_limit() {
+        let thought = "Long reasoning ".repeat(50);
+        let chunk = |function| {
+            format!(
+                "data: {}",
+                json!({"choices":[{"delta":{
+                "reasoning": &thought,
+                "tool_calls": [{"index": 0, "id": "call_1", "function": function}]
+            },"finish_reason":"tool_calls"}]})
+            )
+        };
+        let mut acted = Accum {
+            reasoning_cap: 10,
+            ..Accum::default()
+        };
+        acted
+            .feed_line(
+                chunk(json!({"name": "read", "arguments": "{\"path\":\"notes.md\"}"})).as_bytes(),
+                &mut |_| {},
+            )
+            .expect("a tool call arrived before evaluating whether this reply had only thought");
+        let reply = acted.finish().unwrap();
+        assert_eq!(reply.finish, "tool_calls");
+        assert_eq!(reply.calls[0].name, "read");
+        assert_eq!(reply.reasoning, thought);
+
+        let mut empty_call = Accum {
+            reasoning_cap: 10,
+            ..Accum::default()
+        };
+        assert!(matches!(
+            empty_call.feed_line(chunk(json!({})).as_bytes(), &mut |_| {}),
+            Err(ProviderError::Overthinking(_))
         ));
     }
 

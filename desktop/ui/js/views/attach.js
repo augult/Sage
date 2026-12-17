@@ -47,5 +47,5 @@ export function attachments({ start, value = [], onChange }) {
   }
 
   set(paths);
-  return { button, list, paths: () => paths, remove: (sent) => set(paths.filter((path) => !sent.includes(path))) };
+  return { button, list, remove: (sent) => set(paths.filter((path) => !sent.includes(path))) };
 }

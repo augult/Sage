@@ -529,6 +529,19 @@ impl Follower {
                 verified,
                 evidence,
             } => self.result = Some((*status, summary.clone(), *verified, evidence.clone())),
+            EventKind::Goal {
+                state: state @ (GoalState::Shown | GoalState::Cleared),
+                text,
+                detail,
+            } => {
+                // These local commands complete at the goal event, without a model run or Finish.
+                self.result = Some((
+                    FinishStatus::Done,
+                    goal_line(*state, text, detail),
+                    false,
+                    String::new(),
+                ));
+            }
             _ => {}
         }
     }

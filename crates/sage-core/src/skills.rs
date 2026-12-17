@@ -189,9 +189,18 @@ pub fn resolve(
     cwd: Option<&Path>,
     names: &[String],
 ) -> Result<Vec<SkillInfo>, String> {
+    let mut names = names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .peekable();
+    // Most messages carry no skills. In that case don't read the user or workspace directories.
+    if names.peek().is_none() {
+        return Ok(Vec::new());
+    }
     let all = list(data_dir, cwd);
     let mut picked: Vec<SkillInfo> = Vec::new();
-    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+    for name in names {
         let skill = all.iter().find(|s| s.name == name).ok_or_else(|| {
             format!(
                 "unknown skill {name:?}; available: {}",
@@ -375,6 +384,31 @@ mod tests {
             );
         }
         assert_eq!(serde_json::to_value(&all[0]).unwrap()["source"], "builtin");
+    }
+
+    #[test]
+    fn resolving_blank_names_selects_no_skills() {
+        let (data, cwd) = dirs("blank");
+        save_user(&data, "example", "The requested example.").unwrap();
+        assert!(resolve(&data, Some(&cwd), &[]).unwrap().is_empty());
+        assert!(
+            resolve(&data, Some(&cwd), &[String::new(), " 	".into()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            resolve(
+                &data,
+                Some(&cwd),
+                &[" ".into(), " example ".into(), "example".into()]
+            )
+            .unwrap()
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+            ["example"]
+        );
+        std::fs::remove_dir_all(data.parent().unwrap()).unwrap();
     }
 
     #[test]
