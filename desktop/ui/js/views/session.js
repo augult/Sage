@@ -13,16 +13,26 @@ import { openOutput } from './output.js';
 import { skillCommands } from './skills.js';
 import { createTimeline } from './timeline.js';
 
-// Where each session's timeline was left, what was unfolded in it and what was typed in its box
-// and not sent, so coming back loses none of them.
+// Scroll and disclosure state, and each session's composer (including any pending send).
+// An IPC request can settle after the view was left and opened again.
 const places = new Map();
 const unfolded = new Map();
 const drafts = new Map();
 
+export function forgetSessionView(id) {
+  places.delete(id);
+  unfolded.delete(id);
+  drafts.delete(id);
+}
+
 export function mountSession(main, side, app, meta) {
   const entry = store.open(meta);
+  if (!drafts.has(entry.id)) drafts.set(entry.id, { text: '', revision: 0, sending: false, awaitingRun: null, error: null, redraw: null });
+  const draft = drafts.get(entry.id);
   const panel = mountPanel(document.getElementById('inspector-tabs'), side, { id: entry.id, title: meta.title });
-  const notice = h('div.view-message', { hidden: true });
+  const noticeText = h('p');
+  const tryAgain = h('button.btn', { type: 'button', hidden: true, onclick: () => store.reload(entry) }, 'Try again');
+  const notice = h('div.view-message', { hidden: true }, noticeText, tryAgain);
   const timelineEl = h('div.timeline');
   const scroller = h('div.timeline-scroll', notice, timelineEl);
   const jump = h('button.jump', { type: 'button', hidden: true, onclick: () => follow(true) });
@@ -32,10 +42,10 @@ export function mountSession(main, side, app, meta) {
   if (!unfolded.has(entry.id)) unfolded.set(entry.id, new Map());
   const timeline = createTimeline(timelineEl, {
     expanded: unfolded.get(entry.id),
-    canAnswer: () => entry.live && entry.model.running,
+    canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
-    canReply: () => !entry.model.running,
+    canReply: () => !entry.model.running && !entry.error,
     reply: (text) => send(text),
     openOutput: (handle) => openOutput(entry.id, handle),
   });
@@ -80,20 +90,20 @@ export function mountSession(main, side, app, meta) {
   }
 
   // Follow-up box. Typing ahead is fine; sending waits for the run to end.
-  let draftRevision = 0;
   const box = h('textarea', {
     id: 'followup',
     rows: 1,
     'aria-label': 'Follow-up message',
     placeholder: 'Follow-up',
     oninput: () => {
-      draftRevision++;
+      draft.revision++;
+      draft.text = box.value;
       fitBox(box);
       markIdle(sendButton, box);
     },
     onkeydown: (event) => skills.key(event) || onSendKey(event, send),
   });
-  box.value = drafts.get(entry.id) ?? '';
+  box.value = draft.text;
   // Skills go with the next message, as commands typed into the box. What the session has is on
   // for good, and the conventional loop takes none.
   const skills = skillCommands({
@@ -114,11 +124,9 @@ export function mountSession(main, side, app, meta) {
     sendError.hidden = false;
   };
   const mic = dictation({ box, fail });
-  let sending = false;
   // Between a message being accepted and its `user` event arriving, the run has not visibly started.
   // Holds how many messages the timeline had when the last one was sent, until it shows one more.
   // Not "until a redraw sees the run": a run can start and end between two redraws.
-  let awaitingRun = null;
   const messages = () => entry.model.items.filter((item) => item.kind === 'user').length;
 
   /**
@@ -130,12 +138,18 @@ export function mountSession(main, side, app, meta) {
     // A command typed out and sent is taken now. Alone in the box, it was all there was to do.
     if (!own && skills.take()) return;
     const text = own ? answer : box.value.trim();
-    if (!text || sendButton.disabled || sendButton.hidden) return;
+    if (!text) return;
+    if (sendButton.disabled || sendButton.hidden) {
+      // A question card awaits this action and only enables its buttons again on a failure.
+      if (own) throw new Error('Wait for the current message to finish, then try again.');
+      return;
+    }
     const before = messages();
-    const revision = draftRevision;
+    const revision = draft.revision;
     const sentSkills = picked;
     const sentFiles = files.paths();
-    sending = true;
+    draft.sending = true;
+    draft.error = null;
     sendError.hidden = true;
     mic.stop();
     render();
@@ -143,21 +157,19 @@ export function mountSession(main, side, app, meta) {
       await api.sendMessage(entry.id, text, sentSkills, changes(), sentFiles);
       // A session from an earlier launch has been brought back by the message: follow it from here.
       store.resume(entry);
-      if (!own && draftRevision === revision) {
-        if (!gone) box.value = '';
-        else if (drafts.get(entry.id) === box.value) drafts.delete(entry.id);
+      if (!own && draft.revision === revision) draft.text = '';
+      if (!gone) {
+        skills.remove(sentSkills);
+        files.remove(sentFiles);
+        pinned = true;
       }
-      skills.remove(sentSkills);
-      files.remove(sentFiles);
-      fitBox(box);
-      awaitingRun = before;
-      pinned = true;
+      draft.awaitingRun = before;
     } catch (problem) {
       if (own) throw problem;
-      fail(problem);
+      draft.error = String(problem);
     } finally {
-      sending = false;
-      render();
+      draft.sending = false;
+      draft.redraw?.();
     }
   }
 
@@ -236,10 +248,9 @@ export function mountSession(main, side, app, meta) {
       // As tall as a draft brought back from an earlier visit.
       fitBox(box);
     }
-    if (awaitingRun !== null && messages() > awaitingRun) awaitingRun = null;
     if (!model.running) stopping = false;
     sendButton.hidden = model.running;
-    sendButton.disabled = sending || awaitingRun !== null;
+    sendButton.disabled = draft.sending || draft.awaitingRun !== null || Boolean(entry.error);
     stopButton.hidden = !model.running;
     stopButton.disabled = stopping;
     if (stopShown !== String(stopping)) {
@@ -255,7 +266,10 @@ export function mountSession(main, side, app, meta) {
 
   const tick = () => {
     const now = Date.now();
-    for (const el of main.querySelectorAll('[data-since]')) el.textContent = duration(Math.max(0, now - Number(el.dataset.since)));
+    for (const el of main.querySelectorAll('[data-since]')) {
+      const text = duration(Math.max(0, now - Number(el.dataset.since)));
+      if (el.textContent !== text) el.textContent = text;
+    }
   };
 
   let gone = false;
@@ -265,12 +279,27 @@ export function mountSession(main, side, app, meta) {
     // A send or a stop that settles after the view was left has nothing to draw into.
     if (gone) return;
     const model = entry.model;
-    notice.hidden = Boolean(model);
-    if (!model) {
-      notice.replaceChildren(
-        ...(entry.error ? [h('p', entry.error), h('button.btn', { type: 'button', onclick: () => store.reload(entry) }, 'Try again')] : [h('p', 'Loading…')]),
-      );
-      return;
+    // Initial loading belongs in the conversation. Once loaded, a reconnect error
+    // belongs beside the composer, where it stays visible regardless of scroll position.
+    if (model && notice.parentNode === scroller) {
+      main.insertBefore(notice, foot);
+      notice.classList.add('session-sync');
+    }
+    notice.hidden = Boolean(model) && !entry.error;
+    if (!notice.hidden) {
+      const text = entry.error ? `${model ? 'Could not catch up with this session. ' : ''}${entry.error}` : 'Loading…';
+      if (noticeText.textContent !== text) {
+        noticeText.setAttribute('role', entry.error ? 'alert' : 'status');
+        noticeText.textContent = text;
+      }
+      tryAgain.hidden = !entry.error;
+      tryAgain.disabled = entry.syncing;
+    }
+    if (!model) return;
+    if (draft.awaitingRun !== null && messages() > draft.awaitingRun) draft.awaitingRun = null;
+    if (box.value !== draft.text) {
+      box.value = draft.text;
+      fitBox(box);
     }
     timeline.update(model.items);
     renderFoot(model);
@@ -299,16 +328,17 @@ export function mountSession(main, side, app, meta) {
       const patched = !fullRender && timeline.stream(turn);
       fullRender = false;
       streamTurn = null;
-      if (patched) {
-        follow();
-        tick();
-      } else {
-        render();
-      }
+      if (patched) follow();
+      else render();
     });
   });
   const ticker = setInterval(tick, 200);
-  render();
+  function redrawDraft() {
+    if (draft.error !== null) fail(draft.error);
+    render();
+  }
+  draft.redraw = redrawDraft;
+  redrawDraft();
   api.skills(entry.meta.cwd).then(
     (listed) => {
       if (gone) return;
@@ -326,8 +356,7 @@ export function mountSession(main, side, app, meta) {
       clearInterval(ticker);
       cancelAnimationFrame(frame);
       places.set(entry.id, { pinned, top: scroller.scrollTop });
-      if (box.value.trim()) drafts.set(entry.id, box.value);
-      else drafts.delete(entry.id);
+      if (draft.redraw === redrawDraft) draft.redraw = null;
       mic.stop();
       panel.unmount();
     },

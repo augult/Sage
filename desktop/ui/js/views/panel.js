@@ -129,7 +129,8 @@ export function mountPanel(bar, body, session) {
 
   let shown = '';
   show(chosen);
-  github?.load();
+  // The selected GitHub tab already loaded in show(); the other tabs need only the badge.
+  if (chosen !== 'github') github?.load();
 
   return {
     update(model, about) {

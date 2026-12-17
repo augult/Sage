@@ -531,6 +531,14 @@ impl OpenAiProvider {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             };
             let chunk = match next {
+                Err(_)
+                    if !acc.finish.is_empty() && buf.is_empty() && acc.pending_event.is_empty() =>
+                {
+                    // The provider already ended this reply at a complete event boundary.
+                    // Give its optional usage/DONE tail the normal idle interval, but do
+                    // not retry a completed answer just because the tail never arrived.
+                    break;
+                }
                 Err(_) => {
                     return Err(ProviderError::Network(format!(
                         "no data from provider for {}s",
@@ -1220,6 +1228,71 @@ mod tests {
             (reply.content.as_str(), reply.retries, attempts.as_slice()),
             ("done", 2, &[1, 2][..])
         );
+    }
+
+    async fn reply_with_idle_tail(body: &'static str) -> Result<ChatResponse, ProviderError> {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            whole_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        });
+        let mut p = OpenAiProvider::new(&format!("http://{address}/v1"), "k", "m", Dialect::OpenAi)
+            .unwrap();
+        p.idle_timeout = Duration::from_secs(1);
+        p.max_retries = 0;
+        let result = p
+            .chat(
+                ChatRequest {
+                    messages: &[Message::user("hi")],
+                    tools: &json!([]),
+                    effort: Effort::High,
+                    max_tokens: 64,
+                    reasoning_cap: 0,
+                },
+                &mut |_| {},
+                &CancellationToken::new(),
+            )
+            .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn deep_review_terminal_reply_remains_valid_when_provider_tail_goes_idle() {
+        let reply = reply_with_idle_tail(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Answer complete\"},\"finish_reason\":\"stop\"}]}\n\n"
+        ).await.expect("a finish reason ended the reply before the optional stream tail stalled");
+        assert_eq!(
+            (reply.content.as_str(), reply.finish.as_str()),
+            ("Answer complete", "stop")
+        );
+        assert!(
+            !reply.usage_reported,
+            "the provider did not send reported usage"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_incomplete_reply_is_still_a_network_error() {
+        let unfinished = "data: {\"choices\":[{\"delta\":{\"content\":\"Not done\"}}]}\n\n";
+        // A received terminal reply does not authorize swallowing a damaged trailing event.
+        let partial = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"usage\":"
+        );
+        let (one, two) = tokio::join!(
+            reply_with_idle_tail(unfinished),
+            reply_with_idle_tail(partial)
+        );
+        assert!(matches!(one, Err(ProviderError::Network(_))));
+        assert!(matches!(two, Err(ProviderError::Network(_))));
     }
 
     #[tokio::test]

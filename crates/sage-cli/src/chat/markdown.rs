@@ -203,6 +203,7 @@ pub(super) fn render(source: &str, width: usize, color: bool) -> Vec<String> {
     let mut style = Style::new();
     let mut saved = Vec::new();
     let mut links = Vec::new();
+    let mut table_cells = 0usize;
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     for event in Parser::new_ext(&source, options) {
@@ -251,9 +252,16 @@ pub(super) fn render(source: &str, width: usize, color: bool) -> Vec<String> {
                         style = style.underline().fg(Color::Cyan);
                     }
                     Tag::Table(_) => b.block(),
-                    Tag::TableHead => style = style.bold(),
-                    Tag::TableCell if !b.line.text.is_empty() => {
-                        b.line.push(Style::new().dimmed(), " │ ")
+                    Tag::TableHead => {
+                        table_cells = 0;
+                        style = style.bold();
+                    }
+                    Tag::TableRow => table_cells = 0,
+                    Tag::TableCell => {
+                        if table_cells > 0 {
+                            b.line.push(Style::new().dimmed(), " │ ");
+                        }
+                        table_cells += 1;
                     }
                     _ => {}
                 }
@@ -325,6 +333,17 @@ mod tests {
             render("2. first item has many words\n3. second", 14, false),
             ["2. first item", "   has many", "   words", "3. second"]
         );
+    }
+
+    #[test]
+    fn tables_keep_empty_leading_cells_aligned() {
+        let rendered = render(
+            "| Name | Value |\n| --- | --- |\n| | 42 |\n| first | |",
+            80,
+            false,
+        );
+        assert!(rendered.iter().any(|row| row == " │ 42"), "{rendered:?}");
+        assert!(rendered.iter().any(|row| row == "first │"), "{rendered:?}");
     }
 
     #[test]

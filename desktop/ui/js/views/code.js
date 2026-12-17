@@ -295,7 +295,8 @@ export function codeView(session) {
             try {
               await api.deleteEntry(session.id, entry.path);
               shut();
-              if (holdsOpen) close();
+              // The editor may have moved on while the native delete was pending.
+              if (file !== null && moved(file, entry.path, '') !== null) close();
               for (const path of [...unfolded]) if (moved(path, entry.path, '') !== null) unfolded.delete(path);
               for (const path of [...listed.keys()]) if (moved(path, entry.path, '') !== null) listed.delete(path);
               await list(parentOf(entry.path));

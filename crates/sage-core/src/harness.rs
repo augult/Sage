@@ -249,18 +249,6 @@ impl Live {
             .map_err(|e| format!("Could not save session metadata: {e}"))
     }
 
-    fn set_status(&self, status: SessionStatus) {
-        let result = {
-            let mut meta = self.meta.lock().unwrap();
-            meta.status = status;
-            meta.updated = now_ms();
-            self.save_meta(&meta)
-        };
-        if let Err(problem) = result {
-            self.warn_storage(problem);
-        }
-    }
-
     fn warn_storage(&self, message: String) {
         if self.storage_warned.swap(true, Ordering::Relaxed) {
             return;
@@ -332,9 +320,16 @@ impl Sink for Live {
                     let mut m = self.meta.lock().unwrap();
                     m.outcome = Some(*status);
                     m.verified = Some(*verified);
+                    // Subscribers use Finish to know they can send the next turn. Set and
+                    // persist Idle before broadcasting, never after another send is admitted.
+                    m.status = SessionStatus::Idle;
+                    m.updated = now_ms();
+                    storage_error = storage_error.or(self.save_meta(&m).err());
                 }
                 EventKind::Goal {
-                    state: state @ (GoalState::Set | GoalState::Cleared | GoalState::Met),
+                    state:
+                        state
+                        @ (GoalState::Set | GoalState::Cleared | GoalState::Shown | GoalState::Met),
                     text,
                     ..
                 } => {
@@ -342,11 +337,18 @@ impl Sink for Live {
                     match state {
                         GoalState::Set => meta.goal = Some(Goal::new(text)),
                         GoalState::Cleared => meta.goal = None,
-                        _ => {
+                        GoalState::Met => {
                             if let Some(goal) = meta.goal.as_mut() {
                                 goal.met = true;
                             }
                         }
+                        _ => {}
+                    }
+                    // Showing or clearing a goal ends its local command without a Finish.
+                    // Setting or checking one is part of a run that has not ended yet.
+                    if matches!(state, GoalState::Shown | GoalState::Cleared) {
+                        meta.status = SessionStatus::Idle;
+                        meta.updated = now_ms();
                     }
                     // A goal that has been met is kept as met even if the app is closed in the middle of the run.
                     storage_error = storage_error.or(self.save_meta(&meta).err());
@@ -526,7 +528,6 @@ fn spawn_worker(worker: Arc<Live>, mut agent: Agent, mut inbox: mpsc::UnboundedR
                     agent.goal_command(&shown, command).await;
                 }
             }
-            worker.set_status(SessionStatus::Idle);
         }
         agent.sess.jobs.kill_all();
         drop(agent);
@@ -1445,6 +1446,16 @@ impl Harness {
     /// Everything so far plus a live feed, with no gap between the two. A session that is only
     /// stored has no feed: continue it with `send_with` or `resume` first, or read its log with `events`.
     pub fn subscribe(&self, id: &str) -> Result<(Vec<Event>, broadcast::Receiver<Event>), String> {
+        self.subscribe_since(id, 0)
+    }
+
+    /// Retained events strictly after `after`, plus the live feed. Taking the backlog slice
+    /// and creating the receiver under the same lock leaves no gap at the handoff.
+    pub fn subscribe_since(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Result<(Vec<Event>, broadcast::Receiver<Event>), String> {
         let live = match self.live(id) {
             Ok(live) => live,
             Err(not_live) if self.stored(id).is_none() => return Err(not_live),
@@ -1455,7 +1466,18 @@ impl Harness {
             }
         };
         let backlog = live.events.lock().unwrap();
-        Ok((backlog.clone(), live.tx.subscribe()))
+        let start = backlog.partition_point(|event| event.seq <= after);
+        Ok((backlog[start..].to_vec(), live.tx.subscribe()))
+    }
+
+    /// The latest retained event sequence, or zero when there is no event yet.
+    /// Unlike `events`, this does not copy the history of a live session.
+    pub fn last_event_seq(&self, id: &str) -> Result<u64, String> {
+        if let Ok(live) = self.live(id) {
+            let backlog = live.events.lock().unwrap();
+            return Ok(backlog.last().map_or(0, |event| event.seq));
+        }
+        Ok(self.events(id)?.last().map_or(0, |event| event.seq))
     }
 
     /// Stored events of any session, running or past.
@@ -1838,6 +1860,100 @@ mod persistence_tests {
             Some("test-b")
         );
         assert!(b.state().auto_retry);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn deep_review_completion_events_allow_immediate_follow_up() {
+        let data = scratch();
+        let cwd = data.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let harness = Harness::at(data.clone());
+        let meta = harness
+            .start_scripted(
+                StartRequest {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    without: vec!["survey".into()],
+                    ..Default::default()
+                },
+                MockProvider::new(Vec::new()),
+            )
+            .unwrap();
+        let live = harness.live(&meta.id).unwrap();
+        let completions = [
+            EventKind::Finish {
+                status: FinishStatus::Yielded,
+                summary: "Done".into(),
+                verified: true,
+                evidence: String::new(),
+            },
+            EventKind::Goal {
+                state: GoalState::Shown,
+                text: String::new(),
+                detail: String::new(),
+            },
+            EventKind::Goal {
+                state: GoalState::Cleared,
+                text: String::new(),
+                detail: String::new(),
+            },
+        ];
+        for completion in completions {
+            // The real sink runs before the worker gets another chance to write metadata.
+            let (_, mut listener) = harness.subscribe(&meta.id).unwrap();
+            live.emit(completion);
+            assert!(
+                listener.try_recv().is_ok(),
+                "completion has already been published"
+            );
+            harness
+                .send_with(&meta.id, "Continue", &[], &[], Changes::default())
+                .expect("a caller may submit the next turn as soon as completion is visible");
+            assert_eq!(
+                harness.meta(&meta.id).unwrap().status,
+                SessionStatus::Running,
+                "the submitted follow-up remains marked running"
+            );
+        }
+        assert_eq!(harness.close_all().await, 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribing_after_a_cursor_delivers_only_new_events_without_a_gap() {
+        let data = scratch();
+        let cwd = data.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let harness = Harness::at(data.clone());
+        let meta = harness
+            .start_scripted(
+                StartRequest {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    without: vec!["survey".into()],
+                    ..Default::default()
+                },
+                MockProvider::new(Vec::new()),
+            )
+            .unwrap();
+        let live = harness.live(&meta.id).unwrap();
+        let emit = |text: &str| live.emit(EventKind::Env { text: text.into() });
+        emit("old");
+        let cursor = harness.last_event_seq(&meta.id).unwrap();
+        emit("backlog");
+        let (backlog, mut feed) = harness.subscribe_since(&meta.id, cursor).unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert!(matches!(&backlog[0].kind, EventKind::Env { text } if text == "backlog"));
+        assert!(matches!(
+            feed.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        emit("live");
+        let event = feed.try_recv().unwrap();
+        assert!(event.seq > backlog[0].seq);
+        assert!(matches!(event.kind, EventKind::Env { text } if text == "live"));
+        assert_eq!(harness.last_event_seq(&meta.id).unwrap(), event.seq);
+        assert_eq!(harness.close_all().await, 1);
+        assert_eq!(harness.last_event_seq(&meta.id).unwrap(), event.seq);
         std::fs::remove_dir_all(data).unwrap();
     }
 

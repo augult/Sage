@@ -2291,6 +2291,40 @@ async fn guard_files_holds_finish_until_a_protected_file_is_restored_and_is_off_
 }
 
 #[tokio::test]
+async fn deep_review_stop_does_not_wait_for_pending_workspace_scan() {
+    let mut r = rig("agent-stopped-scan", AgentConfig::new("mock"), vec![]);
+    r.agent.first_message = false;
+    r.agent.pending_baseline = Some(tokio::spawn(std::future::pending()));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        r.agent.run("Stop now".into(), &cancel),
+    )
+    .await
+    .expect("a pending scan must not hold up Stop");
+    assert_eq!(result.status, FinishStatus::Stopped);
+}
+
+#[tokio::test]
+async fn deep_review_long_but_valid_time_budget_does_not_panic() {
+    let mut cfg = AgentConfig::new("mock");
+    cfg.features = Features::sage().without("bootstrap").unwrap();
+    cfg.set_run_limits(None, Some(u64::MAX));
+    cfg.interactive = true;
+    let mut r = rig(
+        "agent-largest-time-budget",
+        cfg,
+        vec![fixed(MockTurn::say("Done"))],
+    );
+    let result = r
+        .agent
+        .run("Say done".into(), &CancellationToken::new())
+        .await;
+    assert_eq!(result.summary, "Done");
+}
+
+#[tokio::test]
 async fn a_reply_still_coming_when_the_time_budget_runs_out_is_cut_and_booked() {
     let slow = MockTurn::calls(
         &"thinking it over ".repeat(400),

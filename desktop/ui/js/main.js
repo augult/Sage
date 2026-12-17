@@ -11,7 +11,7 @@ import * as store from './store.js';
 import { settleUnsaved } from './unsaved.js';
 import { mountNewSession } from './views/new-session.js';
 import { mountPanel } from './views/panel.js';
-import { mountSession } from './views/session.js';
+import { forgetSessionView, mountSession } from './views/session.js';
 import { mountSettings } from './views/settings.js';
 import { listSignature, renderSessionList } from './views/sidebar.js';
 
@@ -109,10 +109,11 @@ const app = {
   },
 
   /** Shows a session that was just started. */
-  async opened(meta) {
-    // Subscribe before anything else: text streamed before the subscription cannot be recovered.
+  opened(meta) {
+    // Start returned the authoritative new session. Open it right away: a second IPC
+    // call would delay the view and can strand an already-running session on failure.
     store.open(meta);
-    app.sessions = await api.listSessions();
+    app.sessions = [meta, ...app.sessions.filter(({ id }) => id !== meta.id)];
     app.show({ name: 'session', id: meta.id });
   },
 
@@ -129,8 +130,10 @@ async function go(view) {
 
 /** One view back along the trail (`by` -1) or forward again (1). */
 async function step(by) {
+  if (!trail[at + by] || !(await settleUnsaved())) return;
+  // Another navigation request can have completed while both waited for a save.
   const to = trail[at + by];
-  if (!to || !(await settleUnsaved())) return;
+  if (!to) return;
   at += by;
   app.show(to, false);
 }
@@ -139,18 +142,22 @@ async function step(by) {
 // or deleted from its menu.
 const sessionActs = {
   open: (id) => go({ name: 'session', id }),
-  async renamed(meta) {
+  renamed(meta) {
+    // The native reply is authoritative. A failed refresh must not hide a successful change.
+    app.sessions = app.sessions.map((session) => session.id === meta.id ? meta : session);
     store.retitle(meta.id, meta.title);
-    app.sessions = await api.listSessions();
     drawSessionList();
   },
-  async deleted(id) {
-    const shown = app.view.name === 'session' && app.view.id === id;
+  beforeDelete(id) {
+    return app.view.name !== 'session' || app.view.id !== id || settleUnsaved();
+  },
+  deleted(id) {
     store.forget(id);
     untrail(id);
-    app.sessions = await api.listSessions();
+    app.sessions = app.sessions.filter((session) => session.id !== id);
     // The one that was open is gone: back to where a session starts.
-    if (shown) app.show({ name: 'new' });
+    if (app.view.name === 'session' && app.view.id === id) app.show({ name: 'new' });
+    forgetSessionView(id);
     syncArrows();
     drawSessionList();
   },
@@ -180,7 +187,10 @@ async function initialize() {
   forwardLink.addEventListener('click', () => step(1));
   mountMenuBar(document.getElementById('menubar'), { app, go, back: () => step(-1), forward: () => step(1), canGoBack: () => at > 0, canGoForward: () => at < trail.length - 1 });
   let listFrame = 0;
-  store.onChange(() => (listFrame ||= requestAnimationFrame(() => ((listFrame = 0), drawSessionList()))));
+  store.onChange((_entry, event) => {
+    // Text deltas do not change a session's sidebar title, phase, outcome or approvals.
+    if (event?.type !== 'delta') listFrame ||= requestAnimationFrame(() => ((listFrame = 0), drawSessionList()));
+  });
   try {
     await applyHooks(app);
   } catch (problem) {

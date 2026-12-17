@@ -243,13 +243,93 @@ fn expand(cwd: &Path, typed: &str) -> PathBuf {
     }
 }
 
-/// What `@path` words in a message name that are files.
+const ATTACHMENT_PUNCTUATION: [char; 7] = [',', '.', ';', ':', ')', '?', '!'];
+
+struct AttachmentToken<'a> {
+    start: usize,
+    end: usize,
+    path: Cow<'a, str>,
+    quoted: bool,
+    closed: bool,
+}
+
+/// Parse both `@file` and `@"file with spaces"`. Completion uses the same
+/// tokens, including an unfinished quote, so its suggestions round-trip.
+fn attachment_tokens(text: &str) -> impl Iterator<Item = AttachmentToken<'_>> {
+    let mut remaining = text;
+    std::iter::from_fn(move || {
+        loop {
+            let from = remaining.trim_start();
+            if from.is_empty() {
+                return None;
+            }
+            let start = text.len() - from.len();
+            if let Some(quoted) = from.strip_prefix("@\"") {
+                let mut path = String::new();
+                let mut next = quoted.char_indices().peekable();
+                let mut end = None;
+                while let Some((at, ch)) = next.next() {
+                    match ch {
+                        '"' => {
+                            end = Some(at + 3);
+                            break;
+                        }
+                        '\\' if next.peek().is_some_and(|(_, ch)| matches!(ch, '\\' | '"')) => {
+                            if let Some((_, escaped)) = next.next() {
+                                path.push(escaped);
+                            }
+                        }
+                        _ => path.push(ch),
+                    }
+                }
+                let length = end.unwrap_or(from.len());
+                remaining = &from[length..];
+                // A closing quote must end the word (ordinary punctuation may follow).
+                if end.is_some()
+                    && remaining.chars().next().is_some_and(|ch| {
+                        !ch.is_whitespace() && !ATTACHMENT_PUNCTUATION.contains(&ch)
+                    })
+                {
+                    remaining = remaining
+                        .find(char::is_whitespace)
+                        .map_or("", |at| &remaining[at..]);
+                    continue;
+                }
+                return Some(AttachmentToken {
+                    start,
+                    end: start + length,
+                    path: Cow::Owned(path),
+                    quoted: true,
+                    closed: end.is_some(),
+                });
+            }
+            let length = from.find(char::is_whitespace).unwrap_or(from.len());
+            remaining = &from[length..];
+            if let Some(path) = from[..length].strip_prefix('@') {
+                return Some(AttachmentToken {
+                    start,
+                    end: start + length,
+                    path: Cow::Borrowed(path),
+                    quoted: false,
+                    closed: true,
+                });
+            }
+        }
+    })
+}
+
+/// What attachment tokens in a message name that are files.
 fn attachments(text: &str, cwd: &Path) -> Vec<String> {
-    text.split_whitespace()
-        .filter_map(|word| word.strip_prefix('@'))
-        .map(|path| path.trim_end_matches([',', '.', ';', ':', ')', '?', '!']))
-        .filter(|path| !path.is_empty())
-        .map(|path| expand(cwd, path))
+    attachment_tokens(text)
+        .filter(|token| token.closed)
+        .map(|token| {
+            let path = if token.quoted {
+                &token.path
+            } else {
+                token.path.trim_end_matches(ATTACHMENT_PUNCTUATION)
+            };
+            expand(cwd, path)
+        })
         .filter(|path| path.is_file())
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
@@ -298,6 +378,7 @@ impl Complete {
         end: usize,
         prefix: &str,
         dirs_only: bool,
+        quoted: bool,
     ) -> Vec<Suggestion> {
         let cwd = self.view.lock().unwrap().cwd.clone();
         let (dir, stem) = match typed.rfind('/') {
@@ -312,11 +393,11 @@ impl Complete {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
+                if !name.starts_with(stem) || (!stem.starts_with('.') && name.starts_with('.')) {
+                    return None;
+                }
                 let is_dir = e.file_type().ok()?.is_dir();
-                (name.starts_with(stem)
-                    && (stem.starts_with('.') || !name.starts_with('.'))
-                    && (is_dir || !dirs_only))
-                    .then_some((is_dir, name))
+                (is_dir || !dirs_only).then_some((is_dir, name))
             })
             .collect();
         found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -325,12 +406,20 @@ impl Complete {
             .take(40)
             .map(|(is_dir, name)| {
                 let slash = if is_dir { "/" } else { "" };
-                suggestion(
-                    format!("{prefix}{dir}{name}{slash}"),
-                    String::new(),
-                    Span::new(start, end),
-                    !is_dir,
-                )
+                let path = format!("{dir}{name}{slash}");
+                let value = if prefix == "@"
+                    && (quoted
+                        || path.contains(char::is_whitespace)
+                        || path.contains('"')
+                        || path.ends_with(ATTACHMENT_PUNCTUATION))
+                {
+                    let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+                    let close = if is_dir { "" } else { "\"" };
+                    format!("@\"{escaped}{close}")
+                } else {
+                    format!("{prefix}{path}")
+                };
+                suggestion(value, String::new(), Span::new(start, end), !is_dir)
             })
             .collect()
     }
@@ -339,11 +428,20 @@ impl Complete {
 impl Completer for Complete {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         self.view.lock().unwrap().typed = line.to_string();
-        let before = &line[..pos.min(line.len())];
-        let word_start = before.rfind(char::is_whitespace).map_or(0, |at| at + 1);
-        let word = &before[word_start..];
-        if let Some(typed) = word.strip_prefix('@') {
-            return CompletionResult::fresh(self.paths(typed, word_start, pos, "@", false));
+        let pos = line.floor_char_boundary(pos.min(line.len()));
+        let before = &line[..pos];
+        if let Some(token) = attachment_tokens(before).last()
+            && token.end == pos
+            && (!token.quoted || !token.closed)
+        {
+            return CompletionResult::fresh(self.paths(
+                &token.path,
+                token.start,
+                pos,
+                "@",
+                false,
+                token.quoted,
+            ));
         }
         let Some(rest) = before.strip_prefix('/') else {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
@@ -372,7 +470,7 @@ impl Completer for Complete {
         let arg = rest[space + 1..].trim_start();
         let start = pos - arg.len();
         if command == "cd" {
-            return CompletionResult::fresh(self.paths(arg, start, pos, "", true));
+            return CompletionResult::fresh(self.paths(arg, start, pos, "", true, false));
         }
         let view = self.view.lock().unwrap();
         let fixed = |values: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -497,6 +595,7 @@ struct LiveReply {
     verbose: bool,
     color: bool,
     cache: Option<(usize, usize, bool, usize, String)>,
+    detail_cache: activity::DetailCache,
 }
 
 impl LiveReply {
@@ -540,7 +639,11 @@ impl LiveReply {
                     true,
                     self.open,
                     self.verbose,
-                    (detail_room, &mut self.page),
+                    Some(activity::PageView {
+                        room: detail_room,
+                        index: &mut self.page,
+                        cache: &mut self.detail_cache,
+                    }),
                 );
                 separator = "\r\n\r\n";
             } else {
@@ -556,8 +659,11 @@ impl LiveReply {
                 columns,
                 &paint,
                 self.verbose,
-                room,
-                &mut self.page,
+                activity::PageView {
+                    room,
+                    index: &mut self.page,
+                    cache: &mut self.detail_cache,
+                },
                 self.placement == ReplyPlacement::Shrunk,
             );
         }
@@ -578,7 +684,7 @@ impl LiveReply {
             false,
             false,
             self.verbose,
-            (0, &mut 0),
+            None,
         )
     }
 }
@@ -631,7 +737,10 @@ struct Footer {
 
 impl StatusLine for Footer {
     fn status(&mut self, line: &str, _pos: usize, columns: u16, _ansi: bool) -> String {
-        let columns = (columns as usize).max(20);
+        let columns = usize::from(columns);
+        if columns < 8 {
+            return String::new();
+        }
         // The picker replaces the usual footer. Reserve its footprint before
         // opening it so the conversation stays anchored even at the bottom.
         if line.starts_with('/') && !line.starts_with("//") {
@@ -639,7 +748,9 @@ impl StatusLine for Footer {
             return Paint { on: self.color }.dim(hint);
         }
         let rule = "─".repeat(columns - 1);
-        let info = one_line(&self.view.lock().unwrap().footer, columns.saturating_sub(4));
+        let available = columns - 4;
+        let info = one_line(&self.view.lock().unwrap().footer, available);
+        let info = markdown::clip(&info, available);
         let padding = "\n ".repeat(usize::from(MENU_ROWS - 1));
         format!(
             "{}{padding}",
@@ -653,8 +764,11 @@ impl StatusLine for Footer {
 /// (`/connect ` lists providers rather than picking the first). On `@file` it only takes the
 /// file, and the message goes on.
 fn enter_for(line: &str) -> ReedlineEvent {
-    let last_word = line.rsplit(char::is_whitespace).next().unwrap_or("");
-    if !line.starts_with('/') || last_word.starts_with('@') {
+    if !line.starts_with('/')
+        || attachment_tokens(line)
+            .last()
+            .is_some_and(|token| token.end == line.len() && (!token.quoted || !token.closed))
+    {
         return ReedlineEvent::Enter;
     }
     match line.split_once(' ') {
@@ -851,36 +965,47 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .use_bracketed_paste(true)
 }
 
-/// One key: y, n, or Ctrl-C to stop the run. Enter is no.
-fn answer_key() -> Answer {
-    let _ = std::io::stderr().flush();
-    if terminal::enable_raw_mode().is_err() {
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        return if line.trim().eq_ignore_ascii_case("y") {
-            Answer::Yes
-        } else {
-            Answer::No
-        };
+/// Keep the terminal in raw mode only while the live approval can be answered.
+/// The event feed must stay live while waiting: the run can expire without a key.
+struct PendingApproval(u64);
+
+impl PendingApproval {
+    fn open(id: u64) -> std::io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        Ok(Self(id))
     }
-    let answer = loop {
-        let Ok(TermEvent::Key(key)) = term::read() else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
+
+    fn poll(&self) -> std::io::Result<Option<Answer>> {
+        if term::poll(Duration::ZERO)? {
+            return Ok(approval_key(term::read()?));
         }
-        match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                break Answer::Stop;
-            }
-            KeyCode::Char('y' | 'Y') => break Answer::Yes,
-            KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => break Answer::No,
-            _ => {}
-        }
+        Ok(None)
+    }
+}
+
+impl Drop for PendingApproval {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn approval_key(event: TermEvent) -> Option<Answer> {
+    let TermEvent::Key(key) = event else {
+        return None;
     };
-    let _ = terminal::disable_raw_mode();
-    answer
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Answer::Stop),
+        KeyCode::Char('y' | 'Y')
+            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+        {
+            Some(Answer::Yes)
+        }
+        KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => Some(Answer::No),
+        _ => None,
+    }
 }
 
 /// A secret typed or pasted without showing it. `None` when cancelled.
@@ -1559,6 +1684,7 @@ impl Chat {
             verbose: self.verbose,
             color: self.paint.on,
             cache: None,
+            detail_cache: activity::DetailCache::default(),
         };
         let (w, h) = terminal::size().unwrap_or((80, 24));
         if !std::io::stderr().is_terminal() || reply.detail_room(w as usize, h as usize).is_none() {
@@ -1868,6 +1994,8 @@ impl Chat {
                 self.ok(&format!("folder {}", tilde(&self.cwd)));
                 if self.session.take().is_some() {
                     self.pending = Changes::default();
+                    self.choices.clear();
+                    self.view.lock().unwrap().live_reply = None;
                     self.note("your next message starts a new session there");
                 }
             }
@@ -2043,12 +2171,7 @@ impl Chat {
             }
             return;
         };
-        let before = self
-            .h
-            .events(&id)
-            .ok()
-            .and_then(|e| e.last().map(|e| e.seq))
-            .unwrap_or(0);
+        let before = self.h.last_event_seq(&id).unwrap_or(0);
         match self
             .h
             .send_with(&id, &text, &self.start.skills, &files, self.pending.clone())
@@ -2064,7 +2187,7 @@ impl Chat {
 
     /// Shows the session's run until it ends. Ctrl-C stops it; approvals are asked for here.
     async fn follow(&mut self, id: &str, after: u64) {
-        let (backlog, mut rx) = match self.h.subscribe(id) {
+        let (backlog, mut rx) = match self.h.subscribe_since(id, after) {
             Ok(feed) => feed,
             Err(e) => return self.fail(&e),
         };
@@ -2089,11 +2212,12 @@ impl Chat {
             since: started,
             doing: "starting".into(),
         };
-        let mut queue: VecDeque<Event> = backlog.into_iter().filter(|e| e.seq > after).collect();
+        let mut queue: VecDeque<Event> = backlog.into();
         let mut events = Vec::new();
         let mut counts = activity::Counts::default();
         let mut last_seq = after;
         let mut stopping = false;
+        let mut awaiting: Option<PendingApproval> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut interrupt = Box::pin(tokio::signal::ctrl_c());
         eprintln!();
@@ -2141,34 +2265,39 @@ impl Chat {
                             markdown::clean(summary),
                             self.paint.dim(&format!("({})", markdown::clean(reason)))
                         );
-                        eprint!(
-                            "      allow? {} {}  ",
-                            self.accent("[y]es"),
-                            self.paint.dim("[n]o · ctrl-c stops the run")
-                        );
-                        let answer = tokio::task::block_in_place(answer_key);
-                        let allow = matches!(answer, Answer::Yes);
-                        eprintln!(
-                            "{}",
-                            if allow {
-                                self.paint.green("yes")
-                            } else {
-                                self.paint.red("no")
+                        match PendingApproval::open(*asked) {
+                            Ok(pending) => {
+                                // Start reading raw keys before showing the prompt; a
+                                // quick Ctrl-C would otherwise be consumed by the tty.
+                                awaiting = Some(pending);
+                                eprint!(
+                                    "      allow? {} {}  ",
+                                    self.accent("[y]es"),
+                                    self.paint.dim("[n]o · ctrl-c stops the run")
+                                );
+                                let _ = std::io::stderr().flush();
                             }
-                        );
-                        if let Err(e) = self.h.approve(id, *asked, allow) {
-                            self.fail(&e);
+                            Err(_) => {
+                                eprintln!("{}", self.paint.red("no (terminal input unavailable)"));
+                                let _ = self.h.approve(id, *asked, false);
+                            }
                         }
-                        if matches!(answer, Answer::Stop) && !stopping {
-                            stopping = true;
-                            let _ = self.h.stop(id);
-                            eprintln!("  {}", self.paint.yellow("stopping…"));
-                        }
+                    }
+                    EventKind::ApprovalResolved { id: resolved, .. }
+                        if awaiting
+                            .as_ref()
+                            .is_some_and(|pending| pending.0 == *resolved) =>
+                    {
+                        awaiting = None;
+                        eprintln!("{}", self.paint.dim("resolved"));
                     }
                     EventKind::Question { choices, .. } => {
                         self.choices = choices.iter().map(|c| c.label.clone()).collect();
                     }
                     EventKind::Finish { .. } => {
+                        if awaiting.take().is_some() {
+                            eprintln!("{}", self.paint.dim("run ended"));
+                        }
                         events.push(ev);
                         spinner.clear();
                         self.present_reply(events);
@@ -2229,6 +2358,9 @@ impl Chat {
                 _ = &mut interrupt => {
                     interrupt = Box::pin(tokio::signal::ctrl_c());
                     spinner.clear();
+                    if awaiting.take().is_some() {
+                        eprintln!("{}", self.paint.dim("cancelled"));
+                    }
                     if stopping {
                         eprintln!("  {}", self.paint.yellow("still stopping; back to the prompt (the run ends on its own)"));
                         break 'run;
@@ -2237,8 +2369,37 @@ impl Chat {
                     eprintln!("  {}", self.paint.yellow("stopping… (Ctrl-C again to return to the prompt)"));
                     let _ = self.h.stop(id);
                 },
-                _ = tick.tick() => spinner.draw(&counts),
+                _ = tick.tick() => {
+                    if let Some(pending) = &awaiting {
+                        let answer = match pending.poll() {
+                            Ok(Some(answer)) => answer,
+                            Ok(None) => continue,
+                            Err(_) => Answer::No,
+                        };
+                        let asked = pending.0;
+                        awaiting = None;
+                        if matches!(answer, Answer::Stop) {
+                            eprintln!("{}", self.paint.dim("cancelled"));
+                            if !stopping {
+                                stopping = true;
+                                let _ = self.h.stop(id);
+                                eprintln!("  {}", self.paint.yellow("stopping…"));
+                            }
+                        } else {
+                            let allow = matches!(answer, Answer::Yes);
+                            match self.h.approve(id, asked, allow) {
+                                Ok(()) => eprintln!("{}", if allow { self.paint.green("yes") } else { self.paint.red("no") }),
+                                Err(_) => eprintln!("{}", self.paint.dim("no longer pending")),
+                            }
+                        }
+                    } else {
+                        spinner.draw(&counts);
+                    }
+                },
             }
+        }
+        if awaiting.take().is_some() {
+            eprintln!("{}", self.paint.dim("run ended"));
         }
         spinner.clear();
         if !stopping {
@@ -2505,6 +2666,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "synthetic timing probe"]
+    fn activity_page_timing_probe() {
+        let events: Vec<_> = (0..160)
+            .map(|seq| Event {
+                seq,
+                ts: seq,
+                kind: EventKind::Note {
+                    turn: 1,
+                    kind: "fixture".into(),
+                    text: format!(
+                        "{seq:03}: {}",
+                        "Measured example work and a separate test result. ".repeat(18)
+                    ),
+                },
+            })
+            .collect();
+        let mut reply = LiveReply {
+            events,
+            open: true,
+            page: 0,
+            placement: ReplyPlacement::Committed,
+            verbose: false,
+            color: false,
+            cache: None,
+            detail_cache: activity::DetailCache::default(),
+        };
+        std::hint::black_box(reply.prompt(80, 31));
+        let start = Instant::now();
+        for page in 1..=35 {
+            reply.page = page;
+            std::hint::black_box(reply.prompt(80, 31));
+        }
+        println!(
+            "35 page changes: {:.3}ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
     fn a_slash_lists_the_commands_and_an_argument_lists_its_values() {
         assert_eq!(complete("/").len(), COMMANDS.len());
         assert_eq!(complete("/pro"), ["/provider", "/progress"]);
@@ -2538,6 +2738,94 @@ mod tests {
             ReedlineEvent::Enter
         ));
         assert!(matches!(enter_for("fix the tests"), ReedlineEvent::Enter));
+    }
+
+    #[test]
+    fn non_ascii_whitespace_delimits_attachment_completions() {
+        let view = Arc::new(Mutex::new(View {
+            cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            ..Default::default()
+        }));
+        let mut complete = Complete { view };
+        let line = "see\u{2003}@Cargo.t";
+        let results = complete.complete(line, line.len());
+        let selected = &results.suggestions()[0];
+        assert_eq!(selected.value, "@Cargo.toml");
+        assert_eq!(&line[selected.span.start..selected.span.end], "@Cargo.t");
+        assert!(complete.complete("é", 1).suggestions().is_empty());
+    }
+
+    #[test]
+    fn footer_does_not_wrap_narrow_terminal() {
+        use unicode_width::UnicodeWidthStr;
+
+        let mut footer = Footer {
+            view: Arc::new(Mutex::new(View {
+                footer: "漢字漢字・développeur・a long project name and model".into(),
+                ..Default::default()
+            })),
+            color: false,
+        };
+        for cols in [0, 1, 7, 8, 12, 19, 20, 80] {
+            for input in ["/", "draft"] {
+                let rendered = footer.status(input, input.len(), cols, false);
+                assert!(rendered.lines().all(|row| row.width() < usize::from(cols)));
+            }
+        }
+    }
+
+    #[test]
+    fn completed_filename_with_spaces_is_attached() {
+        let cwd =
+            std::env::temp_dir().join(format!("sage-attachment-spaces-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let wanted = cwd.join("project notes.txt");
+        std::fs::write(&wanted, "benign fixture").unwrap();
+        let view = Arc::new(Mutex::new(View {
+            cwd: cwd.clone(),
+            ..Default::default()
+        }));
+        let line = "read @proj";
+        let result = Complete { view }.complete(line, line.len());
+        let candidate = &result.suggestions()[0].value;
+        let files = attachments(&format!("read {candidate}"), &cwd);
+        std::fs::remove_dir_all(&cwd).unwrap();
+        assert_eq!(files, [wanted.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn quoted_attachment_paths_round_trip_through_nested_completion() {
+        let cwd =
+            std::env::temp_dir().join(format!("sage-attachment-quoted-{}", std::process::id()));
+        let folder = cwd.join("team notes");
+        let target = folder.join("release!.txt");
+        let punctuation = cwd.join("ready!");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        std::fs::write(&punctuation, "fixture").unwrap();
+        let mut complete = Complete {
+            view: Arc::new(Mutex::new(View {
+                cwd: cwd.clone(),
+                ..Default::default()
+            })),
+        };
+        let request = "read @te";
+        let initial = complete.complete(request, request.len());
+        let next = format!("read {}re", initial.suggestions()[0].value);
+        let nested = complete.complete(&next, next.len());
+        let file = &nested.suggestions()[0].value;
+        assert_eq!(file, "@\"team notes/release!.txt\"");
+        let found = attachments(&format!("read {file}, or @\"ready!\""), &cwd);
+        assert!(attachments("read @\"team notes/release!.txt", &cwd).is_empty());
+        assert!(matches!(
+            enter_for("/goal read @\"team notes/re"),
+            ReedlineEvent::Enter
+        ));
+        std::fs::remove_dir_all(&cwd).unwrap();
+        assert_eq!(
+            found.iter().map(Path::new).collect::<Vec<_>>(),
+            [target.as_path(), punctuation.as_path()]
+        );
     }
 
     #[test]

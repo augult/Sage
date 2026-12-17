@@ -420,8 +420,10 @@ impl Agent {
                 None => goal_event(GoalState::Shown, String::new(), ""),
             },
         };
-        self.sink.emit(event);
+        // The local goal event ends the command in both UIs; the checkpoint must be done
+        // before publishing that it is ready for another message.
         self.save_point(false).await;
+        self.sink.emit(event);
     }
 
     pub fn effort(&self) -> Effort {
@@ -588,12 +590,14 @@ impl Agent {
     }
 
     /// Puts what git said the workspace held before the session in place, once it has answered.
-    async fn settle_baseline(&mut self) {
+    async fn settle_baseline(&mut self, cancel: &CancellationToken) {
         if let Some(task) = self.pending_baseline.take() {
             let mut task = task;
             self.sess.baseline = tokio::select! {
-                result = &mut task => result.ok().flatten(),
+                biased;
+                _ = cancel.cancelled() => { task.abort(); None }
                 _ = until(self.sess.deadline) => { task.abort(); None }
+                result = &mut task => result.ok().flatten(),
             };
         }
     }
@@ -687,7 +691,12 @@ impl Agent {
         }
         let mut parts: Vec<String> = Vec::new();
         if features.bootstrap {
-            let env = bootstrap::snapshot(&self.sess).await;
+            let env = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return task.to_string(),
+                _ = until(self.sess.deadline) => return task.to_string(),
+                env = bootstrap::snapshot(&self.sess) => env,
+            };
             self.sink.emit(EventKind::Env { text: env.clone() });
             parts.push(env);
             // Known from the start, the budget is something to plan with; heard of at half-time, it
@@ -726,7 +735,7 @@ impl Agent {
         // A test command the task names is run before the model has spent anything on it. Only
         // where commands run unasked anyway.
         let preflight = if features.bootstrap && self.cfg.autonomy == Autonomy::Auto {
-            self.settle_baseline().await;
+            self.settle_baseline(cancel).await;
             let started = Instant::now();
             let report = watches::preflight(&mut self.sess, task, cancel).await;
             self.stats.tool_ms += started.elapsed().as_millis() as u64;
@@ -769,7 +778,12 @@ impl Agent {
     ) -> Outcome {
         let run_started = Instant::now();
         self.requests_before = self.stats.requests;
-        self.sess.deadline = self.cfg.time_budget.map(|budget| run_started + budget);
+        // Budgets beyond the platform clock's representable future cannot elapse in this
+        // run. Treat them like a deadline out of reach, rather than panicking in the worker.
+        self.sess.deadline = self
+            .cfg
+            .time_budget
+            .and_then(|budget| run_started.checked_add(budget));
         let elapsed_before = self.stats.elapsed_ms;
         let features = self.cfg.features;
         let task = text.trim().to_string();
@@ -1040,7 +1054,7 @@ impl Agent {
             wrapped = wrap_up;
             // What the workspace held before the session is taken while the first reply is coming,
             // and has to be in before anything of the reply runs.
-            self.settle_baseline().await;
+            self.settle_baseline(cancel).await;
 
             let cost = self.count_usage(resp.usage, resp.usage_reported);
             self.stats.context_tokens = resp.usage.prompt;
@@ -1369,7 +1383,7 @@ impl Agent {
         };
 
         self.stats.elapsed_ms = elapsed_before + run_started.elapsed().as_millis() as u64;
-        self.settle_baseline().await;
+        self.settle_baseline(cancel).await;
         self.sess.deadline = None;
         self.save_point(false).await;
         self.sink.emit(EventKind::Stats {
