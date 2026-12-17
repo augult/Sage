@@ -9,6 +9,8 @@
   const channels = new Set();
   const removed = new Set();
   const removedSessions = new Set();
+  let system = 'Browser fixture system prompt.';
+  let instructions = '';
   const live = params.has('live');
   if (live) session.status = 'running';
   const rich = params.has('rich');
@@ -63,8 +65,16 @@
     },
     subscribe: ({ id, onEvent }) => { channels.add(onEvent); return id === started?.id ? startedEvents : events; },
     list_skills: () => skills,
-    skill_file: () => '---\nname: ui-review\ntitle: Review interface\ndescription: Check the interface\n---\n\nCheck spacing and keyboard access.\n',
-    instructions: () => ({ system: 'Browser fixture system prompt.', system_default: 'Browser fixture system prompt.', system_custom: false, global: '' }),
+    skill_file: ({ name }) => skills.find((skill) => skill.name === name)?.body ?? '',
+    save_skill: async ({ name, content }) => {
+      await window.uiFixture.onSaveSetting?.('skill', content);
+      const skill = skills.find((entry) => entry.name === name);
+      if (skill) skill.body = content;
+      else skills.push({ name, title: name, body: content, source: 'user' });
+    },
+    instructions: () => ({ system, system_default: 'Browser fixture system prompt.', system_custom: false, global: instructions }),
+    set_system_prompt: async ({ template }) => { await window.uiFixture.onSaveSetting?.('system', template); system = template; },
+    set_global_instructions: async ({ text }) => { await window.uiFixture.onSaveSetting?.('global', text); instructions = text; },
     git_state: () => rich ? ({ repo: true, branch: 'feature/interface-polish-with-long-branch-name', remote: 'origin', url: 'https://github.com/example/interface', github: 'example/interface', upstream: 'origin/main', ahead: 1, files: [{ path: 'src/components/Navigation.js', status: 'modified' }, { path: 'src/styles/responsive-layout-with-a-long-name.css', status: 'new' }], commits: [{ hash: 'abc1234', subject: 'Improve interface spacing and keyboard navigation', when: 'Today' }] }) : ({ repo: false, branch: null, remote: null, url: null, github: false, upstream: null, ahead: 0, files: [], commits: [] }),
     list_dir: ({ path }) => rich ? (path ? [{ name: 'Navigation.js', path: 'src/Navigation.js', dir: false }] : [{ name: 'src', path: 'src', dir: true }, { name: 'README-with-a-long-filename.md', path: 'README-with-a-long-filename.md', dir: false }]).filter((entry) => !removed.has(entry.path)) : [],
     read_file: ({ path }) => window.uiFixture.readFile?.(path) ?? '# Browser fixture\n\nThis file is synthetic; editing it never touches disk.\n',

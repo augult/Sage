@@ -138,7 +138,12 @@ export function mountSession(main, side, app, meta) {
     // A command typed out and sent is taken now. Alone in the box, it was all there was to do.
     if (!own && skills.take()) return;
     const text = own ? answer : box.value.trim();
-    if (!text || sendButton.disabled || sendButton.hidden) return;
+    if (!text) return;
+    if (sendButton.disabled || sendButton.hidden) {
+      // A question card awaits this action and only enables its buttons again on a failure.
+      if (own) throw new Error('Wait for the current message to finish, then try again.');
+      return;
+    }
     const before = messages();
     const revision = draft.revision;
     const sentSkills = picked;

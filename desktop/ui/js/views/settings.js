@@ -20,6 +20,7 @@ const notices = new Map();
 
 // Text typed into an editor and not saved yet, by what it edits.
 const drafts = new Map();
+const clearDraftIfSaved = (key, saved) => { if (drafts.get(key) === saved) drafts.delete(key); };
 // Keys typed and not handed to the engine yet, by provider: `{ name, value }`.
 const typedKeys = new Map();
 // The skill whose file is open: its name, NEW, or null.
@@ -437,6 +438,7 @@ function fileEditor(label) {
   let key = '';
   let stored = '';
   let actions = {};
+  let busy = false;
   const area = h('textarea.input.editor', {
     'aria-label': label,
     spellcheck: 'false',
@@ -475,20 +477,25 @@ function fileEditor(label) {
 
   function sync() {
     if (!key) return;
-    if (area.value !== stored) drafts.set(key, area.value);
+    // The old stored value may itself be the newer edit while a save is in flight.
+    if (busy || area.value !== stored) drafts.set(key, area.value);
     else drafts.delete(key);
-    other.disabled = !actions.other?.enabled;
+    other.disabled = busy || !actions.other?.enabled;
   }
 
   /** Runs an action. On success the action hands the editor its file again. */
   async function run(action) {
+    if (busy) return;
+    busy = true;
     other.disabled = true;
     error.hidden = true;
     try {
-      await action();
+      await track(action());
     } catch (problem) {
       error.textContent = String(problem);
       error.hidden = false;
+    } finally {
+      busy = false;
       sync();
     }
   }
@@ -521,9 +528,9 @@ function skillsSection() {
   let skills = [];
 
   /** Drops the draft of the file just saved or removed, then shows the list as the engine has it. */
-  const settle = async (key, open) => {
-    drafts.delete(key);
-    openSkill = open;
+  const settle = async (key, selected, open, submitted) => {
+    clearDraftIfSaved(key, submitted);
+    if (openSkill === selected) openSkill = open;
     await load();
   };
 
@@ -538,9 +545,10 @@ function skillsSection() {
         save: async (text) => {
           const name = frontName(text);
           await api.saveSkill(name, text);
-          await settle(key, name);
+          const open = drafts.has(key) && drafts.get(key) !== text ? NEW : name;
+          await settle(key, NEW, open, text);
         },
-        other: { label: 'Cancel', enabled: true, run: () => settle(key, null) },
+        other: { label: 'Cancel', enabled: true, run: () => settle(key, NEW, null, drafts.get(key)) },
       });
     } else if (skill) {
       const key = `skill:${skill.name}`;
@@ -548,18 +556,23 @@ function skillsSection() {
       const text = await api.skillFile(skill.name, null);
       // Another row was opened while this file was read: that one's load draws.
       if (openSkill !== skill.name) return;
+      const revert = async (open) => {
+        const draft = drafts.get(key);
+        await api.deleteSkill(skill.name);
+        await settle(key, skill.name, open, draft);
+      };
       editor.set({
         key,
         text,
         save: async (text) => {
           await api.saveSkill(skill.name, text);
-          await settle(key, skill.name);
+          await settle(key, skill.name, skill.name, text);
         },
         // Deleting the user's version of a built-in skill gives the built-in back.
         other:
           mine && !skill.overrides_builtin
-            ? { label: 'Delete', danger: true, confirm: true, enabled: true, run: () => api.deleteSkill(skill.name).then(() => settle(key, null)) }
-            : { label: 'Reset', confirm: true, enabled: mine, run: () => api.deleteSkill(skill.name).then(() => settle(key, skill.name)) },
+            ? { label: 'Delete', danger: true, confirm: true, enabled: true, run: () => revert(null) }
+            : { label: 'Reset', confirm: true, enabled: mine, run: () => revert(skill.name) },
       });
     } else {
       openSkill = null;
@@ -608,8 +621,9 @@ function systemSection() {
   const editor = fileEditor('System prompt');
   editor.area.id = 'system-prompt';
   const store = async (template) => {
+    const draft = template ?? drafts.get(key);
     await api.setSystemPrompt(template);
-    drafts.delete(key);
+    clearDraftIfSaved(key, draft);
     await load();
   };
   async function load() {
@@ -631,7 +645,7 @@ function instructionsSection() {
       text: global,
       save: async (text) => {
         await api.setGlobalInstructions(text);
-        drafts.delete(key);
+        clearDraftIfSaved(key, text);
         await load();
       },
       other: null,

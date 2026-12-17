@@ -214,3 +214,65 @@ export async function checkDeleteSessionWithDirtyCode(browser, port) {
     await page.close();
   }
 }
+
+export async function checkQuestionWhileSending(browser, port) {
+  const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/?view=session&rich&live`);
+    const draft = page.getByRole('textbox', { name: 'Follow-up message' });
+    await draft.waitFor(wait);
+    await page.evaluate(() => {
+      const fixture = window.uiFixture;
+      fixture.emit({ seq: 9, type: 'question', question: 'Choose a sample value', choices: [{ label: 'Value A' }] });
+      fixture.emit({ seq: 10, type: 'finish', status: 'yielded' });
+      fixture.onSend = () => new Promise((_resolve, reject) => {
+        fixture.failSend = () => reject(new Error('Fixture send failed'));
+      });
+    });
+    const question = page.getByRole('button', { name: 'Value A', exact: true });
+    await question.waitFor(wait);
+    await draft.fill('An independent follow-up');
+    await page.locator('#send-followup').click(wait);
+    await page.waitForFunction(() => window.uiFixture.failSend);
+    await question.click(wait);
+    await page.evaluate(() => window.uiFixture.failSend());
+    await page.getByText('Fixture send failed', { exact: false }).waitFor(wait);
+    assert.equal(await question.isEnabled(), true, 'Question stayed disabled even though the other send failed');
+    assert.equal(await page.evaluate(() => window.uiFixture.calls.filter(call => call.command === 'send_message').length), 1);
+    console.log('Question choice: remains usable after a competing send fails');
+  } finally {
+    await page.close();
+  }
+}
+
+export async function checkSettingsDraftDuringSave(browser, port) {
+  for (const id of ['system-prompt', 'global-instructions', 'skill-file']) {
+    const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+    try {
+      await page.goto(`http://127.0.0.1:${port}/?rich`);
+      await page.locator('#open-settings').click(wait);
+      const editor = page.locator(`#${id}`);
+      if (id === 'skill-file') await page.locator('[data-skill=ui-review]').click(wait);
+      await editor.waitFor(wait);
+      await page.waitForFunction(() => window.uiFixture.calls.filter(call => call.command === 'instructions').length === 2);
+      await page.evaluate(() => {
+        const fixture = window.uiFixture;
+        fixture.onSaveSetting = () => new Promise(resolve => { fixture.finishSaveSetting = resolve; });
+      });
+      const reads = id === 'skill-file' ? 'skill_file' : 'instructions';
+      const count = () => page.evaluate((command) => window.uiFixture.calls.filter(call => call.command === command).length, reads);
+      const before = await count();
+      await editor.fill('Older text being saved');
+      await editor.press('Control+s');
+      await page.waitForFunction(() => window.uiFixture.finishSaveSetting);
+      await editor.fill('Newer draft typed while saving');
+      await page.evaluate(() => window.uiFixture.finishSaveSetting());
+      await page.waitForFunction(({ command, before }) => window.uiFixture.calls.filter(call => call.command === command).length > before, { command: reads, before });
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      assert.equal(await editor.inputValue(), 'Newer draft typed while saving', 'Save completion erased a newer Settings draft');
+    } finally {
+      await page.close();
+    }
+  }
+  console.log('Settings: prompt, instructions and skills preserve text typed while an older save finishes');
+}

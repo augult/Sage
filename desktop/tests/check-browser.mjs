@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import { checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode } from './deep-browser.mjs';
+import { checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave } from './deep-browser.mjs';
 import { checkLive, checkStart } from './live-browser.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -40,7 +40,7 @@ try {
       }
     }
   }
-  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode]) {
+  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave]) {
     try {
       await check(browser, port);
     } catch (error) {
