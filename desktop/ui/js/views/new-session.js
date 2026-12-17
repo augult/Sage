@@ -16,8 +16,8 @@ import { dictation } from './dictate.js';
 import { skillCommands } from './skills.js';
 
 // What has been entered so far. It survives a trip to Settings and back; the skills start empty
-// for every new session.
-const draft = { cwd: null, provider: null, model: null, effort: null, autonomy: 'auto', task: '', skills: [], files: [] };
+// for every new session. A native start may still be pending after its form is remounted.
+const draft = { cwd: null, provider: null, model: null, effort: null, autonomy: 'auto', task: '', skills: [], files: [], revision: 0, starting: false, startError: null, redraw: null };
 
 // What the folder menu offers besides folders: the way to another. No path is spelled so.
 const CHOOSE = ':choose';
@@ -36,6 +36,7 @@ export function mountNewSession(main, app) {
   const { state } = app;
   const keyed = state.providers.filter((provider) => provider.has_key);
   const recent = recentWorkspaces(app.sessions);
+  let gone = false;
 
   draft.cwd ??= recent[0] ?? '';
   if (!keyed.some((provider) => provider.id === draft.provider)) {
@@ -98,8 +99,9 @@ export function mountNewSession(main, app) {
   async function browse() {
     await guarded(folderButton(), async () => {
       const picked = await api.pickFolder(draft.cwd || null);
-      if (picked) draft.cwd = plainPath(picked);
+      if (!gone && picked) draft.cwd = plainPath(picked);
     });
+    if (gone) return;
     // Drawn again whatever came of it: the picker names the folder, not the way to another.
     setWorkspace(draft.cwd);
     folderButton().focus();
@@ -119,6 +121,8 @@ export function mountNewSession(main, app) {
     placeholder: 'Describe a task or ask a question',
     'aria-label': 'Task',
     oninput: () => {
+      if (gone) return;
+      draft.revision++;
       draft.task = task.value;
       fitBox(task);
       markIdle(startButton, task);
@@ -129,7 +133,7 @@ export function mountNewSession(main, app) {
   // The skills on offer follow the folder: a project brings its own.
   let skillList = [];
   let skillsAsked = 0;
-  const skills = skillCommands({ box: task, list: () => skillList, value: draft.skills, onChange: (names) => (draft.skills = names) });
+  const skills = skillCommands({ box: task, list: () => skillList, value: draft.skills, onChange: (names) => { if (!gone) draft.skills = names; } });
   const hint = h('span.chat-hint', 'Type / for skills');
   async function loadSkills() {
     const asked = ++skillsAsked;
@@ -142,28 +146,56 @@ export function mountNewSession(main, app) {
 
   // With no key there is nothing to start: adding one is the view's one primary action.
   const startButton = barButton('start', 'Start', icon('send', 16), start, keyed.length > 0 ? 'primary' : 'bare');
-  const files = attachments({ start: () => draft.cwd, value: draft.files, onChange: (paths) => (draft.files = paths) });
+  const files = attachments({ start: () => draft.cwd, value: draft.files, onChange: (paths) => { if (!gone) draft.files = paths; } });
   const mic = dictation({ box: task, fail });
 
-  function start() {
-    // Enter pressed again while the first start is on its way would start a second session.
-    if (startButton.disabled) return;
+  function redrawStart(sent) {
+    if (sent) {
+      skills.remove(sent.skills);
+      files.remove(sent.files);
+      if (task.value !== draft.task) {
+        task.value = draft.task;
+        fitBox(task);
+        markIdle(startButton, task);
+      }
+    }
+    startButton.disabled = draft.starting;
+    if (draft.startError !== null) fail(draft.startError);
+  }
+  draft.redraw = redrawStart;
+
+  async function start() {
+    if (draft.starting || gone) return;
+    draft.startError = null;
+    error.hidden = true;
     // A command typed out and sent is taken now. Alone in the box, it was all there was to do.
     if (skills.take()) return;
     if (!selection.provider) return fail('No API key.');
     if (!draft.cwd) return fail('No folder.');
     if (!draft.task.trim()) return fail('No task.');
     mic.stop();
-    return guarded(startButton, async () => {
-      const { cwd, task, autonomy } = draft;
-      const spentSkills = draft.skills;
-      const spentFiles = draft.files;
-      const meta = await api.startSession({ cwd, task, ...selection, effort: draft.effort ?? state.effort, autonomy, skills: spentSkills, files: spentFiles });
-      if (draft.task === task) draft.task = '';
-      skills.remove(spentSkills);
-      files.remove(spentFiles);
-      await app.opened(meta);
-    });
+
+    const { cwd, task, autonomy, revision } = draft;
+    const sent = { skills: draft.skills, files: draft.files };
+    draft.starting = true;
+    redrawStart();
+    try {
+      const meta = await api.startSession({ cwd, task, ...selection, effort: draft.effort ?? state.effort, autonomy, ...sent });
+      if (draft.revision === revision) draft.task = '';
+      const keptSkills = draft.skills.filter((name) => !sent.skills.includes(name));
+      const keptFiles = draft.files.filter((path) => !sent.files.includes(path));
+      // Apply changes to the current form, not to controls left behind by navigation.
+      draft.redraw?.(sent);
+      // Also cover no mounted form, or a newly mounted form still loading its list of skills.
+      draft.skills = keptSkills;
+      draft.files = keptFiles;
+      app.opened(meta, { focus: !gone });
+    } catch (problem) {
+      draft.startError = String(problem);
+    } finally {
+      draft.starting = false;
+      draft.redraw?.();
+    }
   }
 
   const bar = h(
@@ -199,10 +231,13 @@ export function mountNewSession(main, app) {
   loadSkills();
   fitBox(task);
   markIdle(startButton, task);
+  redrawStart();
   // Start where the first thing is still missing.
   (lead || (draft.cwd ? task : folderButton())).focus();
   return {
     unmount() {
+      gone = true;
+      draft.redraw = null;
       skillsAsked++;
       mic.stop();
     },

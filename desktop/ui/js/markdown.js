@@ -87,16 +87,22 @@ function list(lines, start, out) {
     if (!item || item[1].length !== indent.length || /\d/.test(item[2]) !== ordered) break;
     const width = item[1].length + item[2].length + 1;
     const body = [item[3]];
-    for (i = next + 1; i < lines.length; i++) {
+    for (i = next + 1; i < lines.length;) {
       const line = lines[i];
       if (line.trim()) {
         // Indented under the item: more of it, or a list inside it. Anything else ends the item.
         if (lead(line) <= indent.length) break;
         body.push(line.slice(Math.min(lead(line), width)));
+        i++;
       } else {
-        const after = lines.slice(i + 1).find((later) => later.trim());
-        if (after === undefined || lead(after) <= indent.length) break;
-        body.push('');
+        // Look ahead once per blank run, without copying the remainder of the reply.
+        let after = i + 1;
+        while (after < lines.length && !lines[after].trim()) after++;
+        if (after === lines.length || lead(lines[after]) <= indent.length) break;
+        while (i < after) {
+          body.push('');
+          i++;
+        }
       }
     }
     items.push(blocks(body));

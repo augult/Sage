@@ -136,7 +136,7 @@ fn end(events: &[Event]) -> Option<(FinishStatus, &str, bool, &str)> {
     })
 }
 
-pub(super) fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
+fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
     let mut lines = Vec::new();
     let Some((status, summary, verified, evidence)) = end(events) else {
         return lines;
@@ -226,6 +226,21 @@ pub(super) fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
     lines
 }
 
+/// Keep the visible answer as wrapped rows: the prompt's height check and its
+/// rendering share the same work, even while a different Activity page is open.
+#[derive(Default)]
+pub(super) struct AnswerCache(Option<(usize, Vec<String>)>);
+
+impl AnswerCache {
+    pub fn rows(&mut self, events: &[Event], columns: usize, p: &Paint) -> &[String] {
+        let width = answer_width(columns);
+        if self.0.as_ref().is_none_or(|(w, _)| *w != width) {
+            self.0 = Some((width, answer(events, width, p)));
+        }
+        &self.0.as_ref().expect("width was just populated").1
+    }
+}
+
 /// Activity for a completed reply is immutable. Keep one width's wrapped rows
 /// so PageUp/PageDown render a slice instead of re-wrapping the whole reply.
 #[derive(Default)]
@@ -244,35 +259,36 @@ pub(super) struct PageView<'a> {
     pub room: usize,
     pub index: &'a mut usize,
     pub cache: &'a mut DetailCache,
+    pub verbose: bool,
+}
+
+fn answer_width(columns: usize) -> usize {
+    columns.saturating_sub(4).clamp(1, 112)
 }
 
 pub(super) fn print_reply(events: &[Event], width: usize, p: &Paint) {
-    eprintln!(
-        "{}",
-        reply_block(events, width, p, false, false, false, None)
-    );
+    let body = answer(events, answer_width(width), p);
+    eprintln!("{}", reply_block(events, width, p, &body, false, None));
 }
 
 pub(super) fn reply_block(
     events: &[Event],
     width: usize,
     p: &Paint,
+    body: &[String],
     live: bool,
-    open: bool,
-    verbose: bool,
     pager: Option<PageView<'_>>,
 ) -> String {
     let room = width.saturating_sub(4).max(1);
-    let mut lines = vec![format!("  {}", header(events, room, p, live, open))];
-    if let Some(pager) = pager.filter(|pager| open && pager.room >= 2) {
-        lines.extend(boxed_page(events, width, p, verbose, pager));
+    let mut lines = vec![format!(
+        "  {}",
+        header(events, room, p, live, pager.is_some())
+    )];
+    if let Some(pager) = pager.filter(|pager| pager.room >= 2) {
+        lines.extend(boxed_page(events, width, p, pager));
     }
     lines.push(String::new());
-    lines.extend(
-        answer(events, room.min(112), p)
-            .into_iter()
-            .map(|line| format!("  {line}")),
-    );
+    lines.extend(body.iter().map(|line| format!("  {line}")));
     lines.join("\n")
 }
 
@@ -280,11 +296,11 @@ fn boxed_page(
     events: &[Event],
     width: usize,
     p: &Paint,
-    verbose: bool,
     PageView {
         room: detail_room,
         index: page,
         cache,
+        verbose,
     }: PageView<'_>,
 ) -> Vec<String> {
     // Match the info banner's width and leave the terminal's final column
@@ -331,13 +347,12 @@ pub(super) fn preview(
     events: &[Event],
     width: usize,
     p: &Paint,
-    verbose: bool,
     pager: PageView<'_>,
     shrunk: bool,
 ) -> String {
     let width = width.saturating_sub(1);
     if width < 22 || pager.room < 2 {
-        let log = pager.cache.get(events, width.max(1), p, verbose);
+        let log = pager.cache.get(events, width.max(1), p, pager.verbose);
         let page = pager.index;
         if log.is_empty() {
             return p.dim(markdown::clip("Activity · no details", width));
@@ -359,7 +374,7 @@ pub(super) fn preview(
         heading
     };
     let mut lines = vec![p.dim(markdown::clip(title, width))];
-    lines.extend(boxed_page(events, width + 1, p, verbose, pager));
+    lines.extend(boxed_page(events, width + 1, p, pager));
     lines.join("\n")
 }
 
@@ -606,23 +621,48 @@ mod tests {
     }
 
     #[test]
+    fn cached_answer_reuses_rows_at_same_effective_width_and_rewraps_after_resize() {
+        let p = Paint { on: true };
+        let events = [Event {
+            seq: 1,
+            ts: 1,
+            kind: EventKind::Finish {
+                status: FinishStatus::Done,
+                summary: "A **styled** answer includes a long line, wide characters (日本語), and emoji 👩‍💻.".into(),
+                verified: true,
+                evidence: String::new(),
+            },
+        }];
+        let mut cache = AnswerCache::default();
+        let first = cache.rows(&events, 120, &p);
+        let ptr = first.as_ptr();
+        assert_eq!(first, answer(&events, 112, &p));
+        assert_eq!(cache.rows(&events, 180, &p).as_ptr(), ptr);
+        let narrow = cache.rows(&events, 40, &p);
+        assert!(narrow.len() > 1);
+        assert_eq!(narrow, answer(&events, 36, &p));
+        assert_eq!(cache.rows(&events, 120, &p), answer(&events, 112, &p));
+    }
+
+    #[test]
     fn rounded_preview_has_one_border_and_aligned_edges_at_narrow_width() {
         let p = Paint { on: true };
         let events = [
             note("漢字 👩‍💻 e\u{301} turned off"),
             note("this second note fills the preview"),
         ];
+        let body = AnswerCache::default().rows(&events, 24, &p).to_vec();
         let open = reply_block(
             &events,
             24,
             &p,
+            &body,
             true,
-            true,
-            false,
             Some(PageView {
                 room: 2,
                 index: &mut 0,
                 cache: &mut DetailCache::default(),
+                verbose: false,
             }),
         );
         let plain_rows: Vec<_> = open.lines().map(markdown::clean).collect();
@@ -633,7 +673,7 @@ mod tests {
         assert!(plain_rows[4].starts_with("  ╰") && plain_rows[4].ends_with('╯'));
         assert!(plain_rows[1..5].iter().all(|row| row.width() == 23));
         assert!(open.contains("\x1b[2m╭"));
-        let closed = reply_block(&events, 24, &p, true, false, false, None);
+        let closed = reply_block(&events, 24, &p, &body, true, None);
         assert!(closed.contains("2 notices") && !closed.contains('╭'));
     }
 
@@ -651,11 +691,11 @@ mod tests {
                 &events,
                 54,
                 &p,
-                false,
                 PageView {
                     room: 3,
                     index: &mut page,
                     cache: &mut cache,
+                    verbose: false,
                 },
                 false,
             );
@@ -664,11 +704,11 @@ mod tests {
                 &events,
                 54,
                 &p,
-                false,
                 PageView {
                     room: 3,
                     index: &mut same_page,
                     cache: &mut DetailCache::default(),
+                    verbose: false,
                 },
                 false,
             );
@@ -693,11 +733,11 @@ mod tests {
                 &events,
                 54,
                 &p,
-                false,
                 PageView {
                     room: 3,
                     index: &mut page,
-                    cache: &mut cache
+                    cache: &mut cache,
+                    verbose: false,
                 },
                 true
             )
@@ -707,11 +747,11 @@ mod tests {
             &events,
             16,
             &p,
-            false,
             PageView {
                 room: 1,
                 index: &mut 0,
                 cache: &mut cache,
+                verbose: false,
             },
             true,
         );
@@ -719,11 +759,11 @@ mod tests {
             &events,
             16,
             &p,
-            false,
             PageView {
                 room: 1,
                 index: &mut 0,
                 cache: &mut DetailCache::default(),
+                verbose: false,
             },
             true,
         );

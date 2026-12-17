@@ -108,13 +108,13 @@ const app = {
     app.state = await api.appState();
   },
 
-  /** Shows a session that was just started. */
-  opened(meta) {
-    // Start returned the authoritative new session. Open it right away: a second IPC
-    // call would delay the view and can strand an already-running session on failure.
+  /** Adds a session that was just started; do not navigate if the user has left its form. */
+  opened(meta, { focus = true } = {}) {
+    // The native start reply is authoritative. Subscribe now without a redundant listing.
     store.open(meta);
     app.sessions = [meta, ...app.sessions.filter(({ id }) => id !== meta.id)];
-    app.show({ name: 'session', id: meta.id });
+    if (focus) app.show({ name: 'session', id: meta.id });
+    else drawSessionList();
   },
 
   /** The scripted walkthrough, for the SAGE_UI_AUTODEMO test hook only: users are not offered it. */

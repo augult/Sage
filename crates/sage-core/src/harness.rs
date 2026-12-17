@@ -21,7 +21,7 @@ use crate::util::{civil_date, home_dir, now_ms, one_line, rand_hex};
 use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -287,6 +287,25 @@ fn redacted(event: &mut Event, line: String, secrets: &[String]) -> String {
         }
     }
     serde_json::to_string(event).unwrap_or(clean)
+}
+
+/// Replay complete JSON records one line at a time: a crash partway through a UTF-8 character
+/// can spoil that line, but not the rest of the transcript. Return whether the last record
+/// needs a newline before appending, including when it is valid JSON but lacks a delimiter.
+fn read_event_log(path: &Path, mut visit: impl FnMut(Event)) -> std::io::Result<bool> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
+    let mut needs_separator = false;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(needs_separator);
+        }
+        needs_separator = !line.ends_with(b"\n");
+        if let Ok(event) = serde_json::from_slice(&line) {
+            visit(event);
+        }
+    }
 }
 
 impl Sink for Live {
@@ -1181,14 +1200,31 @@ impl Harness {
         files: &[String],
         changes: Changes,
     ) -> Result<(), String> {
-        let live = match self.live(id) {
-            Ok(live) => live,
-            Err(_) if text.trim().is_empty() => return Err("the message is empty".into()),
-            Err(_) => self.revive(id, None, &changes)?,
-        };
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
+        // Reject invalid options before reviving a stored session: revival takes its lock,
+        // updates its metadata and appends a Resumed event even if no message is sent.
+        let effort = changes
+            .effort
+            .as_deref()
+            .map(|effort| {
+                EffortPolicy::parse(effort).ok_or_else(|| {
+                    format!("unknown effort {effort:?}; use low, high, max or ratchet")
+                })
+            })
+            .transpose()?;
+        let autonomy = match changes.autonomy.as_deref() {
+            Some("ask") => Some(Autonomy::Ask),
+            Some("auto") => Some(Autonomy::Auto),
+            Some(other) => return Err(format!("unknown autonomy {other:?}; use auto or ask")),
+            None => None,
+        };
+        let files = attachable(files)?;
+        let live = match self.live(id) {
+            Ok(live) => live,
+            Err(_) => self.revive(id, None, &changes)?,
+        };
         let command = goal::parse_command(text);
         let (cwd, simulated, provider, model) = {
             let meta = live.meta.lock().unwrap();
@@ -1200,7 +1236,6 @@ impl Harness {
             )
         };
         let mut added = skills::resolve(&self.inner.data_dir, Some(Path::new(&cwd)), skills)?;
-        let files = attachable(files)?;
         if matches!(command, Some(goal::Command::Show | goal::Command::Clear))
             && (!added.is_empty() || !files.is_empty())
         {
@@ -1209,6 +1244,8 @@ impl Harness {
             );
         }
         let mut retune = Retune {
+            effort,
+            autonomy,
             interactive: changes.interactive,
             max_turns: changes.max_turns,
             time_budget_secs: changes.time_budget_secs,
@@ -1234,17 +1271,6 @@ impl Harness {
             )?;
             retune.provider = Some((self.client(&resolved)?, resolved.id, resolved.model));
         }
-        if let Some(effort) = &changes.effort {
-            retune.effort = Some(EffortPolicy::parse(effort).ok_or_else(|| {
-                format!("unknown effort {effort:?}; use low, high, max or ratchet")
-            })?);
-        }
-        retune.autonomy = match changes.autonomy.as_deref() {
-            Some("ask") => Some(Autonomy::Ask),
-            Some("auto") => Some(Autonomy::Auto),
-            Some(other) => return Err(format!("unknown autonomy {other:?}; use auto or ask")),
-            None => None,
-        };
         let saved = {
             let mut meta = live.meta.lock().unwrap();
             if live.closed.is_cancelled() {
@@ -1500,12 +1526,20 @@ impl Harness {
             .join("sessions")
             .join(id)
             .join("events.jsonl");
-        let text = std::fs::read_to_string(&path).map_err(|_| format!("no session {id}"))?;
-        Ok(text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Event>(l).ok())
-            .filter(|event| event.seq > after)
-            .collect())
+        let mut events = Vec::new();
+        read_event_log(&path, |event| {
+            if event.seq > after {
+                events.push(event);
+            }
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("no session {id}")
+            } else {
+                format!("cannot read the log of session {id}: {e}")
+            }
+        })?;
+        Ok(events)
     }
 
     /// A session's meta: its live one, or what a stored session's is as `list` shows it.
@@ -1745,15 +1779,12 @@ impl Harness {
 
         // The log as it was: what a subscriber is shown first, and where the numbering goes on from.
         let log_path = dir.join("events.jsonl");
-        let text = match std::fs::read_to_string(&log_path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let mut backlog = Vec::new();
+        let needs_separator = match read_event_log(&log_path, |event| backlog.push(event)) {
+            Ok(needs_separator) => needs_separator,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(cannot(format!("cannot read its log: {error}"))),
         };
-        let backlog: Vec<Event> = text
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
         let last = backlog.iter().map(|e| e.seq).max().unwrap_or(0);
         let mut log = std::fs::OpenOptions::new()
             .create(true)
@@ -1761,7 +1792,7 @@ impl Harness {
             .open(&log_path)
             .map_err(|e| cannot(format!("cannot open its log: {e}")))?;
         // A write cut short leaves a line with no end: the next event must not join it.
-        if !text.is_empty() && !text.ends_with('\n') {
+        if needs_separator {
             writeln!(log).map_err(|e| cannot(format!("cannot repair its log: {e}")))?;
         }
 

@@ -139,17 +139,30 @@ export async function copyText(text) {
     return true;
   } catch {
     // A webview that withholds the clipboard API still copies a selection.
+    const active = document.activeElement;
+    const inputSelection = active?.selectionStart == null ? null : [active.selectionStart, active.selectionEnd, active.selectionDirection];
+    const selection = document.getSelection();
+    const ranges = Array.from({ length: selection?.rangeCount ?? 0 }, (_, i) => selection.getRangeAt(i).cloneRange());
+    // A Range alone loses whether a single selection was made backwards.
+    const [range] = ranges;
+    const backward = ranges.length === 1 && !range.collapsed && selection.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset;
     const area = h('textarea.offscreen', { value: text, readonly: true, 'aria-hidden': 'true', tabindex: '-1' });
     document.body.append(area);
-    area.select();
-    let copied = false;
     try {
-      copied = document.execCommand('copy');
+      area.select();
+      return document.execCommand('copy');
     } catch {
-      copied = false;
+      return false;
+    } finally {
+      area.remove();
+      if (active?.isConnected) active.focus({ preventScroll: true });
+      if (backward) selection.setBaseAndExtent(range.endContainer, range.endOffset, range.startContainer, range.startOffset);
+      else if (selection) {
+        selection.removeAllRanges();
+        for (const range of ranges) selection.addRange(range);
+      }
+      if (active?.isConnected && inputSelection) active.setSelectionRange(...inputSelection);
     }
-    area.remove();
-    return copied;
   }
 }
 

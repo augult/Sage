@@ -29,6 +29,11 @@
       { type: 'watch', seq: 8, name: 'background-test-suite-with-a-very-long-label-that-needs-wrapping', cmd: 'npm test -- --watch', state: 'pass', detail: 'All interface checks passed in this synthetic fixture.' },
     );
   }
+  if (params.has('closed')) Object.assign(session, { status: 'closed', why_closed: 'busy' });
+  if (params.has('question')) events.push(
+    { type: 'question', seq: events.length + 1, question: 'Choose a sample', choices: [{ label: 'Sample choice' }] },
+    { type: 'finish', seq: events.length + 2, status: 'yielded' },
+  );
   const calls = [];
   window.uiFixture = { disclaimer: 'Mock IPC browser fixture; no backend behavior is exercised.', calls, session, record: (event) => events.push(event), emit: (event) => channels.forEach((channel) => channel.onmessage(event)) };
   window.uiTestResults = { status: 'not-run', checks: [] };
@@ -48,7 +53,8 @@
       return target;
     },
     delete_session: ({ id }) => { removedSessions.add(id); },
-    start_session: ({ req }) => {
+    start_session: async ({ req }) => {
+      await window.uiFixture.onStart?.(req);
       started = { ...session, ...req, id: 'fixture-started', title: 'Started session', status: 'running' };
       startedEvents.push({ type: 'user', seq: 1, ts: Date.now(), text: req.task });
       return started;

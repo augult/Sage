@@ -1892,6 +1892,83 @@ async fn a_session_without_a_snapshot_is_read_only_and_says_why() {
 }
 
 #[tokio::test]
+async fn rejecting_invalid_follow_up_options_does_not_reopen_a_stored_session() {
+    use crate::provider::mock::MockTurn;
+    let h = harness("resume-rejected-options");
+    let cwd = resume_workspace(&h);
+    let provider = h
+        .add_provider("Local", "http://127.0.0.1:9/v1", &["fixture".into()], "")
+        .unwrap();
+    let id = h
+        .start_scripted(
+            StartRequest {
+                cwd,
+                task: "Hello".into(),
+                without: vec!["survey".into()],
+                ..Default::default()
+            },
+            MockProvider::scripted(vec![MockTurn::say("Hi")]),
+        )
+        .unwrap()
+        .id;
+    until_idle(&h, &id).await;
+    h.close(&id).await.unwrap();
+
+    // Give the fixture a real, offline provider configuration. No part of this test
+    // calls the provider; even the valid follow-up below is a local command.
+    let dir = session_dir(&h, &id);
+    let mut meta = h.meta(&id).unwrap();
+    meta.simulated = false;
+    meta.model = "fixture".into();
+    meta.provider = provider;
+    let stored_meta = serde_json::to_vec(&meta).unwrap();
+    std::fs::write(dir.join("meta.json"), &stored_meta).unwrap();
+    let stored_log = std::fs::read(dir.join("events.jsonl")).unwrap();
+    assert_eq!(h.meta(&id).unwrap().status, SessionStatus::Resumable);
+
+    for (changes, expected) in [
+        (
+            Changes {
+                effort: Some("invalid".into()),
+                ..Default::default()
+            },
+            "unknown effort",
+        ),
+        (
+            Changes {
+                autonomy: Some("invalid".into()),
+                ..Default::default()
+            },
+            "unknown autonomy",
+        ),
+    ] {
+        let error = h
+            .send_with(&id, "Follow-up", &[], &[], changes)
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(
+            !h.is_live(&id),
+            "rejection must not claim the stored session"
+        );
+        assert_eq!(std::fs::read(dir.join("meta.json")).unwrap(), stored_meta);
+        assert_eq!(std::fs::read(dir.join("events.jsonl")).unwrap(), stored_log);
+        assert_eq!(h.meta(&id).unwrap().status, SessionStatus::Resumable);
+    }
+
+    h.send_with(&id, "/goal", &[], &[], Changes::default())
+        .expect("a valid follow-up still revives the session");
+    until_idle(&h, &id).await;
+    assert!(
+        h.events(&id)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Resumed { .. }))
+    );
+    h.close(&id).await.unwrap();
+    std::fs::remove_dir_all(&h.inner.data_dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_real_session_comes_back_through_the_current_configuration() {
     use crate::provider::mock::MockTurn;
     let (first, id, _, _) = run_with_a_goal_left_open("resume-real").await;
@@ -1981,10 +2058,23 @@ async fn a_log_that_was_cut_short_does_not_swallow_the_next_event() {
     let log = session_dir(&h, &id).join("events.jsonl");
     h.close(&id).await.unwrap();
     drop(h);
-    let mut text = std::fs::read_to_string(&log).unwrap();
-    text.push_str("{\"seq\": 99, \"ts\": 1, \"type\": \"fin");
-    std::fs::write(&log, &text).unwrap();
     let second = Harness::at(data);
+    let before: Vec<_> = second.events(&id).unwrap().iter().map(|e| e.seq).collect();
+    // A crash can cut the file in the middle of a user's UTF-8 character, not just ASCII.
+    let mut raw = std::fs::read(&log).unwrap();
+    raw.extend_from_slice(b"{\"seq\": 99, \"text\": \"");
+    raw.extend_from_slice(&"🙂".as_bytes()[..2]);
+    std::fs::write(&log, raw).unwrap();
+    assert_eq!(
+        second
+            .events(&id)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        before,
+        "every complete event is still viewable before resuming"
+    );
     second
         .resume_scripted(&id, MockProvider::scripted(vec![MockTurn::say("again")]))
         .unwrap();
@@ -1992,10 +2082,10 @@ async fn a_log_that_was_cut_short_does_not_swallow_the_next_event() {
         .send_with(&id, "once more", &[], &[], Changes::default())
         .unwrap();
     until_idle(&second, &id).await;
-    let lines = std::fs::read_to_string(&log).unwrap();
-    let unreadable = lines
-        .lines()
-        .filter(|l| serde_json::from_str::<Event>(l).is_err())
+    let bytes = std::fs::read(&log).unwrap();
+    let unreadable = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|l| !l.is_empty() && serde_json::from_slice::<Event>(l).is_err())
         .count();
     assert_eq!(unreadable, 1, "only the torn line is lost");
     assert!(

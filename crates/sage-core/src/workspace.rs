@@ -514,8 +514,8 @@ fn stat_hash(md: &std::fs::Metadata) -> u64 {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Fingerprint {
     pub digest: u64,
-    /// Every file that counts was seen. False only for a tree too large to walk that is not a git
-    /// repository: there a change a command makes may go unnoticed.
+    /// Every file that counts was seen, or git could cover the tree. False when a walk ran out
+    /// of time, hit the file cap, or could not read an entry and git could not fill in the gaps.
     pub complete: bool,
     /// Files changed so shortly before the look that a rewrite of the same size could keep their
     /// times (`RACY_WINDOW`), with a hash of what they held.
@@ -590,8 +590,8 @@ fn content_hash(path: &Path) -> Option<u64> {
 ///
 /// It is metadata-only, but for files changed in the last moments before it (`RACY_WINDOW`), whose
 /// content is kept too: the question is "was anything touched", and it is asked around every
-/// command. The walk goes in path order, so a tree too large for it is always cut at the same
-/// files; in a git repository, what git says has changed then stands in for the whole tree.
+/// command. In a repository, git stands in for a walk that could not finish. Otherwise the
+/// file-limited prefix is taken in path order, so it is stable unless the time budget intervenes.
 pub fn fingerprint(root: &Path) -> Fingerprint {
     fingerprint_within(root, FINGERPRINT_MAX_FILES, FINGERPRINT_BUDGET)
 }
@@ -633,45 +633,27 @@ fn fingerprint_with(root: &Path, max_files: u32, budget: Duration, git_first: bo
             return from_git(racy, digest);
         }
     }
-    // The digest does not depend on the order files come in, so the walk takes them as the disk
-    // gives them, which is fastest. Only one that is cut short needs them in path order.
-    let mut racy = Racy::default();
-    if let Some(digest) = walk_digest(root, max_files, budget, &mut racy) {
-        return Fingerprint {
-            digest,
-            complete: true,
-            racy: racy.files,
-            via_git: false,
-        };
+    // The digest is order-independent, so take the files as the disk gives them. Only a walk
+    // that was cut short, rather than reaching the end with errors, needs a sorted second pass.
+    let (walked, exhausted) = walk_fingerprint(root, max_files, budget, false);
+    if walked.complete {
+        return walked;
     }
-    let mut racy = Racy::default();
-    if let Some(digest) = git_changes(root, &mut racy) {
-        return from_git(racy, digest);
-    }
-    let mut racy = Racy::default();
-    // No git to speak for the rest: the first files in path order, the same ones every time unless
-    // the clock cuts this walk too.
-    let start = Instant::now();
-    let (mut acc, mut count) = (0u64, 0u32);
-    for (path, md) in walk(root, true) {
-        if count >= max_files || (count.is_multiple_of(256) && start.elapsed() > budget) {
-            break;
+    if !git_first {
+        let mut racy = Racy::default();
+        if let Some(digest) = git_changes(root, &mut racy) {
+            return from_git(racy, digest);
         }
-        acc = acc.wrapping_add(file_digest(&path, &md));
-        racy.see(&path, &md);
-        count += 1;
     }
-    Fingerprint {
-        digest: acc ^ u64::from(count),
-        complete: false,
-        racy: racy.files,
-        via_git: false,
+    if exhausted {
+        walked
+    } else {
+        walk_fingerprint(root, max_files, budget, true).0
     }
 }
 
-/// The files under `root` that count, with their metadata: what is ignored and the derived
-/// directories are left out. `sorted` puts them in path order.
-fn walk(root: &Path, sorted: bool) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> {
+/// The entries under `root` that count: what is ignored and derived directories are left out.
+fn walk(root: &Path, sorted: bool) -> ignore::Walk {
     let mut builder = ignore::WalkBuilder::new(root);
     builder.hidden(false).follow_links(false).filter_entry(|e| {
         !e.file_name()
@@ -681,30 +663,69 @@ fn walk(root: &Path, sorted: bool) -> impl Iterator<Item = (PathBuf, std::fs::Me
     if sorted {
         builder.sort_by_file_name(|a, b| a.cmp(b));
     }
-    builder.build().flatten().filter_map(|entry| {
-        let md = entry.metadata().ok()?;
-        (!md.is_dir()).then(|| (entry.into_path(), md))
-    })
+    builder.build()
 }
 
 fn file_digest(path: &Path, md: &std::fs::Metadata) -> u64 {
     mix(fnv64(path.as_os_str().as_encoded_bytes()) ^ stat_hash(md))
 }
 
-/// The digest of every file that counts, or `None` when there are more than `max_files` or the walk
-/// takes longer than `budget`.
-fn walk_digest(root: &Path, max_files: u32, budget: Duration, racy: &mut Racy) -> Option<u64> {
+/// The digest and whether we reached the end of the iterator. Filesystem work is cooperative:
+/// a directory read cannot be interrupted, but time is checked even if no files have been found.
+fn walk_fingerprint(
+    root: &Path,
+    max_files: u32,
+    budget: Duration,
+    sorted: bool,
+) -> (Fingerprint, bool) {
     let start = Instant::now();
+    let mut entries = walk(root, sorted);
     let (mut acc, mut count) = (0u64, 0u32);
-    for (path, md) in walk(root, false) {
-        if count >= max_files || (count.is_multiple_of(256) && start.elapsed() > budget) {
-            return None;
+    let mut readable = true;
+    let mut racy = Racy::default();
+    let exhausted = loop {
+        if start.elapsed() >= budget {
+            break false;
         }
-        acc = acc.wrapping_add(file_digest(&path, &md));
-        racy.see(&path, &md);
+        let entry = entries.next();
+        if start.elapsed() >= budget {
+            break false;
+        }
+        let Some(entry) = entry else {
+            break true;
+        };
+        let Ok(entry) = entry else {
+            readable = false;
+            continue;
+        };
+        // The walker already knows the type, so don't stat every directory just to skip it.
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else {
+            readable = false;
+            continue;
+        };
+        if md.is_dir() {
+            continue;
+        }
+        if count >= max_files {
+            break false;
+        }
+        let path = entry.path();
+        acc = acc.wrapping_add(file_digest(path, &md));
+        racy.see(path, &md);
         count += 1;
-    }
-    Some(acc ^ u64::from(count))
+    };
+    (
+        Fingerprint {
+            digest: acc ^ u64::from(count),
+            complete: exhausted && readable,
+            racy: racy.files,
+            via_git: false,
+        },
+        exhausted,
+    )
 }
 
 /// `git -C root <args>`, looking only, given up on after `GIT_TIMEOUT`. Its output if it succeeded.
@@ -754,13 +775,20 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// The status letters are left out: staging a file changes nothing in the workspace. `None` outside
 /// a repository, or when git does not answer in time.
 fn git_changes(root: &Path, racy: &mut Racy) -> Option<u64> {
-    let top = git_output(root, &["rev-parse", "--show-toplevel"])?;
-    let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
+    // --show-cdup returns only "../" components (or an empty line at the top), so the
+    // workspace's own spelling never has to pass through UTF-8 conversion or trimming.
+    // Ask for HEAD at the same time; --revs-only leaves the second line absent in an unborn
+    // repository. Keep the revision's trailing newline, as in the stored fingerprint format.
+    let info = git_output(root, &["rev-parse", "--show-cdup", "--revs-only", "HEAD"])?;
+    let (up, head) = std::str::from_utf8(&info).ok()?.split_once('\n')?;
+    let top = root.join(up.trim_end());
     let status = git_output(
         root,
         &[
             "status",
             "--porcelain=v1",
+            // Count the removed and added paths both before and after a rename is staged.
+            "--no-renames",
             "-z",
             "--untracked-files=all",
             "--",
@@ -768,19 +796,18 @@ fn git_changes(root: &Path, racy: &mut Racy) -> Option<u64> {
         ],
     )?;
     let mut acc = fnv64(b"git");
-    if let Some(head) = git_output(root, &["rev-parse", "--verify", "HEAD"]) {
-        acc ^= mix(fnv64(&head));
+    if !head.is_empty() {
+        acc ^= mix(fnv64(head.as_bytes()));
     }
-    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
-    while let Some(entry) = entries.next() {
-        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else {
-            continue;
+    for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let path = entry.get(3..)?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::ffi::OsStrExt;
+            top.join(std::ffi::OsStr::from_bytes(path))
         };
-        // A rename or a copy is followed by the path it came from, as an entry of its own.
-        if code.contains(&b'R') || code.contains(&b'C') {
-            entries.next();
-        }
-        let file = top.join(String::from_utf8_lossy(path).as_ref());
+        #[cfg(not(unix))]
+        let file = top.join(std::str::from_utf8(path).ok()?);
         let stat = match std::fs::symlink_metadata(&file) {
             Ok(md) => {
                 if md.is_file() {
@@ -1146,6 +1173,46 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_budget_also_covers_directories_without_files() {
+        let root = tmp("fp-empty-budget");
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        let within_budget = fingerprint_within(&root, 10, Duration::from_secs(5));
+        assert!(within_budget.complete, "there are no files to count");
+        let timed_out = fingerprint_within(&root, 10, Duration::ZERO);
+        assert!(
+            !timed_out.complete,
+            "an expired scan is not a complete look"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_does_not_claim_unreadable_directories_are_covered() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("fp-unreadable");
+        let hidden = root.join("unreadable");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("not-seen.txt"), "one").unwrap();
+        fs::write(root.join("seen.txt"), "a").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        let inaccessible = fs::read_dir(&hidden).is_err();
+        let before = fingerprint(&root);
+        fs::write(root.join("seen.txt"), "still detected").unwrap();
+        let after = fingerprint(&root);
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        // Administrators can still read mode-000 directories.
+        if inaccessible {
+            assert!(!before.complete && !after.complete);
+            assert_ne!(
+                before.digest, after.digest,
+                "accessible changes still count"
+            );
+        }
+    }
+
+    #[test]
     fn a_tree_past_the_cap_is_covered_by_git_and_said_to_be_partial_without_it() {
         let root = tmp("fp-cap");
         for name in ["a", "b", "c", "d", "e"] {
@@ -1179,6 +1246,77 @@ mod tests {
         // A new file anywhere, too.
         fs::write(root.join("f.txt"), "new").unwrap();
         assert!(!same(&g1, &fingerprint_within(&root, 2, budget)));
+    }
+
+    #[test]
+    fn git_fingerprint_is_stable_when_a_rename_is_staged() {
+        let root = tmp("fp-rename");
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "status.renames", "true"]);
+        fs::write(root.join("old.txt"), "contents").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "start"]);
+        let snap = || git_changes(&root, &mut Racy::default()).unwrap();
+        let before = snap();
+        fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+        let renamed = snap();
+        assert_ne!(before, renamed);
+        git(&root, &["add", "-A"]);
+        assert_eq!(renamed, snap(), "staging moved no workspace files");
+        fs::write(root.join("new.txt"), "edited after staging").unwrap();
+        assert_ne!(renamed, snap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn git_fingerprint_keeps_nested_scope_and_unborn_and_committed_revisions() {
+        let root = tmp("fp-git-scope");
+        let sub = root.join("sub directory");
+        fs::create_dir(&sub).unwrap();
+        git(&root, &["init", "-q"]);
+        let snap = || git_changes(&sub, &mut Racy::default()).unwrap();
+        let unborn = snap();
+        fs::write(root.join("unrelated.txt"), "elsewhere").unwrap();
+        assert_eq!(unborn, snap(), "only this subtree is watched");
+        git(&root, &["commit", "--allow-empty", "-q", "-m", "start"]);
+        let committed = snap();
+        assert_ne!(unborn, committed, "HEAD is part of the fingerprint");
+        fs::write(sub.join("local.txt"), "inside").unwrap();
+        let edited = snap();
+        assert_ne!(committed, edited);
+        fs::write(sub.join("local.txt"), "changed again").unwrap();
+        assert_ne!(edited, snap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_fingerprint_reads_raw_path_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let parent = tmp("fp-git-bytes");
+        for tree in ["normal", "trailing space "] {
+            let root = parent.join(tree);
+            fs::create_dir(&root).unwrap();
+            git(&root, &["init", "-q"]);
+            // macOS rejects invalid UTF-8 filenames; still exercise a non-ASCII path.
+            let unusual = if cfg!(target_os = "macos") {
+                "non-ascii-\u{00f6}".as_bytes()
+            } else {
+                b"not-utf8-\xff".as_slice()
+            };
+            for name in [b"ordinary".as_slice(), unusual] {
+                let file = root.join(std::ffi::OsStr::from_bytes(name));
+                fs::write(&file, "first").unwrap();
+                let before = git_changes(&root, &mut Racy::default()).unwrap();
+                fs::write(&file, "modified").unwrap();
+                assert_ne!(
+                    before,
+                    git_changes(&root, &mut Racy::default()).unwrap(),
+                    "{file:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

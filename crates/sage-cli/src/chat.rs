@@ -170,8 +170,39 @@ struct View {
     footer: String,
     providers: Vec<(String, String)>,
     models: Vec<String>,
-    skills: Vec<(String, String)>,
-    sessions: Vec<(String, String)>,
+    disk_menu: Option<DiskMenu>,
+}
+
+type Candidates = Vec<(String, String)>;
+
+/// Filesystem-backed suggestions belong to the open menu, not every chat prompt.
+struct DiskMenu {
+    h: Harness,
+    rows: Option<(String, Candidates)>,
+}
+
+impl DiskMenu {
+    fn candidates(&mut self, name: &str, cwd: &Path) -> &Candidates {
+        if self.rows.as_ref().is_none_or(|(key, _)| *key != name) {
+            let rows = if name == "skills" {
+                self.h
+                    .skills(Some(&cwd.to_string_lossy()))
+                    .into_iter()
+                    .map(|s| (s.name, s.description))
+                    .collect()
+            } else {
+                self.h
+                    .list()
+                    .into_iter()
+                    .filter(|m| m.why_closed.is_none())
+                    .take(20)
+                    .map(|m| (m.id, one_line(&m.title, 50)))
+                    .collect()
+            };
+            self.rows = Some((name.to_owned(), rows));
+        }
+        &self.rows.as_ref().expect("set above").1
+    }
 }
 
 type Shared = Arc<Mutex<View>>;
@@ -427,9 +458,18 @@ impl Complete {
 
 impl Completer for Complete {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
-        self.view.lock().unwrap().typed = line.to_string();
         let pos = line.floor_char_boundary(pos.min(line.len()));
         let before = &line[..pos];
+        {
+            let mut view = self.view.lock().unwrap();
+            line.clone_into(&mut view.typed);
+            if !before.starts_with("/resume ")
+                && !before.starts_with("/skills ")
+                && let Some(menu) = &mut view.disk_menu
+            {
+                menu.rows = None;
+            }
+        }
         if let Some(token) = attachment_tokens(before).last()
             && token.end == pos
             && (!token.quoted || !token.closed)
@@ -472,7 +512,7 @@ impl Completer for Complete {
         if command == "cd" {
             return CompletionResult::fresh(self.paths(arg, start, pos, "", true, false));
         }
-        let view = self.view.lock().unwrap();
+        let mut view = self.view.lock().unwrap();
         let fixed = |values: &[(&str, &str)]| -> Vec<(String, String)> {
             values
                 .iter()
@@ -486,8 +526,12 @@ impl Completer for Complete {
                 .iter()
                 .map(|m| (m.clone(), String::new()))
                 .collect(),
-            "skills" => view.skills.clone(),
-            "resume" => view.sessions.clone(),
+            "skills" | "resume" => {
+                let View { cwd, disk_menu, .. } = &mut *view;
+                disk_menu
+                    .as_mut()
+                    .map_or_else(Vec::new, |menu| menu.candidates(command, cwd).clone())
+            }
             "effort" => fixed(&[
                 (
                     "auto",
@@ -596,15 +640,14 @@ struct LiveReply {
     color: bool,
     cache: Option<(usize, usize, bool, usize, String)>,
     detail_cache: activity::DetailCache,
+    answer_cache: activity::AnswerCache,
 }
 
 impl LiveReply {
-    fn detail_room(&self, columns: usize, rows: usize) -> Option<usize> {
+    fn detail_room(columns: usize, rows: usize, body_rows: usize) -> Option<usize> {
         // Leave the native editor, its footer and the cursor space. An answer
         // too tall for the viewport is committed once, not partially repeated.
-        let room = columns.saturating_sub(4).max(1);
-        let body = activity::answer(&self.events, room.min(112), &Paint { on: self.color });
-        let remaining = rows.checked_sub(usize::from(MENU_ROWS) + 6 + body.len() + 4)?;
+        let remaining = rows.checked_sub(usize::from(MENU_ROWS) + 6 + body_rows + 4)?;
         (columns >= 24 && remaining >= 2).then_some(remaining.min(12))
     }
 
@@ -619,6 +662,7 @@ impl LiveReply {
         }
         self.close();
         self.cache = None;
+        self.answer_cache = activity::AnswerCache::default();
     }
 
     fn prompt(&mut self, columns: usize, rows: usize) -> String {
@@ -631,18 +675,19 @@ impl LiveReply {
         let mut block = String::new();
         let mut separator = "\r\n";
         if self.placement == ReplyPlacement::InPlace {
-            if let Some(detail_room) = self.detail_room(columns, rows) {
+            let body = self.answer_cache.rows(&self.events, columns, &paint);
+            if let Some(detail_room) = Self::detail_room(columns, rows, body.len()) {
                 block = activity::reply_block(
                     &self.events,
                     columns,
                     &paint,
+                    body,
                     true,
-                    self.open,
-                    self.verbose,
-                    Some(activity::PageView {
+                    self.open.then_some(activity::PageView {
                         room: detail_room,
                         index: &mut self.page,
                         cache: &mut self.detail_cache,
+                        verbose: self.verbose,
                     }),
                 );
                 separator = "\r\n\r\n";
@@ -650,6 +695,7 @@ impl LiveReply {
                 // Older viewport rows may already be in native scrollback.
                 // Never reprint them automatically after a shrink.
                 self.placement = ReplyPlacement::Shrunk;
+                self.answer_cache = activity::AnswerCache::default();
             }
         }
         if self.placement != ReplyPlacement::InPlace && self.open {
@@ -658,11 +704,11 @@ impl LiveReply {
                 &self.events,
                 columns,
                 &paint,
-                self.verbose,
                 activity::PageView {
                     room,
                     index: &mut self.page,
                     cache: &mut self.detail_cache,
+                    verbose: self.verbose,
                 },
                 self.placement == ReplyPlacement::Shrunk,
             );
@@ -676,16 +722,11 @@ impl LiveReply {
         painted
     }
 
-    fn static_block(&self) -> String {
-        activity::reply_block(
-            &self.events,
-            width(),
-            &Paint { on: self.color },
-            false,
-            false,
-            self.verbose,
-            None,
-        )
+    fn static_block(&mut self) -> String {
+        let columns = width();
+        let paint = Paint { on: self.color };
+        let body = self.answer_cache.rows(&self.events, columns, &paint);
+        activity::reply_block(&self.events, columns, &paint, body, false, None)
     }
 }
 
@@ -788,6 +829,12 @@ struct Keys {
 impl EditMode for Keys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let event: TermEvent = event.into();
+        if let TermEvent::Key(key) = &event
+            && key.code == KeyCode::Esc
+            && let Some(menu) = &mut self.view.lock().unwrap().disk_menu
+        {
+            menu.rows = None;
+        }
         if let TermEvent::Key(key) = &event
             && key.modifiers.is_empty()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -1294,20 +1341,6 @@ impl Chat {
                 (p.id.clone(), format!("{} · {key}", p.name))
             })
             .collect();
-        let skills = self
-            .h
-            .skills(Some(&self.cwd.to_string_lossy()))
-            .into_iter()
-            .map(|s| (s.name, s.description))
-            .collect();
-        let sessions = self
-            .h
-            .list()
-            .into_iter()
-            .filter(|m| m.why_closed.is_none())
-            .take(20)
-            .map(|m| (m.id.clone(), one_line(&m.title, 50)))
-            .collect();
         let mut view = self.view.lock().unwrap();
         let live_reply = view.live_reply.take();
         *view = View {
@@ -1318,8 +1351,10 @@ impl Chat {
             footer: parts.join(" · "),
             providers,
             models,
-            skills,
-            sessions,
+            disk_menu: Some(DiskMenu {
+                h: self.h.clone(),
+                rows: None,
+            }),
         };
     }
 
@@ -1685,11 +1720,22 @@ impl Chat {
             color: self.paint.on,
             cache: None,
             detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
         };
         let (w, h) = terminal::size().unwrap_or((80, 24));
-        if !std::io::stderr().is_terminal() || reply.detail_room(w as usize, h as usize).is_none() {
+        if !std::io::stderr().is_terminal()
+            || LiveReply::detail_room(
+                w as usize,
+                h as usize,
+                reply
+                    .answer_cache
+                    .rows(&reply.events, w as usize, &self.paint)
+                    .len(),
+            )
+            .is_none()
+        {
+            eprintln!("{}", reply.static_block());
             reply.commit();
-            activity::print_reply(&reply.events, width(), &self.paint);
         }
         self.view.lock().unwrap().live_reply = Some(reply);
     }
@@ -2691,6 +2737,7 @@ mod tests {
             color: false,
             cache: None,
             detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
         };
         std::hint::black_box(reply.prompt(80, 31));
         let start = Instant::now();
@@ -2700,6 +2747,55 @@ mod tests {
         }
         println!(
             "35 page changes: {:.3}ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    #[ignore = "synthetic timing probe"]
+    fn inline_reply_timing_probe() {
+        let mut events: Vec<_> = (0..1000)
+            .map(|seq| Event {
+                seq,
+                ts: seq,
+                kind: EventKind::Note {
+                    turn: 1,
+                    kind: "fixture".into(),
+                    text: format!("{seq:03}: An example observation to fill the activity panel."),
+                },
+            })
+            .collect();
+        events.push(Event {
+            seq: 1000,
+            ts: 1000,
+            kind: EventKind::Finish {
+                status: FinishStatus::Done,
+                summary: "Detailed **structured** answer with `source` and _emphasis_.\n"
+                    .repeat(100),
+                verified: true,
+                evidence: String::new(),
+            },
+        });
+        let mut reply = LiveReply {
+            events,
+            open: true,
+            page: 0,
+            placement: ReplyPlacement::InPlace,
+            verbose: false,
+            color: true,
+            cache: None,
+            detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
+        };
+        let initial = reply.prompt(90, 130);
+        assert!(initial.contains("structured") && initial.contains("PgUp/PgDn"));
+        let start = Instant::now();
+        for page in 1..=500 {
+            reply.page = page % 70;
+            std::hint::black_box(reply.prompt(90, 130));
+        }
+        println!(
+            "500 inline page changes: {:.3}ms",
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
@@ -2723,6 +2819,51 @@ mod tests {
             complete("fix src/main.rs").is_empty(),
             "a slash inside a message is not a command"
         );
+    }
+
+    #[test]
+    fn disk_pickers_load_on_demand_and_refresh_when_reopened() {
+        let cwd = std::env::temp_dir().join(format!("sage-picker-{}", std::process::id()));
+        let skills = cwd.join(".sage/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let view = Arc::new(Mutex::new(View {
+            cwd: cwd.clone(),
+            disk_menu: Some(DiskMenu {
+                h: Harness::at(cwd.join("state")),
+                rows: None,
+            }),
+            ..Default::default()
+        }));
+        let mut complete = Complete { view: view.clone() };
+        let mut values = |line: &str| {
+            complete
+                .complete(line, line.len())
+                .suggestions()
+                .iter()
+                .map(|s| s.value.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(values("hello").is_empty());
+        assert!(
+            view.lock()
+                .unwrap()
+                .disk_menu
+                .as_ref()
+                .unwrap()
+                .rows
+                .is_none()
+        );
+        std::fs::write(skills.join("fixture-one.md"), "First skill").unwrap();
+        assert_eq!(values("/skills fixture"), ["fixture-one"]);
+        // While the same picker is open, typing a longer prefix filters its snapshot.
+        std::fs::write(skills.join("fixture-two.md"), "Second skill").unwrap();
+        assert!(values("/skills fixture-t").is_empty());
+        let _ = values("/");
+        assert_eq!(values("/skills fixture-t"), ["fixture-two"]);
+        assert!(values("/resume ").is_empty());
+        assert!(values("/skills fixture-t").contains(&"fixture-two".to_string()));
+        std::fs::remove_dir_all(cwd).unwrap();
     }
 
     #[test]

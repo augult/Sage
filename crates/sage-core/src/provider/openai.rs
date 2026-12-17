@@ -517,26 +517,27 @@ impl OpenAiProvider {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut lines = BodyLines::default();
         let mut acc = Accum {
             fallback_prompt: est_tokens(std::str::from_utf8(body).unwrap_or("")),
             reasoning_cap,
             ..Accum::default()
         };
         let mut ended = false;
-        'read: loop {
+        loop {
             let idle = self.stream_timeout(!acc.reasoning.is_empty());
             let next = tokio::select! {
                 n = tokio::time::timeout(idle, stream.next()) => n,
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             };
             let chunk = match next {
-                Err(_)
-                    if !acc.finish.is_empty() && buf.is_empty() && acc.pending_event.is_empty() =>
+                Err(_) | Ok(Some(Err(_)))
+                    if !acc.finish.is_empty()
+                        && lines.partial.is_empty()
+                        && acc.pending_event.is_empty() =>
                 {
-                    // The provider already ended this reply at a complete event boundary.
-                    // Give its optional usage/DONE tail the normal idle interval, but do
-                    // not retry a completed answer just because the tail never arrived.
+                    // A completed reply is already available. A stall or HTTP body error
+                    // between events can lose optional usage/DONE, but not the answer.
                     break;
                 }
                 Err(_) => {
@@ -549,22 +550,14 @@ impl OpenAiProvider {
                 Ok(Some(Err(e))) => return Err(ProviderError::Network(e.to_string())),
                 Ok(Some(Ok(bytes))) => bytes,
             };
-            buf.extend_from_slice(&chunk);
-            let mut start = 0;
-            while let Some(nl) = buf[start..].iter().position(|b| *b == b'\n') {
-                let line_end = start + nl;
-                let done = acc.feed_line(&buf[start..line_end], on_delta)?;
-                start = line_end + 1;
-                if done {
-                    ended = true;
-                    break 'read;
-                }
+            if lines.feed(&chunk, |line| acc.feed_line(line, on_delta))? {
+                ended = true;
+                break;
             }
-            buf.drain(..start);
         }
-        // A break on [DONE] leaves that chunk in buf, including lines already consumed.
-        if !ended && !buf.is_empty() {
-            ended = acc.feed_line(&buf, on_delta)?;
+        // Non-streaming JSON and some providers omit the final newline.
+        if !ended && !lines.partial.is_empty() {
+            ended = acc.feed_line(&lines.partial, on_delta)?;
         }
         acc.flush_event(on_delta)?;
         // Seen live: a gateway that closes a stream in the middle of the thought, with no error.
@@ -665,6 +658,54 @@ struct PartialCall {
     extra: Option<Value>,
 }
 
+impl PartialCall {
+    fn has_payload(&self) -> bool {
+        !self.name.is_empty() || !self.arguments.trim().is_empty()
+    }
+}
+
+/// Frame SSE (or plain JSON) lines without rescanning a prefix on every network read.
+/// Complete lines borrow the network chunk; only a line crossing reads needs buffering.
+#[derive(Default)]
+struct BodyLines {
+    partial: Vec<u8>,
+    after_cr: bool,
+}
+
+impl BodyLines {
+    fn feed(
+        &mut self,
+        mut bytes: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<bool, ProviderError>,
+    ) -> Result<bool, ProviderError> {
+        while !bytes.is_empty() {
+            if std::mem::take(&mut self.after_cr) && bytes[0] == b'\n' {
+                bytes = &bytes[1..];
+                continue;
+            }
+            let Some(end) = memchr::memchr2(b'\n', b'\r', bytes) else {
+                self.partial.extend_from_slice(bytes);
+                break;
+            };
+            let line = &bytes[..end];
+            let done = if self.partial.is_empty() {
+                emit(line)?
+            } else {
+                self.partial.extend_from_slice(line);
+                let done = emit(&self.partial)?;
+                self.partial.clear();
+                done
+            };
+            if done {
+                return Ok(true);
+            }
+            self.after_cr = bytes[end] == b'\r';
+            bytes = &bytes[end + 1..];
+        }
+        Ok(false)
+    }
+}
+
 /// Accumulates one streamed response.
 #[derive(Default)]
 pub(crate) struct Accum {
@@ -675,6 +716,7 @@ pub(crate) struct Accum {
     fallback_prompt: u64,
     finish: String,
     saw_event: bool,
+    saw_line: bool,
     /// An incomplete JSON object may continue in another data line of this SSE event.
     pending_event: String,
     raw: String,
@@ -712,9 +754,14 @@ impl Accum {
         line: &[u8],
         on_delta: DeltaSink<'_>,
     ) -> Result<bool, ProviderError> {
+        // Event streams may have one leading UTF-8 BOM. Do not strip it from later lines.
+        let line = if std::mem::replace(&mut self.saw_line, true) {
+            line
+        } else {
+            line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line)
+        };
         let line = std::str::from_utf8(line)
-            .map_err(|_| ProviderError::Protocol("invalid UTF-8 in provider response".into()))?
-            .trim_end_matches('\r');
+            .map_err(|_| ProviderError::Protocol("invalid UTF-8 in provider response".into()))?;
         if line.is_empty() {
             self.flush_event(on_delta)?;
             return Ok(false);
@@ -819,18 +866,11 @@ impl Accum {
             self.unchecked += c.len();
             on_delta(Delta::Content(c.to_string()));
         }
-        if self.unchecked >= LOOP_CHECK_EVERY {
+        let check_output = self.unchecked >= LOOP_CHECK_EVERY;
+        if check_output {
             self.unchecked = 0;
             if is_looping(&self.reasoning) || is_looping(&self.content) {
                 return Err(ProviderError::Degenerate);
-            }
-            let cap = if self.reasoning_cap == 0 {
-                REASONING_CAP
-            } else {
-                self.reasoning_cap
-            };
-            if self.reasoning.len() > cap && self.content.is_empty() && self.calls.is_empty() {
-                return Err(ProviderError::Overthinking(self.reasoning.len()));
             }
         }
 
@@ -880,6 +920,18 @@ impl Accum {
                 }
             }
         }
+        // A single event can deliver the last reasoning and first tool call together.
+        // Account for both before deciding the reply is thinking without acting.
+        if check_output && self.content.is_empty() {
+            let cap = if self.reasoning_cap == 0 {
+                REASONING_CAP
+            } else {
+                self.reasoning_cap
+            };
+            if self.reasoning.len() > cap && !self.calls.iter().any(PartialCall::has_payload) {
+                return Err(ProviderError::Overthinking(self.reasoning.len()));
+            }
+        }
         Ok(())
     }
 
@@ -901,7 +953,7 @@ impl Accum {
         let calls: Vec<ToolCall> = self
             .calls
             .into_iter()
-            .filter(|c| !c.name.is_empty() || !c.arguments.trim().is_empty())
+            .filter(PartialCall::has_payload)
             .enumerate()
             .map(|(i, c)| {
                 let call = ToolCall {
@@ -1019,6 +1071,28 @@ mod tests {
         let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\xffb\"}}]}";
         let result = Accum::default().feed_line(line, &mut |_| {});
         assert!(matches!(result, Err(ProviderError::Protocol(_))));
+    }
+
+    #[test]
+    fn body_lines_preserve_mixed_endings_utf8_and_trailing_bytes_at_any_chunk_boundary() {
+        let body = "é\r\nx\r\r\r\ny\n\nz末".as_bytes();
+        for width in 1..=body.len() {
+            let mut lines = BodyLines::default();
+            let mut seen = Vec::new();
+            for chunk in body.chunks(width) {
+                assert!(
+                    !lines
+                        .feed(chunk, |line| {
+                            seen.push(std::str::from_utf8(line).unwrap().to_owned());
+                            Ok(false)
+                        })
+                        .unwrap()
+                );
+                assert!(!lines.feed(&[], |_| unreachable!()).unwrap());
+            }
+            assert_eq!(seen, ["é", "x", "", "", "y", ""], "chunk width {width}");
+            assert_eq!(lines.partial, "z末".as_bytes());
+        }
     }
 
     #[test]
@@ -1265,6 +1339,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sse_accepts_cr_lines_and_an_initial_bom_without_losing_content() {
+        let cr = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"CR\"},\"finish_reason\":\"stop\"}]}\r\r",
+            "data: [DONE]\r\r"
+        );
+        let bom = concat!(
+            "\u{FEFF}data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" second\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (cr, bom) = tokio::join!(reply_with_idle_tail(cr), reply_with_idle_tail(bom));
+        assert_eq!(
+            bom.expect("BOM-prefixed event stream").content,
+            "first second"
+        );
+        assert_eq!(cr.expect("CR-delimited event stream").content, "CR");
+    }
+
+    #[tokio::test]
     async fn deep_review_terminal_reply_remains_valid_when_provider_tail_goes_idle() {
         let reply = reply_with_idle_tail(
             "data: {\"choices\":[{\"delta\":{\"content\":\"Answer complete\"},\"finish_reason\":\"stop\"}]}\n\n"
@@ -1293,6 +1386,73 @@ mod tests {
         );
         assert!(matches!(one, Err(ProviderError::Network(_))));
         assert!(matches!(two, Err(ProviderError::Network(_))));
+    }
+
+    async fn reply_with_dropped_http_tail(
+        body: &'static str,
+    ) -> Result<ChatResponse, ProviderError> {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            whole_request(&mut socket).await;
+            // The connection drops after one complete HTTP chunk but before the terminal chunk.
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut p = OpenAiProvider::new(&format!("http://{address}/v1"), "k", "m", Dialect::OpenAi)
+            .unwrap();
+        p.max_retries = 0;
+        let result = p
+            .chat(
+                ChatRequest {
+                    messages: &[Message::user("hi")],
+                    tools: &json!([]),
+                    effort: Effort::High,
+                    max_tokens: 64,
+                    reasoning_cap: 0,
+                },
+                &mut |_| {},
+                &CancellationToken::new(),
+            )
+            .await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn preserves_a_finished_answer_if_the_optional_http_tail_drops() {
+        let result = reply_with_dropped_http_tail(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"full answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":79,\"completion_tokens\":2}}\n\n",
+        ))
+        .await
+        .expect("a transport drop after a completed answer must not erase the outcome");
+        assert_eq!(result.content, "full answer");
+        assert_eq!(result.finish, "stop");
+        assert_eq!(result.retries, 0);
+        assert!(result.usage_reported);
+        assert_eq!(result.usage.prompt, 79);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_http_tail_is_still_an_error_when_the_reply_or_event_is_incomplete() {
+        let (reply, event) = tokio::join!(
+            reply_with_dropped_http_tail(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"unfinished reply\"}}]}\n\n"
+            ),
+            reply_with_dropped_http_tail(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"full answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":",
+            )),
+        );
+        assert!(matches!(reply, Err(ProviderError::Network(_))));
+        assert!(matches!(event, Err(ProviderError::Network(_))));
     }
 
     #[tokio::test]
@@ -1435,6 +1595,43 @@ mod tests {
         assert!(matches!(
             feed(&["data: [DONE]"]).unwrap_err(),
             ProviderError::Protocol(_)
+        ));
+    }
+
+    #[test]
+    fn a_tool_call_in_the_same_event_counts_as_acting_for_the_reasoning_limit() {
+        let thought = "Long reasoning ".repeat(50);
+        let chunk = |function| {
+            format!(
+                "data: {}",
+                json!({"choices":[{"delta":{
+                "reasoning": &thought,
+                "tool_calls": [{"index": 0, "id": "call_1", "function": function}]
+            },"finish_reason":"tool_calls"}]})
+            )
+        };
+        let mut acted = Accum {
+            reasoning_cap: 10,
+            ..Accum::default()
+        };
+        acted
+            .feed_line(
+                chunk(json!({"name": "read", "arguments": "{\"path\":\"notes.md\"}"})).as_bytes(),
+                &mut |_| {},
+            )
+            .expect("a tool call arrived before evaluating whether this reply had only thought");
+        let reply = acted.finish().unwrap();
+        assert_eq!(reply.finish, "tool_calls");
+        assert_eq!(reply.calls[0].name, "read");
+        assert_eq!(reply.reasoning, thought);
+
+        let mut empty_call = Accum {
+            reasoning_cap: 10,
+            ..Accum::default()
+        };
+        assert!(matches!(
+            empty_call.feed_line(chunk(json!({})).as_bytes(), &mut |_| {}),
+            Err(ProviderError::Overthinking(_))
         ));
     }
 

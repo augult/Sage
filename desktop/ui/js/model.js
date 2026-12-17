@@ -19,8 +19,6 @@ function createSession(meta) {
     serial: 0,
     /** A run is in progress. Starts from the listing, because a new session has no events yet. */
     running: meta.status === 'running',
-    /** Timestamp of the message that started the current run. */
-    runStartedAt: meta.created ?? 0,
     /** `{ status, verified }` of the most recent run, once it has ended. */
     outcome: null,
     /** What `outcome` was before the message in progress: a `/goal` message that asks nothing of the model gives it back. */
@@ -143,7 +141,6 @@ const HANDLERS = {
     // Skills switched on with this message stay on for the rest of the session.
     if (Array.isArray(ev.skills) && ev.skills.length) s.meta.skills = [...new Set([...(Array.isArray(s.meta.skills) ? s.meta.skills : []), ...ev.skills.map(str)])];
     s.running = true;
-    s.runStartedAt = num(ev.ts);
     s.settledOutcome = s.outcome;
     s.outcome = null;
   },
@@ -207,25 +204,17 @@ const HANDLERS = {
     if (!turn) return false;
     turn.reasoning = str(ev.reasoning);
     turn.content = str(ev.content);
-    const usage = ev.usage && typeof ev.usage === 'object' ? ev.usage : {};
     const calls = Array.isArray(ev.calls) ? ev.calls : [];
     // What each call was asked to do, for the rows that show it: a whole command, an edit's text.
     turn.calls = new Map(calls.map((call) => [str(call?.id), parseArguments(call?.arguments)]));
-    turn.reply = {
-      ms: num(ev.ms),
-      usage: { prompt: num(usage.prompt), cached: num(usage.cached), output: num(usage.output), reasoning: num(usage.reasoning) },
-      finish: str(ev.finish),
-      repairs: num(ev.repairs),
-      calls: calls.length,
-    };
+    turn.reply = { ms: num(ev.ms) };
     turn.rev++;
   },
 
   cache(s, ev) {
-    const turn = turnFor(s, ev);
-    if (!turn) return false;
-    turn.cache = { verdict: str(ev.verdict), cached: num(ev.cached), expected: num(ev.expected) };
-    turn.rev++;
+    // Recover a missing turn_start as before. Otherwise the event changes nothing visible:
+    // replacing the answer's DOM here would discard text the user has selected.
+    return Boolean(turnFor(s, ev));
   },
 
   step_start(s, ev) {
@@ -411,16 +400,14 @@ function openTurn(s, ev) {
     rev: 0,
     streamRev: 0,
     turn: ev.turn,
-    effort: str(ev.effort),
     startedAt: num(ev.ts),
     live: true,
     reasoning: '',
     content: '',
-    /** Set by the `model` event: `{ ms, usage, finish, repairs, calls }`. */
+    /** Set by the `model` event; the work bar includes its elapsed time. */
     reply: null,
     /** Arguments of the reply's tool calls, by call id. */
     calls: new Map(),
-    cache: null,
     rows: [],
     steps: new Map(),
   };

@@ -27,8 +27,9 @@ export function forgetSessionView(id) {
 
 export function mountSession(main, side, app, meta) {
   const entry = store.open(meta);
-  if (!drafts.has(entry.id)) drafts.set(entry.id, { text: '', revision: 0, sending: false, awaitingRun: null, error: null, redraw: null });
+  if (!drafts.has(entry.id)) drafts.set(entry.id, { text: '', files: [], skills: [], revision: 0, sending: false, awaitingRun: null, error: null, redraw: null });
   const draft = drafts.get(entry.id);
+  let gone = false;
   const panel = mountPanel(document.getElementById('inspector-tabs'), side, { id: entry.id, title: meta.title });
   const noticeText = h('p');
   const tryAgain = h('button.btn', { type: 'button', hidden: true, onclick: () => store.reload(entry) }, 'Try again');
@@ -40,12 +41,13 @@ export function mountSession(main, side, app, meta) {
   main.append(scroller, jump, foot);
 
   if (!unfolded.has(entry.id)) unfolded.set(entry.id, new Map());
+  const writable = () => entry.live || entry.resumable;
   const timeline = createTimeline(timelineEl, {
     expanded: unfolded.get(entry.id),
     canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
-    canReply: () => !entry.model.running && !entry.error,
+    canReply: () => writable() && !entry.model.running && !entry.error,
     reply: (text) => send(text),
     openOutput: (handle) => openOutput(entry.id, handle),
   });
@@ -74,7 +76,6 @@ export function mountSession(main, side, app, meta) {
 
   // The skills on offer in this workspace, for their titles and for the follow-up box.
   let skillList = [];
-  let picked = [];
   const activeSkills = (model) => (Array.isArray(model.meta.skills) ? model.meta.skills : []);
   const skillTitle = (name) => skillList.find((skill) => skill.name === name)?.title ?? name;
 
@@ -111,13 +112,18 @@ export function mountSession(main, side, app, meta) {
     list: () => skillList,
     usable: () => !plainMode(entry.model?.meta.mode),
     locked: () => (entry.model ? activeSkills(entry.model) : []),
-    onChange: (names) => (picked = names),
+    value: draft.skills,
+    onChange: (names) => { if (!gone) draft.skills = names; },
   });
   const sendButton = barButton('send-followup', 'Send', icon('send', 16), send);
   // While a run is in progress the same place stops it.
   const stopButton = barButton('stop-session', 'Stop', icon('stop', 12), requestStop, 'soft');
   stopButton.hidden = true;
-  const files = attachments({ start: () => entry.meta.cwd });
+  const files = attachments({
+    start: () => entry.meta.cwd,
+    value: draft.files,
+    onChange: (paths) => { if (!gone) draft.files = paths; },
+  });
   const sendError = h('div.form-error', { role: 'alert', hidden: true });
   const fail = (problem) => {
     sendError.textContent = String(problem);
@@ -139,31 +145,32 @@ export function mountSession(main, side, app, meta) {
     if (!own && skills.take()) return;
     const text = own ? answer : box.value.trim();
     if (!text) return;
-    if (sendButton.disabled || sendButton.hidden) {
+    if (!writable() || sendButton.disabled || sendButton.hidden) {
       // A question card awaits this action and only enables its buttons again on a failure.
       if (own) throw new Error('Wait for the current message to finish, then try again.');
       return;
     }
     const before = messages();
     const revision = draft.revision;
-    const sentSkills = picked;
-    const sentFiles = files.paths();
+    const selected = { skills: draft.skills, files: draft.files };
     draft.sending = true;
     draft.error = null;
     sendError.hidden = true;
     mic.stop();
     render();
     try {
-      await api.sendMessage(entry.id, text, sentSkills, changes(), sentFiles);
+      await api.sendMessage(entry.id, text, selected.skills, changes(), selected.files);
       // A session from an earlier launch has been brought back by the message: follow it from here.
       store.resume(entry);
       if (!own && draft.revision === revision) draft.text = '';
-      if (!gone) {
-        skills.remove(sentSkills);
-        files.remove(sentFiles);
-        pinned = true;
-      }
+      // The current composer can be a new instance by now. Settle the draft as
+      // well as the visible chips, without removing files/skills picked since Send.
+      const keptSkills = draft.skills.filter((name) => !selected.skills.includes(name));
+      const keptFiles = draft.files.filter((path) => !selected.files.includes(path));
       draft.awaitingRun = before;
+      draft.redraw?.(selected);
+      draft.skills = keptSkills;
+      draft.files = keptFiles;
     } catch (problem) {
       if (own) throw problem;
       draft.error = String(problem);
@@ -240,7 +247,7 @@ export function mountSession(main, side, app, meta) {
   let stopShown = '';
   function renderFoot(model) {
     // A session from an earlier launch that cannot be continued is read-only, as the inspector says.
-    foot.hidden = !entry.live && !entry.resumable;
+    foot.hidden = !writable();
     if (foot.hidden) return;
     drawGoal(model);
     if (!foot.firstChild) {
@@ -264,6 +271,7 @@ export function mountSession(main, side, app, meta) {
     if (!foot.querySelector('.pick[aria-expanded="true"]')) renderPickers(model);
   }
 
+  let ticker = null;
   const tick = () => {
     const now = Date.now();
     for (const el of main.querySelectorAll('[data-since]')) {
@@ -272,7 +280,6 @@ export function mountSession(main, side, app, meta) {
     }
   };
 
-  let gone = false;
   let placed = false;
   let wasRunning = null;
   function render() {
@@ -312,7 +319,14 @@ export function mountSession(main, side, app, meta) {
     if (!placed && !pinned) scroller.scrollTop = place.top;
     placed = true;
     follow();
-    tick();
+    // Only live turn headers and their expanded tool rows display elapsed time.
+    if (model.openTurn !== null) {
+      ticker ??= setInterval(tick, 200);
+      tick();
+    } else if (ticker !== null) {
+      clearInterval(ticker);
+      ticker = null;
+    }
   }
 
   let frame = 0;
@@ -332,8 +346,13 @@ export function mountSession(main, side, app, meta) {
       else render();
     });
   });
-  const ticker = setInterval(tick, 200);
-  function redrawDraft() {
+  function redrawDraft(sent) {
+    if (sent) {
+      skills.remove(sent.skills);
+      files.remove(sent.files);
+      pinned = true;
+      return; // Draw once sending is cleared in the completion path.
+    }
     if (draft.error !== null) fail(draft.error);
     render();
   }

@@ -57,6 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           find desktop/ui/js desktop/tests -type f \( -name '*.js' -o -name '*.mjs' \) -exec node --check {} \;
+          node --test desktop/tests/markdown.test.mjs
           npx --yes eslint@9 --config desktop/tests/eslint.config.mjs desktop/ui/js desktop/tests
           npx --yes stylelint@16 'desktop/ui/styles/*.css' --config desktop/tests/stylelint.json
       - name: Run desktop browser regressions

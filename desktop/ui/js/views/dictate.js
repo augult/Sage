@@ -25,6 +25,7 @@ const QUIET = ['aborted', 'no-speech'];
 export function dictation({ box, fail }) {
   // The recogniser, while it listens.
   let heard = null;
+  let inserting = null;
   const button = barButton('dictate', 'Dictate', icon('mic', 16), () => (heard ? heard.stop() : listen()), 'bare');
 
   function paint() {
@@ -33,6 +34,21 @@ export function dictation({ box, fail }) {
     button.setAttribute('aria-label', label);
     button.setAttribute('aria-pressed', String(Boolean(heard)));
   }
+
+  function cancel() {
+    const session = heard;
+    if (!session) return;
+    // A queued result or error can still follow abort(), or even a new recognizer.
+    heard = null;
+    paint();
+    session.abort();
+  }
+
+  // Speech updates replace a fixed span. Once something else edits the box that span
+  // no longer belongs to this recognizer; keep the draft rather than overwrite it.
+  box.addEventListener('input', (event) => {
+    if (event !== inserting) cancel();
+  });
 
   function listen() {
     if (!Recognition) return fail('Dictation is not available: this window has no speech recognition.');
@@ -45,18 +61,22 @@ export function dictation({ box, fail }) {
     const lead = at > 0 && !/\s$/.test(box.value.slice(0, at)) ? ' ' : '';
     let length = box.selectionEnd - at;
     session.onresult = (event) => {
+      if (heard !== session) return;
       // Everything heard since the start, with the part still being made out.
       const words = [...event.results].map((result) => result[0].transcript).join('').trim();
       const said = words ? lead + words : '';
       box.setRangeText(said, at, at + length, 'end');
       length = said.length;
-      box.dispatchEvent(new Event('input', { bubbles: true }));
+      inserting = new Event('input', { bubbles: true });
+      box.dispatchEvent(inserting);
+      inserting = null;
     };
     session.onerror = (event) => {
-      if (!QUIET.includes(event.error)) fail(`Dictation stopped: ${WHY[event.error] ?? event.error}.`);
+      if (heard === session && !QUIET.includes(event.error)) fail(`Dictation stopped: ${WHY[event.error] ?? event.error}.`);
     };
     session.onend = () => {
-      if (heard === session) heard = null;
+      if (heard !== session) return;
+      heard = null;
       paint();
     };
     try {
@@ -70,5 +90,5 @@ export function dictation({ box, fail }) {
   }
 
   paint();
-  return { button, stop: () => heard?.abort() };
+  return { button, stop: cancel };
 }
