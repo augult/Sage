@@ -647,7 +647,9 @@ impl StatusLine for Footer {
             return Paint { on: self.color }.dim(hint);
         }
         let rule = "─".repeat(columns - 1);
-        let info = one_line(&self.view.lock().unwrap().footer, columns.saturating_sub(4));
+        let available = columns - 4;
+        let info = one_line(&self.view.lock().unwrap().footer, available);
+        let info = markdown::clip(&info, available);
         let padding = "\n ".repeat(usize::from(MENU_ROWS - 1));
         format!(
             "{}{padding}",
@@ -2613,7 +2615,7 @@ mod tests {
 
         let mut footer = Footer {
             view: Arc::new(Mutex::new(View {
-                footer: "a long project name and model".into(),
+                footer: "漢字漢字・développeur・a long project name and model".into(),
                 ..Default::default()
             })),
             color: false,
