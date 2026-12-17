@@ -130,3 +130,87 @@ export async function checkBackDuringSave(browser, port) {
     await page.close();
   }
 }
+
+export async function checkGitLoadOnce(browser, port) {
+  const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/?view=session&rich`);
+    await openCode(page);
+    await page.getByRole('tab', { name: 'GitHub' }).click(wait);
+    await page.locator('#open-settings').click(wait);
+    await page.locator('html[data-view="settings"]').waitFor(wait);
+    const count = () => page.evaluate(() => window.uiFixture.calls.filter(call => call.command === 'git_state').length);
+    const before = await count();
+    await page.locator('#session-list [data-session="fixture-hello"]').click(wait);
+    await page.getByRole('tab', { name: 'GitHub', selected: true }).waitFor(wait);
+    assert.equal((await count()) - before, 1, 'Mounting an already-selected GitHub pane requested the same Git state twice');
+    console.log('Git inspector: one Git state read on mount, including with GitHub selected');
+  } finally {
+    await page.close();
+  }
+}
+
+export async function checkRenameAfterListingFailure(browser, port) {
+  const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    await page.goto(`http://127.0.0.1:${port}/?view=session&rich`);
+    const session = page.locator('#session-list [data-session="fixture-hello"]');
+    await session.focus(wait);
+    await page.keyboard.press('F2');
+    const rename = page.locator('dialog.rename-session');
+    await rename.getByRole('textbox', { name: 'Title' }).fill('Renamed while list is unavailable', wait);
+    await page.evaluate(() => { window.uiFixture.listError = 'Fixture list unavailable after rename'; });
+    await rename.getByRole('button', { name: 'Rename', exact: true }).click(wait);
+    await session.getByText('Renamed while list is unavailable', { exact: true }).waitFor(wait);
+    assert.deepEqual(errors, []);
+    console.log('Rename session: authoritative new title appears without a redundant listing');
+  } finally {
+    await page.close();
+  }
+}
+
+export async function checkDeleteAfterListingFailure(browser, port) {
+  const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    await page.goto(`http://127.0.0.1:${port}/?view=session&rich`);
+    const session = page.locator('#session-list [data-session="fixture-hello"]');
+    await session.focus(wait);
+    await page.keyboard.press('Delete');
+    await page.evaluate(() => { window.uiFixture.listError = 'Fixture list unavailable after delete'; });
+    await page.locator('#delete-session-go').click(wait);
+    await session.waitFor({ state: 'detached', ...wait });
+    await page.locator('html[data-view="new"]').waitFor(wait);
+    assert.deepEqual(errors, []);
+    console.log('Delete session: removed the acknowledged session even when a listing would fail');
+  } finally {
+    await page.close();
+  }
+}
+
+export async function checkDeleteSessionWithDirtyCode(browser, port) {
+  const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/?view=session&rich`);
+    await openCode(page);
+    await page.locator('.tree-row').filter({ hasText: 'README-with-a-long-filename.md' }).click(wait);
+    const editor = page.getByRole('textbox', { name: 'File' });
+    await editor.fill('Local edits not saved to the workspace yet', wait);
+    await page.locator('#session-list [data-session="fixture-hello"]').focus(wait);
+    await page.keyboard.press('Delete');
+    const confirm = page.locator('dialog.confirm-delete');
+    await confirm.getByRole('button', { name: 'Delete', exact: true }).click(wait);
+    const unsaved = page.locator('dialog.unsaved');
+    await unsaved.getByText('Unsaved changes', { exact: true }).waitFor(wait);
+    assert.equal(await page.evaluate(() => window.uiFixture.calls.filter(call => call.command === 'delete_session').length), 0);
+    await unsaved.getByRole('button', { name: 'Cancel', exact: true }).click(wait);
+    await confirm.getByRole('button', { name: 'Cancel', exact: true }).click(wait);
+    assert.equal(await editor.inputValue(), 'Local edits not saved to the workspace yet');
+    console.log('Delete session: checks unsaved Code edits before deleting an active session');
+  } finally {
+    await page.close();
+  }
+}

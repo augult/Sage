@@ -11,7 +11,7 @@ import * as store from './store.js';
 import { settleUnsaved } from './unsaved.js';
 import { mountNewSession } from './views/new-session.js';
 import { mountPanel } from './views/panel.js';
-import { mountSession } from './views/session.js';
+import { forgetSessionView, mountSession } from './views/session.js';
 import { mountSettings } from './views/settings.js';
 import { listSignature, renderSessionList } from './views/sidebar.js';
 
@@ -142,18 +142,22 @@ async function step(by) {
 // or deleted from its menu.
 const sessionActs = {
   open: (id) => go({ name: 'session', id }),
-  async renamed(meta) {
+  renamed(meta) {
+    // The native reply is authoritative. A failed refresh must not hide a successful change.
+    app.sessions = app.sessions.map((session) => session.id === meta.id ? meta : session);
     store.retitle(meta.id, meta.title);
-    app.sessions = await api.listSessions();
     drawSessionList();
   },
-  async deleted(id) {
-    const shown = app.view.name === 'session' && app.view.id === id;
+  beforeDelete(id) {
+    return app.view.name !== 'session' || app.view.id !== id || settleUnsaved();
+  },
+  deleted(id) {
     store.forget(id);
     untrail(id);
-    app.sessions = await api.listSessions();
+    app.sessions = app.sessions.filter((session) => session.id !== id);
     // The one that was open is gone: back to where a session starts.
-    if (shown) app.show({ name: 'new' });
+    if (app.view.name === 'session' && app.view.id === id) app.show({ name: 'new' });
+    forgetSessionView(id);
     syncArrows();
     drawSessionList();
   },

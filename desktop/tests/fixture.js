@@ -8,6 +8,7 @@
   const state = { version: 'browser-fixture', home: '/home/user', data_dir: '/home/user/.sage', provider: 'fixture', model: 'fixture-model', effort: 'medium', auto_retry: false, protect_files: false, providers: [{ id: 'fixture', name: 'Fixture provider', serves: 'Synthetic browser fixture', base_url: 'https://example.invalid', key_env: '', has_key: true, models: ['fixture-model'], note: 'Not a real connection', custom: false }] };
   const channels = new Set();
   const removed = new Set();
+  const removedSessions = new Set();
   const live = params.has('live');
   if (live) session.status = 'running';
   const rich = params.has('rich');
@@ -37,8 +38,14 @@
     set_protect_files: ({ on }) => { state.protect_files = on; return null; },
     list_sessions: () => {
       if (window.uiFixture.listError) throw new Error(window.uiFixture.listError);
-      return started ? [started, session] : [session];
+      return (started ? [started, session] : [session]).filter(({ id }) => !removedSessions.has(id));
     },
+    rename_session: ({ id, title }) => {
+      const target = id === started?.id ? started : session;
+      target.title = title;
+      return target;
+    },
+    delete_session: ({ id }) => { removedSessions.add(id); },
     start_session: ({ req }) => {
       started = { ...session, ...req, id: 'fixture-started', title: 'Started session', status: 'running' };
       startedEvents.push({ type: 'user', seq: 1, ts: Date.now(), text: req.task });

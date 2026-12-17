@@ -82,7 +82,7 @@ function askRename(meta, renamed) {
 }
 
 /** Asks before a session is deleted. `deleted(id)` runs once it is gone. */
-function askDelete(meta, home, deleted) {
+function askDelete(meta, home, { beforeDelete, deleted }) {
   const [error, fail] = problemLine();
   let go;
   openDialog('confirm-delete', (close) => {
@@ -95,6 +95,11 @@ function askDelete(meta, home, deleted) {
           go.disabled = true;
           fail('');
           try {
+            // Removing the active session also unmounts its Code editor.
+            if (!(await beforeDelete(meta.id))) {
+              go.disabled = false;
+              return;
+            }
             await api.deleteSession(meta.id);
             close();
             deleted(meta.id);
@@ -150,9 +155,9 @@ export function renderSessionList(list, sessions, currentId, home, acts) {
         { label: 'Copy folder path', act: () => copyText(plainPath(meta.cwd)) },
         'rule',
         can.running && { label: 'Stop', act: () => api.stopSession(meta.id) },
-        { label: 'Delete', act: () => askDelete(meta, home, acts.deleted), danger: true, glyph: 'backspace', disabled: !can.remove, title: can.running ? 'Stop it first' : null },
+        { label: 'Delete', act: () => askDelete(meta, home, acts), danger: true, glyph: 'backspace', disabled: !can.remove, title: can.running ? 'Stop it first' : null },
       ],
-      { remove: can.remove && (() => askDelete(meta, home, acts.deleted)), back: () => list.querySelector(`[data-session="${CSS.escape(meta.id)}"]`) },
+      { remove: can.remove && (() => askDelete(meta, home, acts)), back: () => list.querySelector(`[data-session="${CSS.escape(meta.id)}"]`) },
     );
   }
 
@@ -164,7 +169,7 @@ export function renderSessionList(list, sessions, currentId, home, acts) {
       askRename(meta, acts.renamed);
     } else if (event.key === 'Delete' && can.remove) {
       event.preventDefault();
-      askDelete(meta, home, acts.deleted);
+      askDelete(meta, home, acts);
     } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
       const box = event.currentTarget.getBoundingClientRect();
       menuAt({ preventDefault: () => event.preventDefault(), clientX: box.left + 24, clientY: box.bottom }, meta);

@@ -19,6 +19,12 @@ const places = new Map();
 const unfolded = new Map();
 const drafts = new Map();
 
+export function forgetSessionView(id) {
+  places.delete(id);
+  unfolded.delete(id);
+  drafts.delete(id);
+}
+
 export function mountSession(main, side, app, meta) {
   const entry = store.open(meta);
   if (!drafts.has(entry.id)) drafts.set(entry.id, { text: '', revision: 0, sending: false, awaitingRun: null, error: null, redraw: null });
@@ -39,7 +45,7 @@ export function mountSession(main, side, app, meta) {
     canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
-    canReply: () => !entry.model.running && !entry.error && !draft.sending && draft.awaitingRun === null,
+    canReply: () => !entry.model.running && !entry.error,
     reply: (text) => send(text),
     openOutput: (handle) => openOutput(entry.id, handle),
   });
