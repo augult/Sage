@@ -40,12 +40,13 @@ export function mountSession(main, side, app, meta) {
   main.append(scroller, jump, foot);
 
   if (!unfolded.has(entry.id)) unfolded.set(entry.id, new Map());
+  const writable = () => entry.live || entry.resumable;
   const timeline = createTimeline(timelineEl, {
     expanded: unfolded.get(entry.id),
     canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
-    canReply: () => !entry.model.running && !entry.error,
+    canReply: () => writable() && !entry.model.running && !entry.error,
     reply: (text) => send(text),
     openOutput: (handle) => openOutput(entry.id, handle),
   });
@@ -139,7 +140,7 @@ export function mountSession(main, side, app, meta) {
     if (!own && skills.take()) return;
     const text = own ? answer : box.value.trim();
     if (!text) return;
-    if (sendButton.disabled || sendButton.hidden) {
+    if (!writable() || sendButton.disabled || sendButton.hidden) {
       // A question card awaits this action and only enables its buttons again on a failure.
       if (own) throw new Error('Wait for the current message to finish, then try again.');
       return;
@@ -240,7 +241,7 @@ export function mountSession(main, side, app, meta) {
   let stopShown = '';
   function renderFoot(model) {
     // A session from an earlier launch that cannot be continued is read-only, as the inspector says.
-    foot.hidden = !entry.live && !entry.resumable;
+    foot.hidden = !writable();
     if (foot.hidden) return;
     drawGoal(model);
     if (!foot.firstChild) {
@@ -264,6 +265,7 @@ export function mountSession(main, side, app, meta) {
     if (!foot.querySelector('.pick[aria-expanded="true"]')) renderPickers(model);
   }
 
+  let ticker = null;
   const tick = () => {
     const now = Date.now();
     for (const el of main.querySelectorAll('[data-since]')) {
@@ -312,7 +314,14 @@ export function mountSession(main, side, app, meta) {
     if (!placed && !pinned) scroller.scrollTop = place.top;
     placed = true;
     follow();
-    tick();
+    // Only live turn headers and their expanded tool rows display elapsed time.
+    if (model.openTurn !== null) {
+      ticker ??= setInterval(tick, 200);
+      tick();
+    } else if (ticker !== null) {
+      clearInterval(ticker);
+      ticker = null;
+    }
   }
 
   let frame = 0;
@@ -332,7 +341,6 @@ export function mountSession(main, side, app, meta) {
       else render();
     });
   });
-  const ticker = setInterval(tick, 200);
   function redrawDraft() {
     if (draft.error !== null) fail(draft.error);
     render();

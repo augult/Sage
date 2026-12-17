@@ -754,13 +754,20 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// The status letters are left out: staging a file changes nothing in the workspace. `None` outside
 /// a repository, or when git does not answer in time.
 fn git_changes(root: &Path, racy: &mut Racy) -> Option<u64> {
-    let top = git_output(root, &["rev-parse", "--show-toplevel"])?;
-    let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
+    // --show-cdup returns only "../" components (or an empty line at the top), so the
+    // workspace's own spelling never has to pass through UTF-8 conversion or trimming.
+    // Ask for HEAD at the same time; --revs-only leaves the second line absent in an unborn
+    // repository. Keep the revision's trailing newline, as in the stored fingerprint format.
+    let info = git_output(root, &["rev-parse", "--show-cdup", "--revs-only", "HEAD"])?;
+    let (up, head) = std::str::from_utf8(&info).ok()?.split_once('\n')?;
+    let top = root.join(up.trim_end());
     let status = git_output(
         root,
         &[
             "status",
             "--porcelain=v1",
+            // Count the removed and added paths both before and after a rename is staged.
+            "--no-renames",
             "-z",
             "--untracked-files=all",
             "--",
@@ -768,19 +775,18 @@ fn git_changes(root: &Path, racy: &mut Racy) -> Option<u64> {
         ],
     )?;
     let mut acc = fnv64(b"git");
-    if let Some(head) = git_output(root, &["rev-parse", "--verify", "HEAD"]) {
-        acc ^= mix(fnv64(&head));
+    if !head.is_empty() {
+        acc ^= mix(fnv64(head.as_bytes()));
     }
-    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
-    while let Some(entry) = entries.next() {
-        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else {
-            continue;
+    for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let path = entry.get(3..)?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::ffi::OsStrExt;
+            top.join(std::ffi::OsStr::from_bytes(path))
         };
-        // A rename or a copy is followed by the path it came from, as an entry of its own.
-        if code.contains(&b'R') || code.contains(&b'C') {
-            entries.next();
-        }
-        let file = top.join(String::from_utf8_lossy(path).as_ref());
+        #[cfg(not(unix))]
+        let file = top.join(std::str::from_utf8(path).ok()?);
         let stat = match std::fs::symlink_metadata(&file) {
             Ok(md) => {
                 if md.is_file() {
@@ -1179,6 +1185,71 @@ mod tests {
         // A new file anywhere, too.
         fs::write(root.join("f.txt"), "new").unwrap();
         assert!(!same(&g1, &fingerprint_within(&root, 2, budget)));
+    }
+
+    #[test]
+    fn git_fingerprint_is_stable_when_a_rename_is_staged() {
+        let root = tmp("fp-rename");
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "status.renames", "true"]);
+        fs::write(root.join("old.txt"), "contents").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "start"]);
+        let snap = || git_changes(&root, &mut Racy::default()).unwrap();
+        let before = snap();
+        fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+        let renamed = snap();
+        assert_ne!(before, renamed);
+        git(&root, &["add", "-A"]);
+        assert_eq!(renamed, snap(), "staging moved no workspace files");
+        fs::write(root.join("new.txt"), "edited after staging").unwrap();
+        assert_ne!(renamed, snap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn git_fingerprint_keeps_nested_scope_and_unborn_and_committed_revisions() {
+        let root = tmp("fp-git-scope");
+        let sub = root.join("sub directory");
+        fs::create_dir(&sub).unwrap();
+        git(&root, &["init", "-q"]);
+        let snap = || git_changes(&sub, &mut Racy::default()).unwrap();
+        let unborn = snap();
+        fs::write(root.join("unrelated.txt"), "elsewhere").unwrap();
+        assert_eq!(unborn, snap(), "only this subtree is watched");
+        git(&root, &["commit", "--allow-empty", "-q", "-m", "start"]);
+        let committed = snap();
+        assert_ne!(unborn, committed, "HEAD is part of the fingerprint");
+        fs::write(sub.join("local.txt"), "inside").unwrap();
+        let edited = snap();
+        assert_ne!(committed, edited);
+        fs::write(sub.join("local.txt"), "changed again").unwrap();
+        assert_ne!(edited, snap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_fingerprint_reads_raw_path_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let parent = tmp("fp-git-bytes");
+        for tree in ["normal", "trailing space "] {
+            let root = parent.join(tree);
+            fs::create_dir(&root).unwrap();
+            git(&root, &["init", "-q"]);
+            for name in [b"ordinary".as_slice(), b"not-utf8-\xff"] {
+                let file = root.join(std::ffi::OsStr::from_bytes(name));
+                fs::write(&file, "first").unwrap();
+                let before = git_changes(&root, &mut Racy::default()).unwrap();
+                fs::write(&file, "modified").unwrap();
+                assert_ne!(
+                    before,
+                    git_changes(&root, &mut Racy::default()).unwrap(),
+                    "{file:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

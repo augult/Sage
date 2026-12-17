@@ -69,6 +69,23 @@ export async function checkLive(browser, port) {
     });
     await allow.waitFor({ state: 'hidden', timeout: 5000 });
     assert.equal(await page.locator('#send-followup').isVisible(), true);
+    await page.evaluate(() => {
+      const fixture = window.uiFixture;
+      fixture.emit({ seq: 19, type: 'user', text: 'One more question' });
+      fixture.emit({ seq: 20, type: 'turn_start', turn: 4 });
+      fixture.emit({ seq: 21, type: 'model', turn: 4, content: 'An answer to copy', ms: 200 });
+    });
+    // Cache accounting arrives separately from the reply. It must not undo a user's text selection.
+    const answer = page.getByText('An answer to copy', { exact: true });
+    await answer.waitFor({ timeout: 5000 });
+    await answer.evaluate((el) => window.getSelection().selectAllChildren(el));
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), 'An answer to copy');
+    const selected = await page.evaluate(async () => {
+      window.uiFixture.emit({ seq: 22, type: 'cache', turn: 4, verdict: 'hit', cached: 10, expected: 10 });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return window.getSelection().toString();
+    });
+    assert.equal(selected, 'An answer to copy', 'cache metadata replaced selected reply text');
     assert.deepEqual(errors, []);
     console.log('Live IPC: first and overlapping gaps plus failed catch-up recovered without dropping replies');
   } finally {

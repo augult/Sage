@@ -170,8 +170,39 @@ struct View {
     footer: String,
     providers: Vec<(String, String)>,
     models: Vec<String>,
-    skills: Vec<(String, String)>,
-    sessions: Vec<(String, String)>,
+    disk_menu: Option<DiskMenu>,
+}
+
+type Candidates = Vec<(String, String)>;
+
+/// Filesystem-backed suggestions belong to the open menu, not every chat prompt.
+struct DiskMenu {
+    h: Harness,
+    rows: Option<(String, Candidates)>,
+}
+
+impl DiskMenu {
+    fn candidates(&mut self, name: &str, cwd: &Path) -> &Candidates {
+        if self.rows.as_ref().is_none_or(|(key, _)| *key != name) {
+            let rows = if name == "skills" {
+                self.h
+                    .skills(Some(&cwd.to_string_lossy()))
+                    .into_iter()
+                    .map(|s| (s.name, s.description))
+                    .collect()
+            } else {
+                self.h
+                    .list()
+                    .into_iter()
+                    .filter(|m| m.why_closed.is_none())
+                    .take(20)
+                    .map(|m| (m.id, one_line(&m.title, 50)))
+                    .collect()
+            };
+            self.rows = Some((name.to_owned(), rows));
+        }
+        &self.rows.as_ref().expect("set above").1
+    }
 }
 
 type Shared = Arc<Mutex<View>>;
@@ -427,9 +458,18 @@ impl Complete {
 
 impl Completer for Complete {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
-        self.view.lock().unwrap().typed = line.to_string();
         let pos = line.floor_char_boundary(pos.min(line.len()));
         let before = &line[..pos];
+        {
+            let mut view = self.view.lock().unwrap();
+            line.clone_into(&mut view.typed);
+            if !before.starts_with("/resume ")
+                && !before.starts_with("/skills ")
+                && let Some(menu) = &mut view.disk_menu
+            {
+                menu.rows = None;
+            }
+        }
         if let Some(token) = attachment_tokens(before).last()
             && token.end == pos
             && (!token.quoted || !token.closed)
@@ -472,7 +512,7 @@ impl Completer for Complete {
         if command == "cd" {
             return CompletionResult::fresh(self.paths(arg, start, pos, "", true, false));
         }
-        let view = self.view.lock().unwrap();
+        let mut view = self.view.lock().unwrap();
         let fixed = |values: &[(&str, &str)]| -> Vec<(String, String)> {
             values
                 .iter()
@@ -486,8 +526,12 @@ impl Completer for Complete {
                 .iter()
                 .map(|m| (m.clone(), String::new()))
                 .collect(),
-            "skills" => view.skills.clone(),
-            "resume" => view.sessions.clone(),
+            "skills" | "resume" => {
+                let View { cwd, disk_menu, .. } = &mut *view;
+                disk_menu
+                    .as_mut()
+                    .map_or_else(Vec::new, |menu| menu.candidates(command, cwd).clone())
+            }
             "effort" => fixed(&[
                 (
                     "auto",
@@ -788,6 +832,12 @@ struct Keys {
 impl EditMode for Keys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let event: TermEvent = event.into();
+        if let TermEvent::Key(key) = &event
+            && key.code == KeyCode::Esc
+            && let Some(menu) = &mut self.view.lock().unwrap().disk_menu
+        {
+            menu.rows = None;
+        }
         if let TermEvent::Key(key) = &event
             && key.modifiers.is_empty()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -1294,20 +1344,6 @@ impl Chat {
                 (p.id.clone(), format!("{} · {key}", p.name))
             })
             .collect();
-        let skills = self
-            .h
-            .skills(Some(&self.cwd.to_string_lossy()))
-            .into_iter()
-            .map(|s| (s.name, s.description))
-            .collect();
-        let sessions = self
-            .h
-            .list()
-            .into_iter()
-            .filter(|m| m.why_closed.is_none())
-            .take(20)
-            .map(|m| (m.id.clone(), one_line(&m.title, 50)))
-            .collect();
         let mut view = self.view.lock().unwrap();
         let live_reply = view.live_reply.take();
         *view = View {
@@ -1318,8 +1354,10 @@ impl Chat {
             footer: parts.join(" · "),
             providers,
             models,
-            skills,
-            sessions,
+            disk_menu: Some(DiskMenu {
+                h: self.h.clone(),
+                rows: None,
+            }),
         };
     }
 
@@ -2723,6 +2761,51 @@ mod tests {
             complete("fix src/main.rs").is_empty(),
             "a slash inside a message is not a command"
         );
+    }
+
+    #[test]
+    fn disk_pickers_load_on_demand_and_refresh_when_reopened() {
+        let cwd = std::env::temp_dir().join(format!("sage-picker-{}", std::process::id()));
+        let skills = cwd.join(".sage/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let view = Arc::new(Mutex::new(View {
+            cwd: cwd.clone(),
+            disk_menu: Some(DiskMenu {
+                h: Harness::at(cwd.join("state")),
+                rows: None,
+            }),
+            ..Default::default()
+        }));
+        let mut complete = Complete { view: view.clone() };
+        let mut values = |line: &str| {
+            complete
+                .complete(line, line.len())
+                .suggestions()
+                .iter()
+                .map(|s| s.value.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(values("hello").is_empty());
+        assert!(
+            view.lock()
+                .unwrap()
+                .disk_menu
+                .as_ref()
+                .unwrap()
+                .rows
+                .is_none()
+        );
+        std::fs::write(skills.join("fixture-one.md"), "First skill").unwrap();
+        assert_eq!(values("/skills fixture"), ["fixture-one"]);
+        // While the same picker is open, typing a longer prefix filters its snapshot.
+        std::fs::write(skills.join("fixture-two.md"), "Second skill").unwrap();
+        assert!(values("/skills fixture-t").is_empty());
+        let _ = values("/");
+        assert_eq!(values("/skills fixture-t"), ["fixture-two"]);
+        assert!(values("/resume ").is_empty());
+        assert!(values("/skills fixture-t").contains(&"fixture-two".to_string()));
+        std::fs::remove_dir_all(cwd).unwrap();
     }
 
     #[test]

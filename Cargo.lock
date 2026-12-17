@@ -3015,6 +3015,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "memchr",
  "regex",
  "reqwest",
  "serde",

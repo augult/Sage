@@ -517,14 +517,14 @@ impl OpenAiProvider {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut lines = BodyLines::default();
         let mut acc = Accum {
             fallback_prompt: est_tokens(std::str::from_utf8(body).unwrap_or("")),
             reasoning_cap,
             ..Accum::default()
         };
         let mut ended = false;
-        'read: loop {
+        loop {
             let idle = self.stream_timeout(!acc.reasoning.is_empty());
             let next = tokio::select! {
                 n = tokio::time::timeout(idle, stream.next()) => n,
@@ -532,7 +532,9 @@ impl OpenAiProvider {
             };
             let chunk = match next {
                 Err(_)
-                    if !acc.finish.is_empty() && buf.is_empty() && acc.pending_event.is_empty() =>
+                    if !acc.finish.is_empty()
+                        && lines.partial.is_empty()
+                        && acc.pending_event.is_empty() =>
                 {
                     // The provider already ended this reply at a complete event boundary.
                     // Give its optional usage/DONE tail the normal idle interval, but do
@@ -549,22 +551,14 @@ impl OpenAiProvider {
                 Ok(Some(Err(e))) => return Err(ProviderError::Network(e.to_string())),
                 Ok(Some(Ok(bytes))) => bytes,
             };
-            buf.extend_from_slice(&chunk);
-            let mut start = 0;
-            while let Some(nl) = buf[start..].iter().position(|b| *b == b'\n') {
-                let line_end = start + nl;
-                let done = acc.feed_line(&buf[start..line_end], on_delta)?;
-                start = line_end + 1;
-                if done {
-                    ended = true;
-                    break 'read;
-                }
+            if lines.feed(&chunk, |line| acc.feed_line(line, on_delta))? {
+                ended = true;
+                break;
             }
-            buf.drain(..start);
         }
-        // A break on [DONE] leaves that chunk in buf, including lines already consumed.
-        if !ended && !buf.is_empty() {
-            ended = acc.feed_line(&buf, on_delta)?;
+        // Non-streaming JSON and some providers omit the final newline.
+        if !ended && !lines.partial.is_empty() {
+            ended = acc.feed_line(&lines.partial, on_delta)?;
         }
         acc.flush_event(on_delta)?;
         // Seen live: a gateway that closes a stream in the middle of the thought, with no error.
@@ -665,6 +659,48 @@ struct PartialCall {
     extra: Option<Value>,
 }
 
+/// Frame SSE (or plain JSON) lines without rescanning a prefix on every network read.
+/// Complete lines borrow the network chunk; only a line crossing reads needs buffering.
+#[derive(Default)]
+struct BodyLines {
+    partial: Vec<u8>,
+    after_cr: bool,
+}
+
+impl BodyLines {
+    fn feed(
+        &mut self,
+        mut bytes: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<bool, ProviderError>,
+    ) -> Result<bool, ProviderError> {
+        while !bytes.is_empty() {
+            if std::mem::take(&mut self.after_cr) && bytes[0] == b'\n' {
+                bytes = &bytes[1..];
+                continue;
+            }
+            let Some(end) = memchr::memchr2(b'\n', b'\r', bytes) else {
+                self.partial.extend_from_slice(bytes);
+                break;
+            };
+            let line = &bytes[..end];
+            let done = if self.partial.is_empty() {
+                emit(line)?
+            } else {
+                self.partial.extend_from_slice(line);
+                let done = emit(&self.partial)?;
+                self.partial.clear();
+                done
+            };
+            if done {
+                return Ok(true);
+            }
+            self.after_cr = bytes[end] == b'\r';
+            bytes = &bytes[end + 1..];
+        }
+        Ok(false)
+    }
+}
+
 /// Accumulates one streamed response.
 #[derive(Default)]
 pub(crate) struct Accum {
@@ -675,6 +711,7 @@ pub(crate) struct Accum {
     fallback_prompt: u64,
     finish: String,
     saw_event: bool,
+    saw_line: bool,
     /// An incomplete JSON object may continue in another data line of this SSE event.
     pending_event: String,
     raw: String,
@@ -712,9 +749,14 @@ impl Accum {
         line: &[u8],
         on_delta: DeltaSink<'_>,
     ) -> Result<bool, ProviderError> {
+        // Event streams may have one leading UTF-8 BOM. Do not strip it from later lines.
+        let line = if std::mem::replace(&mut self.saw_line, true) {
+            line
+        } else {
+            line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line)
+        };
         let line = std::str::from_utf8(line)
-            .map_err(|_| ProviderError::Protocol("invalid UTF-8 in provider response".into()))?
-            .trim_end_matches('\r');
+            .map_err(|_| ProviderError::Protocol("invalid UTF-8 in provider response".into()))?;
         if line.is_empty() {
             self.flush_event(on_delta)?;
             return Ok(false);
@@ -1022,6 +1064,28 @@ mod tests {
     }
 
     #[test]
+    fn body_lines_preserve_mixed_endings_utf8_and_trailing_bytes_at_any_chunk_boundary() {
+        let body = "é\r\nx\r\r\r\ny\n\nz末".as_bytes();
+        for width in 1..=body.len() {
+            let mut lines = BodyLines::default();
+            let mut seen = Vec::new();
+            for chunk in body.chunks(width) {
+                assert!(
+                    !lines
+                        .feed(chunk, |line| {
+                            seen.push(std::str::from_utf8(line).unwrap().to_owned());
+                            Ok(false)
+                        })
+                        .unwrap()
+                );
+                assert!(!lines.feed(&[], |_| unreachable!()).unwrap());
+            }
+            assert_eq!(seen, ["é", "x", "", "", "y", ""], "chunk width {width}");
+            assert_eq!(lines.partial, "z末".as_bytes());
+        }
+    }
+
+    #[test]
     fn multiline_events_and_empty_keepalives_remain_valid() {
         let (reply, seen) = feed(&[
             ": ping",
@@ -1262,6 +1326,25 @@ mod tests {
             .await;
         server.abort();
         result
+    }
+
+    #[tokio::test]
+    async fn sse_accepts_cr_lines_and_an_initial_bom_without_losing_content() {
+        let cr = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"CR\"},\"finish_reason\":\"stop\"}]}\r\r",
+            "data: [DONE]\r\r"
+        );
+        let bom = concat!(
+            "\u{FEFF}data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" second\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (cr, bom) = tokio::join!(reply_with_idle_tail(cr), reply_with_idle_tail(bom));
+        assert_eq!(
+            bom.expect("BOM-prefixed event stream").content,
+            "first second"
+        );
+        assert_eq!(cr.expect("CR-delimited event stream").content, "CR");
     }
 
     #[tokio::test]

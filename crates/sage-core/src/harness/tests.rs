@@ -1981,10 +1981,23 @@ async fn a_log_that_was_cut_short_does_not_swallow_the_next_event() {
     let log = session_dir(&h, &id).join("events.jsonl");
     h.close(&id).await.unwrap();
     drop(h);
-    let mut text = std::fs::read_to_string(&log).unwrap();
-    text.push_str("{\"seq\": 99, \"ts\": 1, \"type\": \"fin");
-    std::fs::write(&log, &text).unwrap();
     let second = Harness::at(data);
+    let before: Vec<_> = second.events(&id).unwrap().iter().map(|e| e.seq).collect();
+    // A crash can cut the file in the middle of a user's UTF-8 character, not just ASCII.
+    let mut raw = std::fs::read(&log).unwrap();
+    raw.extend_from_slice(b"{\"seq\": 99, \"text\": \"");
+    raw.extend_from_slice(&"🙂".as_bytes()[..2]);
+    std::fs::write(&log, raw).unwrap();
+    assert_eq!(
+        second
+            .events(&id)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        before,
+        "every complete event is still viewable before resuming"
+    );
     second
         .resume_scripted(&id, MockProvider::scripted(vec![MockTurn::say("again")]))
         .unwrap();
@@ -1992,10 +2005,10 @@ async fn a_log_that_was_cut_short_does_not_swallow_the_next_event() {
         .send_with(&id, "once more", &[], &[], Changes::default())
         .unwrap();
     until_idle(&second, &id).await;
-    let lines = std::fs::read_to_string(&log).unwrap();
-    let unreadable = lines
-        .lines()
-        .filter(|l| serde_json::from_str::<Event>(l).is_err())
+    let bytes = std::fs::read(&log).unwrap();
+    let unreadable = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|l| !l.is_empty() && serde_json::from_slice::<Event>(l).is_err())
         .count();
     assert_eq!(unreadable, 1, "only the torn line is lost");
     assert!(
