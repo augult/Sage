@@ -157,7 +157,11 @@ def main():
                 with Terminal(binary, root / "attachment", port,
                               ["--mode", "default"]) as chat:
                     chat.wait_for("\x1b[?2026l")
-                    chat.send(b"Please read @proj\t")
+                    chat.send(b"Please read @proj")
+                    chat.wait_for("Please read @proj")
+                    # Give the line editor an independent key event rather than
+                    # batching Tab with the entire pasted prefix.
+                    chat.send(b"\t")
                     chat.wait_for("project notes.txt")
                     # Enter takes the suggestion while the menu is open;
                     # the next Enter submits the message to the model.
