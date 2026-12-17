@@ -312,11 +312,11 @@ impl Complete {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
+                if !name.starts_with(stem) || (!stem.starts_with('.') && name.starts_with('.')) {
+                    return None;
+                }
                 let is_dir = e.file_type().ok()?.is_dir();
-                (name.starts_with(stem)
-                    && (stem.starts_with('.') || !name.starts_with('.'))
-                    && (is_dir || !dirs_only))
-                    .then_some((is_dir, name))
+                (is_dir || !dirs_only).then_some((is_dir, name))
             })
             .collect();
         found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -339,8 +339,13 @@ impl Complete {
 impl Completer for Complete {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         self.view.lock().unwrap().typed = line.to_string();
-        let before = &line[..pos.min(line.len())];
-        let word_start = before.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+        let pos = line.floor_char_boundary(pos.min(line.len()));
+        let before = &line[..pos];
+        let word_start = before
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map_or(0, |(at, ch)| at + ch.len_utf8());
         let word = &before[word_start..];
         if let Some(typed) = word.strip_prefix('@') {
             return CompletionResult::fresh(self.paths(typed, word_start, pos, "@", false));
@@ -631,7 +636,10 @@ struct Footer {
 
 impl StatusLine for Footer {
     fn status(&mut self, line: &str, _pos: usize, columns: u16, _ansi: bool) -> String {
-        let columns = (columns as usize).max(20);
+        let columns = usize::from(columns);
+        if columns < 8 {
+            return String::new();
+        }
         // The picker replaces the usual footer. Reserve its footprint before
         // opening it so the conversation stays anchored even at the bottom.
         if line.starts_with('/') && !line.starts_with("//") {
@@ -851,36 +859,47 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .use_bracketed_paste(true)
 }
 
-/// One key: y, n, or Ctrl-C to stop the run. Enter is no.
-fn answer_key() -> Answer {
-    let _ = std::io::stderr().flush();
-    if terminal::enable_raw_mode().is_err() {
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        return if line.trim().eq_ignore_ascii_case("y") {
-            Answer::Yes
-        } else {
-            Answer::No
-        };
+/// Keep the terminal in raw mode only while the live approval can be answered.
+/// The event feed must stay live while waiting: the run can expire without a key.
+struct PendingApproval(u64);
+
+impl PendingApproval {
+    fn open(id: u64) -> std::io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        Ok(Self(id))
     }
-    let answer = loop {
-        let Ok(TermEvent::Key(key)) = term::read() else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
+
+    fn poll(&self) -> std::io::Result<Option<Answer>> {
+        if term::poll(Duration::ZERO)? {
+            return Ok(approval_key(term::read()?));
         }
-        match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                break Answer::Stop;
-            }
-            KeyCode::Char('y' | 'Y') => break Answer::Yes,
-            KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => break Answer::No,
-            _ => {}
-        }
+        Ok(None)
+    }
+}
+
+impl Drop for PendingApproval {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn approval_key(event: TermEvent) -> Option<Answer> {
+    let TermEvent::Key(key) = event else {
+        return None;
     };
-    let _ = terminal::disable_raw_mode();
-    answer
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Answer::Stop),
+        KeyCode::Char('y' | 'Y')
+            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+        {
+            Some(Answer::Yes)
+        }
+        KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => Some(Answer::No),
+        _ => None,
+    }
 }
 
 /// A secret typed or pasted without showing it. `None` when cancelled.
@@ -2043,12 +2062,7 @@ impl Chat {
             }
             return;
         };
-        let before = self
-            .h
-            .events(&id)
-            .ok()
-            .and_then(|e| e.last().map(|e| e.seq))
-            .unwrap_or(0);
+        let before = self.h.last_event_seq(&id).unwrap_or(0);
         match self
             .h
             .send_with(&id, &text, &self.start.skills, &files, self.pending.clone())
@@ -2064,7 +2078,7 @@ impl Chat {
 
     /// Shows the session's run until it ends. Ctrl-C stops it; approvals are asked for here.
     async fn follow(&mut self, id: &str, after: u64) {
-        let (backlog, mut rx) = match self.h.subscribe(id) {
+        let (backlog, mut rx) = match self.h.subscribe_since(id, after) {
             Ok(feed) => feed,
             Err(e) => return self.fail(&e),
         };
@@ -2089,11 +2103,12 @@ impl Chat {
             since: started,
             doing: "starting".into(),
         };
-        let mut queue: VecDeque<Event> = backlog.into_iter().filter(|e| e.seq > after).collect();
+        let mut queue: VecDeque<Event> = backlog.into();
         let mut events = Vec::new();
         let mut counts = activity::Counts::default();
         let mut last_seq = after;
         let mut stopping = false;
+        let mut awaiting: Option<PendingApproval> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut interrupt = Box::pin(tokio::signal::ctrl_c());
         eprintln!();
@@ -2146,29 +2161,32 @@ impl Chat {
                             self.accent("[y]es"),
                             self.paint.dim("[n]o · ctrl-c stops the run")
                         );
-                        let answer = tokio::task::block_in_place(answer_key);
-                        let allow = matches!(answer, Answer::Yes);
-                        eprintln!(
-                            "{}",
-                            if allow {
-                                self.paint.green("yes")
-                            } else {
-                                self.paint.red("no")
+                        match PendingApproval::open(*asked) {
+                            Ok(pending) => {
+                                awaiting = Some(pending);
+                                let _ = std::io::stderr().flush();
                             }
-                        );
-                        if let Err(e) = self.h.approve(id, *asked, allow) {
-                            self.fail(&e);
+                            Err(_) => {
+                                eprintln!("{}", self.paint.red("no (terminal input unavailable)"));
+                                let _ = self.h.approve(id, *asked, false);
+                            }
                         }
-                        if matches!(answer, Answer::Stop) && !stopping {
-                            stopping = true;
-                            let _ = self.h.stop(id);
-                            eprintln!("  {}", self.paint.yellow("stopping…"));
-                        }
+                    }
+                    EventKind::ApprovalResolved { id: resolved, .. }
+                        if awaiting
+                            .as_ref()
+                            .is_some_and(|pending| pending.0 == *resolved) =>
+                    {
+                        awaiting = None;
+                        eprintln!("{}", self.paint.dim("resolved"));
                     }
                     EventKind::Question { choices, .. } => {
                         self.choices = choices.iter().map(|c| c.label.clone()).collect();
                     }
                     EventKind::Finish { .. } => {
+                        if awaiting.take().is_some() {
+                            eprintln!("{}", self.paint.dim("run ended"));
+                        }
                         events.push(ev);
                         spinner.clear();
                         self.present_reply(events);
@@ -2229,6 +2247,9 @@ impl Chat {
                 _ = &mut interrupt => {
                     interrupt = Box::pin(tokio::signal::ctrl_c());
                     spinner.clear();
+                    if awaiting.take().is_some() {
+                        eprintln!("{}", self.paint.dim("cancelled"));
+                    }
                     if stopping {
                         eprintln!("  {}", self.paint.yellow("still stopping; back to the prompt (the run ends on its own)"));
                         break 'run;
@@ -2237,8 +2258,37 @@ impl Chat {
                     eprintln!("  {}", self.paint.yellow("stopping… (Ctrl-C again to return to the prompt)"));
                     let _ = self.h.stop(id);
                 },
-                _ = tick.tick() => spinner.draw(&counts),
+                _ = tick.tick() => {
+                    if let Some(pending) = &awaiting {
+                        let answer = match pending.poll() {
+                            Ok(Some(answer)) => answer,
+                            Ok(None) => continue,
+                            Err(_) => Answer::No,
+                        };
+                        let asked = pending.0;
+                        awaiting = None;
+                        if matches!(answer, Answer::Stop) {
+                            eprintln!("{}", self.paint.dim("cancelled"));
+                            if !stopping {
+                                stopping = true;
+                                let _ = self.h.stop(id);
+                                eprintln!("  {}", self.paint.yellow("stopping…"));
+                            }
+                        } else {
+                            let allow = matches!(answer, Answer::Yes);
+                            match self.h.approve(id, asked, allow) {
+                                Ok(()) => eprintln!("{}", if allow { self.paint.green("yes") } else { self.paint.red("no") }),
+                                Err(_) => eprintln!("{}", self.paint.dim("no longer pending")),
+                            }
+                        }
+                    } else {
+                        spinner.draw(&counts);
+                    }
+                },
             }
+        }
+        if awaiting.take().is_some() {
+            eprintln!("{}", self.paint.dim("run ended"));
         }
         spinner.clear();
         if !stopping {
@@ -2538,6 +2588,40 @@ mod tests {
             ReedlineEvent::Enter
         ));
         assert!(matches!(enter_for("fix the tests"), ReedlineEvent::Enter));
+    }
+
+    #[test]
+    fn non_ascii_whitespace_delimits_attachment_completions() {
+        let view = Arc::new(Mutex::new(View {
+            cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            ..Default::default()
+        }));
+        let mut complete = Complete { view };
+        let line = "see\u{2003}@Cargo.t";
+        let results = complete.complete(line, line.len());
+        let selected = &results.suggestions()[0];
+        assert_eq!(selected.value, "@Cargo.toml");
+        assert_eq!(&line[selected.span.start..selected.span.end], "@Cargo.t");
+        assert!(complete.complete("é", 1).suggestions().is_empty());
+    }
+
+    #[test]
+    fn footer_does_not_wrap_narrow_terminal() {
+        use unicode_width::UnicodeWidthStr;
+
+        let mut footer = Footer {
+            view: Arc::new(Mutex::new(View {
+                footer: "a long project name and model".into(),
+                ..Default::default()
+            })),
+            color: false,
+        };
+        for cols in [0, 1, 7, 8, 12, 19, 20, 80] {
+            for input in ["/", "draft"] {
+                let rendered = footer.status(input, input.len(), cols, false);
+                assert!(rendered.lines().all(|row| row.width() < usize::from(cols)));
+            }
+        }
     }
 
     #[test]

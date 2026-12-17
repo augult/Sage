@@ -503,7 +503,7 @@ fn parse_resume(args: &[String]) -> Result<ResumeArgs, String> {
 struct Follower {
     printer: Printer,
     events: bool,
-    /// Events up to this sequence number belong to what was there before: not shown, and not the result.
+    /// Last retained event already handled (or the cursor before the current run).
     after: u64,
     stats: Stats,
     result: Option<(FinishStatus, String, bool, String)>,
@@ -514,8 +514,11 @@ impl Follower {
         if ev.seq <= self.after {
             return;
         }
-        if self.events && !ev.kind.transient() {
-            println!("{}", serde_json::to_string(ev).unwrap_or_default());
+        if !ev.kind.transient() {
+            self.after = ev.seq;
+            if self.events {
+                println!("{}", serde_json::to_string(ev).unwrap_or_default());
+            }
         }
         self.printer.print(ev);
         match &ev.kind {
@@ -544,7 +547,7 @@ async fn follow(
     events: bool,
     after: u64,
 ) -> ExitCode {
-    let (backlog, mut rx) = match h.subscribe(id) {
+    let (backlog, mut rx) = match h.subscribe_since(id, after) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -574,7 +577,21 @@ async fn follow(
         tokio::select! {
             ev = rx.recv() => match ev {
                 Ok(ev) => f.handle(&ev),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Streaming deltas are not retained, but a slow terminal must still
+                    // receive persisted events (especially the final outcome).
+                    match h.events_since(id, f.after) {
+                        Ok(missed) => {
+                            for event in &missed {
+                                f.handle(event);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: could not recover session events: {e}");
+                            break;
+                        }
+                    }
+                },
                 Err(_) => break,
             },
             _ = tokio::signal::ctrl_c() => {
@@ -709,11 +726,7 @@ async fn main() -> ExitCode {
             Err(e) => fail(e),
             Ok(run) => {
                 // What the log held before: the new run is what comes after it.
-                let before = h
-                    .events(&run.id)
-                    .ok()
-                    .and_then(|events| events.last().map(|e| e.seq))
-                    .unwrap_or(0);
+                let before = h.last_event_seq(&run.id).unwrap_or(0);
                 match h.send_with(&run.id, &run.message, &run.skills, &[], run.changes) {
                     Err(e) => fail(e),
                     Ok(()) => {
@@ -951,7 +964,11 @@ mod tests {
             follower.result.is_none(),
             "what was stored before the resumption is not this run's end"
         );
+        assert_eq!(follower.after, 6);
         follower.handle(&finish(8, "this run"));
+        // Live messages already read from the recovered range cannot overwrite the result.
+        follower.handle(&finish(8, "duplicate"));
+        assert_eq!(follower.after, 8);
         assert_eq!(follower.result.map(|r| r.1).as_deref(), Some("this run"));
     }
 
