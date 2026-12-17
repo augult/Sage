@@ -243,13 +243,93 @@ fn expand(cwd: &Path, typed: &str) -> PathBuf {
     }
 }
 
-/// What `@path` words in a message name that are files.
+const ATTACHMENT_PUNCTUATION: [char; 7] = [',', '.', ';', ':', ')', '?', '!'];
+
+struct AttachmentToken<'a> {
+    start: usize,
+    end: usize,
+    path: Cow<'a, str>,
+    quoted: bool,
+    closed: bool,
+}
+
+/// Parse both `@file` and `@"file with spaces"`. Completion uses the same
+/// tokens, including an unfinished quote, so its suggestions round-trip.
+fn attachment_tokens(text: &str) -> impl Iterator<Item = AttachmentToken<'_>> {
+    let mut remaining = text;
+    std::iter::from_fn(move || {
+        loop {
+            let from = remaining.trim_start();
+            if from.is_empty() {
+                return None;
+            }
+            let start = text.len() - from.len();
+            if let Some(quoted) = from.strip_prefix("@\"") {
+                let mut path = String::new();
+                let mut next = quoted.char_indices().peekable();
+                let mut end = None;
+                while let Some((at, ch)) = next.next() {
+                    match ch {
+                        '"' => {
+                            end = Some(at + 3);
+                            break;
+                        }
+                        '\\' if next.peek().is_some_and(|(_, ch)| matches!(ch, '\\' | '"')) => {
+                            if let Some((_, escaped)) = next.next() {
+                                path.push(escaped);
+                            }
+                        }
+                        _ => path.push(ch),
+                    }
+                }
+                let length = end.unwrap_or(from.len());
+                remaining = &from[length..];
+                // A closing quote must end the word (ordinary punctuation may follow).
+                if end.is_some()
+                    && remaining.chars().next().is_some_and(|ch| {
+                        !ch.is_whitespace() && !ATTACHMENT_PUNCTUATION.contains(&ch)
+                    })
+                {
+                    remaining = remaining
+                        .find(char::is_whitespace)
+                        .map_or("", |at| &remaining[at..]);
+                    continue;
+                }
+                return Some(AttachmentToken {
+                    start,
+                    end: start + length,
+                    path: Cow::Owned(path),
+                    quoted: true,
+                    closed: end.is_some(),
+                });
+            }
+            let length = from.find(char::is_whitespace).unwrap_or(from.len());
+            remaining = &from[length..];
+            if let Some(path) = from[..length].strip_prefix('@') {
+                return Some(AttachmentToken {
+                    start,
+                    end: start + length,
+                    path: Cow::Borrowed(path),
+                    quoted: false,
+                    closed: true,
+                });
+            }
+        }
+    })
+}
+
+/// What attachment tokens in a message name that are files.
 fn attachments(text: &str, cwd: &Path) -> Vec<String> {
-    text.split_whitespace()
-        .filter_map(|word| word.strip_prefix('@'))
-        .map(|path| path.trim_end_matches([',', '.', ';', ':', ')', '?', '!']))
-        .filter(|path| !path.is_empty())
-        .map(|path| expand(cwd, path))
+    attachment_tokens(text)
+        .filter(|token| token.closed)
+        .map(|token| {
+            let path = if token.quoted {
+                &token.path
+            } else {
+                token.path.trim_end_matches(ATTACHMENT_PUNCTUATION)
+            };
+            expand(cwd, path)
+        })
         .filter(|path| path.is_file())
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
@@ -298,6 +378,7 @@ impl Complete {
         end: usize,
         prefix: &str,
         dirs_only: bool,
+        quoted: bool,
     ) -> Vec<Suggestion> {
         let cwd = self.view.lock().unwrap().cwd.clone();
         let (dir, stem) = match typed.rfind('/') {
@@ -325,12 +406,20 @@ impl Complete {
             .take(40)
             .map(|(is_dir, name)| {
                 let slash = if is_dir { "/" } else { "" };
-                suggestion(
-                    format!("{prefix}{dir}{name}{slash}"),
-                    String::new(),
-                    Span::new(start, end),
-                    !is_dir,
-                )
+                let path = format!("{dir}{name}{slash}");
+                let value = if prefix == "@"
+                    && (quoted
+                        || path.contains(char::is_whitespace)
+                        || path.contains('"')
+                        || path.ends_with(ATTACHMENT_PUNCTUATION))
+                {
+                    let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+                    let close = if is_dir { "" } else { "\"" };
+                    format!("@\"{escaped}{close}")
+                } else {
+                    format!("{prefix}{path}")
+                };
+                suggestion(value, String::new(), Span::new(start, end), !is_dir)
             })
             .collect()
     }
@@ -341,14 +430,18 @@ impl Completer for Complete {
         self.view.lock().unwrap().typed = line.to_string();
         let pos = line.floor_char_boundary(pos.min(line.len()));
         let before = &line[..pos];
-        let word_start = before
-            .char_indices()
-            .rev()
-            .find(|(_, ch)| ch.is_whitespace())
-            .map_or(0, |(at, ch)| at + ch.len_utf8());
-        let word = &before[word_start..];
-        if let Some(typed) = word.strip_prefix('@') {
-            return CompletionResult::fresh(self.paths(typed, word_start, pos, "@", false));
+        if let Some(token) = attachment_tokens(before).last()
+            && token.end == pos
+            && (!token.quoted || !token.closed)
+        {
+            return CompletionResult::fresh(self.paths(
+                &token.path,
+                token.start,
+                pos,
+                "@",
+                false,
+                token.quoted,
+            ));
         }
         let Some(rest) = before.strip_prefix('/') else {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
@@ -377,7 +470,7 @@ impl Completer for Complete {
         let arg = rest[space + 1..].trim_start();
         let start = pos - arg.len();
         if command == "cd" {
-            return CompletionResult::fresh(self.paths(arg, start, pos, "", true));
+            return CompletionResult::fresh(self.paths(arg, start, pos, "", true, false));
         }
         let view = self.view.lock().unwrap();
         let fixed = |values: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -663,8 +756,11 @@ impl StatusLine for Footer {
 /// (`/connect ` lists providers rather than picking the first). On `@file` it only takes the
 /// file, and the message goes on.
 fn enter_for(line: &str) -> ReedlineEvent {
-    let last_word = line.rsplit(char::is_whitespace).next().unwrap_or("");
-    if !line.starts_with('/') || last_word.starts_with('@') {
+    if !line.starts_with('/')
+        || attachment_tokens(line)
+            .last()
+            .is_some_and(|token| token.end == line.len() && (!token.quoted || !token.closed))
+    {
         return ReedlineEvent::Enter;
     }
     match line.split_once(' ') {
@@ -1889,6 +1985,8 @@ impl Chat {
                 self.ok(&format!("folder {}", tilde(&self.cwd)));
                 if self.session.take().is_some() {
                     self.pending = Changes::default();
+                    self.choices.clear();
+                    self.view.lock().unwrap().live_reply = None;
                     self.note("your next message starts a new session there");
                 }
             }
@@ -2626,6 +2724,60 @@ mod tests {
                 assert!(rendered.lines().all(|row| row.width() < usize::from(cols)));
             }
         }
+    }
+
+    #[test]
+    fn completed_filename_with_spaces_is_attached() {
+        let cwd =
+            std::env::temp_dir().join(format!("sage-attachment-spaces-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let wanted = cwd.join("project notes.txt");
+        std::fs::write(&wanted, "benign fixture").unwrap();
+        let view = Arc::new(Mutex::new(View {
+            cwd: cwd.clone(),
+            ..Default::default()
+        }));
+        let line = "read @proj";
+        let result = Complete { view }.complete(line, line.len());
+        let candidate = &result.suggestions()[0].value;
+        let files = attachments(&format!("read {candidate}"), &cwd);
+        std::fs::remove_dir_all(&cwd).unwrap();
+        assert_eq!(files, [wanted.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn quoted_attachment_paths_round_trip_through_nested_completion() {
+        let cwd =
+            std::env::temp_dir().join(format!("sage-attachment-quoted-{}", std::process::id()));
+        let folder = cwd.join("team notes");
+        let target = folder.join("release!.txt");
+        let punctuation = cwd.join("ready!");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        std::fs::write(&punctuation, "fixture").unwrap();
+        let mut complete = Complete {
+            view: Arc::new(Mutex::new(View {
+                cwd: cwd.clone(),
+                ..Default::default()
+            })),
+        };
+        let request = "read @te";
+        let initial = complete.complete(request, request.len());
+        let next = format!("read {}re", initial.suggestions()[0].value);
+        let nested = complete.complete(&next, next.len());
+        let file = &nested.suggestions()[0].value;
+        assert_eq!(file, "@\"team notes/release!.txt\"");
+        let found = attachments(&format!("read {file}, or @\"ready!\""), &cwd);
+        assert!(attachments("read @\"team notes/release!.txt", &cwd).is_empty());
+        assert!(matches!(
+            enter_for("/goal read @\"team notes/re"),
+            ReedlineEvent::Enter
+        ));
+        std::fs::remove_dir_all(&cwd).unwrap();
+        assert_eq!(
+            found,
+            [target.to_string_lossy(), punctuation.to_string_lossy()]
+        );
     }
 
     #[test]

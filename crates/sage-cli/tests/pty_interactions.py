@@ -23,7 +23,20 @@ class LocalModel(http.server.BaseHTTPRequestHandler):
         wants_write = any(m["role"] == "user" and "approval-fixture" in str(m.get("content"))
                           for m in messages)
         after_tool = any(m["role"] == "tool" for m in messages)
-        if wants_write and not after_tool:
+        last_user = next((str(m.get("content")) for m in reversed(messages) if m["role"] == "user"), "")
+        if "choice-fixture" in last_user and not after_tool:
+            message = {"role": "assistant", "tool_calls": [{
+                "id": "test_choice", "type": "function",
+                "function": {"name": "ask", "arguments": json.dumps({
+                    "question": "Pick for the old workspace", "options": ["OLD-PROJECT-OPTION", "Other"],
+                })},
+            }]}
+            reason = "tool_calls"
+        elif ("<attached_files>\n" in last_user and
+                last_user.partition("<attached_files>\n")[2].split("\n</attached_files>", 1)[0].endswith("/project notes.txt")):
+            message = {"role": "assistant", "content": "ATTACHMENT-RECEIVED"}
+            reason = "stop"
+        elif wants_write and not after_tool:
             message = {"role": "assistant", "tool_calls": [{
                 "id": "test_write", "type": "function",
                 "function": {"name": "write", "arguments": json.dumps({
@@ -100,7 +113,7 @@ def main():
         try:
             with tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                for name in ("approve", "expire", "cancel", "transcript"):
+                for name in ("approve", "expire", "cancel", "transcript", "attachment", "workspace"):
                     (root / name).mkdir()
                 port = server.server_port
                 with Terminal(binary, root / "approve", port,
@@ -140,7 +153,28 @@ def main():
                     chat.send(b"\x0f")
                     chat.wait_for("Ctrl+O to open", after=old)
                     chat.wait_for("missing", after=old)
-                print("Verified live approval, expiration, Unicode @completion, and inline Activity draft preservation.")
+                (root / "attachment" / "project notes.txt").write_text("sage-fixture-3b36 file contents")
+                with Terminal(binary, root / "attachment", port,
+                              ["--mode", "default"]) as chat:
+                    chat.wait_for("Type a task")
+                    chat.send(b"Please read @proj\t")
+                    chat.wait_for("project notes.txt")
+                    # Enter takes the suggestion while the menu is open;
+                    # the next Enter submits the message to the model.
+                    chat.send(b"\r")
+                    chat.send(b"\r")
+                    chat.wait_for("ATTACHMENT-RECEIVED")
+                (root / "workspace" / "new").mkdir()
+                with Terminal(binary, root / "workspace", port,
+                              ["--mode", "default", "choice-fixture: prompt for an optional choice"]) as chat:
+                    chat.wait_for("OLD-PROJECT-OPTION")
+                    chat.send(b"/cd new\r")
+                    chat.wait_for("your next message starts a new session there")
+                    old = len(chat.output)
+                    chat.send(b"1\r")
+                    chat.wait_for("OFFLINE-REPLY", after=old)
+                    assert b"OLD-PROJECT-OPTION" not in chat.output[old:]
+                print("Verified live approval, expiration, Unicode @completion, quoted attachments, workspace changes, and inline Activity draft preservation.")
         finally:
             server.shutdown()
 
