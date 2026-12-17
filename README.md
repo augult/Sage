@@ -81,7 +81,8 @@ $ sage
 | `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
 | `/permissions ask` | Ask before every edit and command. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
-| `/details [reply]` | Open the activity above an answer. Ctrl+O or F2 opens the latest reply. Use ← and → for other replies, V for full observations, and Esc to close. |
+| Ctrl+O / F2 | Open or close Activity for the latest reply. It appears before the answer while both fit, or above the prompt for a reply in scrollback. PgUp and PgDn page through Activity while it is open. |
+| `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
 | `/sessions`, `/resume <id>` | Go back to earlier work. Sessions survive restarts; `sage -c` continues the last one in a folder. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |

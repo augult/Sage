@@ -6,7 +6,6 @@
 
 mod activity;
 mod markdown;
-mod panel;
 
 use super::{Paint, Printer, parse_run};
 use crossterm::event::{self as term, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
@@ -134,9 +133,9 @@ const COMMANDS: &[Command] = &[
         about: "tokens, cost and time of this session",
     },
     Command {
-        name: "details",
+        name: "reply",
         args: "[reply]",
-        about: "expand activity for the latest or a numbered reply",
+        about: "reread the latest or a numbered answer",
     },
     Command {
         name: "progress",
@@ -167,6 +166,7 @@ struct View {
     /// The line as the completer last saw it: what Enter decides by while a menu is open.
     typed: String,
     sending: bool,
+    live_reply: Option<LiveReply>,
     footer: String,
     providers: Vec<(String, String)>,
     models: Vec<String>,
@@ -199,6 +199,37 @@ fn tilde(path: &Path) -> String {
 
 fn width() -> usize {
     terminal::size().map_or(80, |(w, _)| w as usize).max(20)
+}
+
+/// A one-cell inset on each side, as in the Sage information banner.
+fn rounded_box(rows: Vec<(String, String)>, inner: usize, paint: &Paint) -> Vec<String> {
+    let edge = |s: &str| paint.dim(s);
+    let border = "─".repeat(inner + 2);
+    let mut result = Vec::with_capacity(rows.len() + 2);
+    result.push(edge(&format!("╭{border}╮")));
+    for (plain, painted) in rows {
+        // A clipped row is rendered unstyled: never cut an ANSI escape or
+        // a multi-codepoint grapheme to align the right edge.
+        let (painted, visible) = if plain.width() > inner {
+            let cut = if inner == 0 {
+                String::new()
+            } else {
+                format!("{}…", markdown::clip(&plain, inner - 1))
+            };
+            let visible = cut.width();
+            (cut, visible)
+        } else {
+            (painted, plain.width())
+        };
+        result.push(format!(
+            "{} {painted}{} {}",
+            edge("│"),
+            " ".repeat(inner.saturating_sub(visible)),
+            edge("│")
+        ));
+    }
+    result.push(edge(&format!("╰{border}╯")));
+    result
 }
 
 /// `~/x`, relative or absolute: a path as typed, against `cwd`.
@@ -392,7 +423,8 @@ impl Completer for Complete {
     }
 }
 
-const SENT_GRAY: Color = Color::Fixed(236);
+const SENT_GRAY_INDEX: u8 = 236;
+const SENT_GRAY: Color = Color::Fixed(SENT_GRAY_INDEX);
 
 fn sent_marker(marker: &str) -> String {
     Style::new()
@@ -411,25 +443,155 @@ fn sent_style() -> Style {
 // would wrap on terminals with automatic margins.
 const GRAY_ROW: &str = "\x1b[48;5;236m\x1b[2K\x1b[0m";
 
-fn sent_message(text: &str) {
-    for (i, row) in markdown::literal(text, width().saturating_sub(6))
+fn sent_half_row(glyph: char, columns: usize) {
+    // CR cancels terminal wrap-pending after writing the last cell, before
+    // LF advances. A single foreground run keeps half blocks flush together.
+    eprint!(
+        "\x1b[49;38;5;{SENT_GRAY_INDEX}m{}\x1b[0m\r\n",
+        glyph.to_string().repeat(columns)
+    );
+}
+
+fn sent_message(text: &str, rewind_blank: bool) {
+    let columns = terminal::size().map_or(80, |(w, _)| usize::from(w)).max(1);
+    if rewind_blank {
+        eprint!("\x1b[1A\r");
+    }
+    sent_half_row('▄', columns);
+    for (i, row) in markdown::literal(text, columns.saturating_sub(6).max(1))
         .iter()
         .enumerate()
     {
-        let marker = if i == 0 { " ›  " } else { "    " };
+        let marker = if columns >= 8 {
+            if i == 0 { " ›  " } else { "    " }
+        } else {
+            ""
+        };
         eprintln!(
             "{GRAY_ROW}{}{}",
             sent_marker(marker),
             sent_style().paint(row)
         );
     }
-    eprintln!("{GRAY_ROW}");
+    sent_half_row('▀', columns);
+}
+
+struct ActivityData {
+    events: Vec<Event>,
+    reply: usize,
+    total: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyPlacement {
+    InPlace,
+    Committed,
+    Shrunk,
+}
+
+struct LiveReply {
+    events: Vec<Event>,
+    open: bool,
+    page: usize,
+    placement: ReplyPlacement,
+    verbose: bool,
+    color: bool,
+    cache: Option<(usize, usize, bool, usize, String)>,
+}
+
+impl LiveReply {
+    fn detail_room(&self, columns: usize, rows: usize) -> Option<usize> {
+        // Leave the native editor, its footer and the cursor space. An answer
+        // too tall for the viewport is committed once, not partially repeated.
+        let room = columns.saturating_sub(4).max(1);
+        let body = activity::answer(&self.events, room.min(112), &Paint { on: self.color });
+        let remaining = rows.checked_sub(usize::from(MENU_ROWS) + 6 + body.len() + 4)?;
+        (columns >= 24 && remaining >= 2).then_some(remaining.min(12))
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.page = 0;
+    }
+
+    fn commit(&mut self) {
+        if self.placement == ReplyPlacement::InPlace {
+            self.placement = ReplyPlacement::Committed;
+        }
+        self.close();
+        self.cache = None;
+    }
+
+    fn prompt(&mut self, columns: usize, rows: usize) -> String {
+        if let Some((w, h, open, page, painted)) = &self.cache
+            && (*w, *h, *open, *page) == (columns, rows, self.open, self.page)
+        {
+            return painted.clone();
+        }
+        let paint = Paint { on: self.color };
+        let mut block = String::new();
+        let mut separator = "\r\n";
+        if self.placement == ReplyPlacement::InPlace {
+            if let Some(detail_room) = self.detail_room(columns, rows) {
+                block = activity::reply_block(
+                    &self.events,
+                    columns,
+                    &paint,
+                    true,
+                    self.open,
+                    self.verbose,
+                    (detail_room, &mut self.page),
+                );
+                separator = "\r\n\r\n";
+            } else {
+                // Older viewport rows may already be in native scrollback.
+                // Never reprint them automatically after a shrink.
+                self.placement = ReplyPlacement::Shrunk;
+            }
+        }
+        if self.placement != ReplyPlacement::InPlace && self.open {
+            let room = rows.saturating_sub(usize::from(MENU_ROWS) + 5).min(12);
+            block = activity::preview(
+                &self.events,
+                columns,
+                &paint,
+                self.verbose,
+                room,
+                &mut self.page,
+                self.placement == ReplyPlacement::Shrunk,
+            );
+        }
+        let painted = if block.is_empty() {
+            block
+        } else {
+            block.replace('\n', "\r\n") + separator
+        };
+        self.cache = Some((columns, rows, self.open, self.page, painted.clone()));
+        painted
+    }
+
+    fn static_block(&self) -> String {
+        activity::reply_block(
+            &self.events,
+            width(),
+            &Paint { on: self.color },
+            false,
+            false,
+            self.verbose,
+            (0, &mut 0),
+        )
+    }
 }
 
 struct Line(Shared);
 
 impl Prompt for Line {
     fn render_prompt_left(&self) -> Cow<'_, str> {
+        let mut view = self.0.lock().unwrap();
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        if let Some(reply) = &mut view.live_reply {
+            return Cow::Owned(reply.prompt(w as usize, h as usize));
+        }
         Cow::Borrowed("")
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
@@ -511,7 +673,31 @@ struct Keys {
 
 impl EditMode for Keys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
-        match self.inner.parse_event(event) {
+        let event: TermEvent = event.into();
+        if let TermEvent::Key(key) = &event
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && self
+                .view
+                .lock()
+                .unwrap()
+                .live_reply
+                .as_ref()
+                .is_some_and(|reply| reply.open)
+        {
+            let command = if key.code == KeyCode::PageUp {
+                "activity-prev"
+            } else {
+                "activity-next"
+            };
+            return ReedlineEvent::ExecuteHostCommand(command.into());
+        }
+        // Conversion was already validated by Reedline. Keep its default
+        // keyboard handling, in particular PageUp/PageDown when closed.
+        let Ok(raw) = ReedlineRawEvent::try_from(event) else {
+            return ReedlineEvent::None;
+        };
+        match self.inner.parse_event(raw) {
             ReedlineEvent::Enter => enter_for(&self.view.lock().unwrap().typed),
             other => other,
         }
@@ -544,7 +730,13 @@ impl Validator for Continues {
             ValidationResult::Incomplete
         } else {
             let text = line.trim();
-            self.0.lock().unwrap().sending = self.1
+            let mut view = self.0.lock().unwrap();
+            // Commit the collapsed reply on the editor's final paint.
+            // Neither the preview nor its draft is appended a second time.
+            if let Some(reply) = &mut view.live_reply {
+                reply.close();
+            }
+            view.sending = self.1
                 && !text.is_empty()
                 && !text.starts_with('!')
                 && (!text.starts_with('/') || text.starts_with("//"));
@@ -562,7 +754,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         keys.add_binding(
             modifiers,
             key,
-            ReedlineEvent::ExecuteHostCommand("details".into()),
+            ReedlineEvent::ExecuteHostCommand("activity-toggle".into()),
         );
     }
     keys.add_binding(
@@ -991,7 +1183,10 @@ impl Chat {
             .take(20)
             .map(|m| (m.id.clone(), one_line(&m.title, 50)))
             .collect();
-        *self.view.lock().unwrap() = View {
+        let mut view = self.view.lock().unwrap();
+        let live_reply = view.live_reply.take();
+        *view = View {
+            live_reply,
             cwd: self.cwd.clone(),
             typed: String::new(),
             sending: false,
@@ -1054,25 +1249,9 @@ impl Chat {
                 )
             },
         ];
-        let edge = |s: &str| self.paint.dim(s);
-        eprintln!("{}", edge(&format!("╭{}╮", "─".repeat(inner + 2))));
-        for (plain, painted) in &rows {
-            // Too long for the box (a deep folder): cut the plain text, as cutting the painted
-            // one could split a colour code.
-            let (painted, plain) = if plain.width() > inner {
-                let cut = format!("{}…", markdown::clip(plain, inner - 1));
-                (cut.clone(), cut.width())
-            } else {
-                (painted.clone(), plain.width())
-            };
-            eprintln!(
-                "{} {painted}{} {}",
-                edge("│"),
-                " ".repeat(inner.saturating_sub(plain)),
-                edge("│")
-            );
+        for row in rounded_box(rows, inner, &self.paint) {
+            eprintln!("{row}");
         }
-        eprintln!("{}", edge(&format!("╰{}╯", "─".repeat(inner + 2))));
         if provider.is_none() {
             eprintln!(
                 "  {} {} adds a key, for example {}",
@@ -1109,10 +1288,8 @@ impl Chat {
                 "run a shell command yourself; the model does not see it",
             ),
             ("Tab", "complete a command, an argument or a path"),
-            (
-                "Ctrl-O, F2",
-                "toggle activity above the answer (←/→ for other replies)",
-            ),
+            ("Ctrl-O, F2", "open or close Activity for the latest reply"),
+            ("PgUp, PgDn", "page through Activity while it is open"),
             ("Ctrl-R", "search earlier messages"),
             ("Alt-Enter, \\", "new line"),
             ("Ctrl-C", "stop a run; twice at an empty prompt quits"),
@@ -1148,6 +1325,7 @@ impl Chat {
             "help" | "?" | "commands" => self.help(),
             "exit" | "quit" | "q" => return Flow::Quit,
             "new" | "reset" => {
+                self.view.lock().unwrap().live_reply = None;
                 self.session = None;
                 self.pending = Changes::default();
                 self.choices.clear();
@@ -1155,6 +1333,7 @@ impl Chat {
             }
             "clear" => {
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
+                self.view.lock().unwrap().live_reply = None;
                 self.session = None;
                 self.pending = Changes::default();
                 self.choices.clear();
@@ -1184,7 +1363,26 @@ impl Chat {
             "diff" => self.diff(),
             "status" => self.status(),
             "cost" | "stats" | "usage" => self.cost(),
-            "details" | "tools" => self.details(arg, false),
+            "reply" => match self.activity_reply(arg) {
+                Ok(Some(a)) => activity::print_reply(&a.events, width(), &self.paint),
+                Ok(None) => self.note("No completed replies yet."),
+                Err(e) => self.fail(&e),
+            },
+            "details" | "activity" | "tools" => match self.activity_reply(arg) {
+                Ok(Some(a)) => eprintln!(
+                    "{}",
+                    activity::inline_block(
+                        &a.events,
+                        a.reply,
+                        a.total,
+                        width(),
+                        &self.paint,
+                        self.verbose,
+                    )
+                ),
+                Ok(None) => self.note("No completed replies yet."),
+                Err(e) => self.fail(&e),
+            },
             "progress" => {
                 let enabled = match arg {
                     "" => !self.progress,
@@ -1296,6 +1494,7 @@ impl Chat {
             Ok(events) => events,
             Err(e) => return self.fail(&e),
         };
+        self.view.lock().unwrap().live_reply = None;
         self.session = Some(meta.id.clone());
         self.autonomy = resume_permission(self.start.autonomy.as_deref(), &events).into();
         self.pending = Changes {
@@ -1322,27 +1521,18 @@ impl Chat {
             }) {
                 self.choices = labels;
             }
-            activity::print_reply(last, width(), &self.paint);
+            self.present_reply(last.to_vec());
         }
     }
 
-    fn details(&self, arg: &str, hotkey: bool) {
+    fn activity_reply(&self, arg: &str) -> Result<Option<ActivityData>, String> {
         let Some(id) = &self.session else {
-            if !hotkey {
-                self.note("Send a message first.");
-            }
-            return;
+            return Ok(None);
         };
-        let events = match self.h.events(id) {
-            Ok(events) => events,
-            Err(e) => return self.fail(&e),
-        };
+        let events = self.h.events(id)?;
         let replies = activity::replies(&events);
         if replies.is_empty() {
-            if !hotkey {
-                self.note("No completed replies yet.");
-            }
-            return;
+            return Ok(None);
         }
         let index = if arg.is_empty() {
             replies.len() - 1
@@ -1351,22 +1541,50 @@ impl Chat {
         {
             n - 1
         } else {
-            return self.fail(&format!(
-                "Use /details with a reply number from 1 to {}.",
-                replies.len()
-            ));
+            return Err(format!("Use a reply number from 1 to {}.", replies.len()));
         };
-        if !std::io::stderr().is_terminal() {
-            for line in activity::details(replies[index], width(), &self.paint, self.verbose) {
-                eprintln!("{line}");
+        Ok(Some(ActivityData {
+            events: replies[index].to_vec(),
+            reply: index + 1,
+            total: replies.len(),
+        }))
+    }
+
+    fn present_reply(&self, events: Vec<Event>) {
+        let mut reply = LiveReply {
+            events,
+            open: false,
+            page: 0,
+            placement: ReplyPlacement::InPlace,
+            verbose: self.verbose,
+            color: self.paint.on,
+            cache: None,
+        };
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        if !std::io::stderr().is_terminal() || reply.detail_room(w as usize, h as usize).is_none() {
+            reply.commit();
+            activity::print_reply(&reply.events, width(), &self.paint);
+        }
+        self.view.lock().unwrap().live_reply = Some(reply);
+    }
+
+    fn activity_key(&self, command: &str) -> bool {
+        if !matches!(
+            command,
+            "activity-toggle" | "activity-prev" | "activity-next"
+        ) {
+            return false;
+        }
+        if let Some(reply) = &mut self.view.lock().unwrap().live_reply {
+            match command {
+                "activity-toggle" if reply.open => reply.close(),
+                "activity-toggle" => reply.open = true,
+                "activity-prev" if reply.open => reply.page = reply.page.saturating_sub(1),
+                "activity-next" if reply.open => reply.page = reply.page.saturating_add(1),
+                _ => {}
             }
-            return;
         }
-        if let Err(e) =
-            tokio::task::block_in_place(|| panel::show(&replies, index, &self.paint, self.verbose))
-        {
-            self.fail(&format!("Cannot display activity ({e})"));
-        }
+        true
     }
 
     fn connect(&mut self, arg: &str) {
@@ -1953,7 +2171,7 @@ impl Chat {
                     EventKind::Finish { .. } => {
                         events.push(ev);
                         spinner.clear();
-                        activity::print_reply(&events, width(), &self.paint);
+                        self.present_reply(events);
                         return;
                     }
                     // Show/clear are local commands. They never emit a Finish.
@@ -2170,9 +2388,14 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         } else {
             first
         };
+        if let Some(reply) = &mut view.lock().unwrap().live_reply
+            && reply.placement == ReplyPlacement::InPlace
+        {
+            eprintln!("{}", reply.static_block());
+            reply.commit();
+        }
         if color {
-            eprintln!("{GRAY_ROW}");
-            sent_message(&first);
+            sent_message(&first, false);
         } else {
             eprintln!("› {first}");
         }
@@ -2180,22 +2403,38 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
     }
     loop {
         chat.refresh();
-        eprintln!();
+        // follow() already left a blank row below the sent message. Put a
+        // live reply at the spinner's cleared position, not a row below it.
+        if view
+            .lock()
+            .unwrap()
+            .live_reply
+            .as_ref()
+            .is_none_or(|reply| reply.placement != ReplyPlacement::InPlace)
+        {
+            eprintln!();
+        }
         let prompt = Line(view.clone());
         let read = loop {
             let signal = tokio::task::block_in_place(|| line_editor.read_line(&prompt));
             match signal {
-                // Reedline suspends the edit buffer for a host command. Resume
-                // without adding a blank line or submitting the current draft.
-                Ok(Signal::HostCommand(cmd)) if cmd == "details" => chat.details("", true),
+                // Reedline suspends the same input buffer. It repaints the
+                // preview with the prompt, so closing it leaves no appended copy.
+                Ok(Signal::HostCommand(cmd)) if chat.activity_key(&cmd) => {}
                 other => break other,
             }
         };
         let text = match read {
             Ok(Signal::Success(text)) => {
-                if view.lock().unwrap().sending {
-                    eprintln!("\x1b[1A{GRAY_ROW}");
-                    sent_message(&text);
+                let sending = {
+                    let mut state = view.lock().unwrap();
+                    if let Some(reply) = &mut state.live_reply {
+                        reply.commit();
+                    }
+                    state.sending
+                };
+                if sending {
+                    sent_message(&text, true);
                 }
                 if names_a_key(&text) {
                     let _ = line_editor.sync_history();
@@ -2204,6 +2443,11 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
                 text.replace("\\\n", "\n")
             }
             Ok(Signal::CtrlC(typed)) => {
+                let mut state = view.lock().unwrap();
+                if let Some(reply) = &mut state.live_reply {
+                    reply.commit();
+                }
+                drop(state);
                 if typed.trim().is_empty() {
                     if chat.quitting {
                         break;
