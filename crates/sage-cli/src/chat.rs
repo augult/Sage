@@ -2156,14 +2156,16 @@ impl Chat {
                             markdown::clean(summary),
                             self.paint.dim(&format!("({})", markdown::clean(reason)))
                         );
-                        eprint!(
-                            "      allow? {} {}  ",
-                            self.accent("[y]es"),
-                            self.paint.dim("[n]o · ctrl-c stops the run")
-                        );
                         match PendingApproval::open(*asked) {
                             Ok(pending) => {
+                                // Start reading raw keys before showing the prompt; a
+                                // quick Ctrl-C would otherwise be consumed by the tty.
                                 awaiting = Some(pending);
+                                eprint!(
+                                    "      allow? {} {}  ",
+                                    self.accent("[y]es"),
+                                    self.paint.dim("[n]o · ctrl-c stops the run")
+                                );
                                 let _ = std::io::stderr().flush();
                             }
                             Err(_) => {
