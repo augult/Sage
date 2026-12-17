@@ -207,14 +207,13 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A patch release with more reliable Windows tools and clearer verification feedback.
+          A patch release for Sage’s terminal chat and agent harness.
 
           ## Changes
-          - Improved Windows shell commands, file edits, and test execution.
-          - Sage now explains when a successful test command ran zero tests and suggests a check that exercises the changed behavior.
-          - Foreground Python checks accept `python -B -`, which avoids writing bytecode files.
-
-          See the [Windows benchmarks](https://sageharness.vercel.app/benchmarks/) for the Luna and Sol results for the Sage build in this release.
+          - Sent messages use a full-width gray background with compact, balanced padding.
+          - Ctrl+O opens or closes Activity without leaving chat or capturing the mouse. Page Up and Page Down page through longer logs.
+          - Tool activity appears in a rounded box. When a reply is already in scrollback, Ctrl+O shows its activity above the prompt without duplicating the reply.
+          - Includes verification, streaming, retry accounting, and search-context fixes accumulated since the previous release.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.

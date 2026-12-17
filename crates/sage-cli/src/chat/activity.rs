@@ -1,6 +1,6 @@
 //! One disclosure per completed user request. Reconstruct older ones from the
 //! existing Sage event stream, without maintaining a second copy of the session.
-use super::{ACCENT, Paint, markdown};
+use super::{ACCENT, Paint, markdown, rounded_box};
 use crate::{goal_line, k, pct};
 use sage_core::events::{CacheVerdict, Event, EventKind, FinishStatus};
 use sage_core::tools::StepStatus;
@@ -81,7 +81,7 @@ fn count(n: usize, name: &str) -> String {
     format!("{n} {name}{}", if n == 1 { "" } else { "s" })
 }
 
-pub(super) fn header(events: &[Event], width: usize, p: &Paint, open: bool) -> String {
+fn header(events: &[Event], width: usize, p: &Paint, live: bool, open: bool) -> String {
     let mut counts = Counts::default();
     for ev in events {
         counts.record(&ev.kind);
@@ -96,12 +96,14 @@ pub(super) fn header(events: &[Event], width: usize, p: &Paint, open: bool) -> S
     } else {
         format!("{label} · {duration}")
     };
-    let (arrow, key, action) = if open {
-        ("▾", "Esc", "collapse")
+    let (arrow, key, action) = if !live {
+        ("▸", "Ctrl+O", "latest activity")
+    } else if open {
+        ("▾", "Ctrl+O", "to close")
     } else {
-        ("▸", "Ctrl+O", "expand")
+        ("▸", "Ctrl+O", "to open")
     };
-    let long = format!("  {key} to {action}");
+    let long = format!("  {key} {action}");
     let hint = if width >= 2 + label.width() + long.width() {
         long
     } else if width >= 14 {
@@ -225,11 +227,141 @@ pub(super) fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
 }
 
 pub(super) fn print_reply(events: &[Event], width: usize, p: &Paint) {
-    let available = width.saturating_sub(4);
-    eprintln!("  {}\n", header(events, available, p, false));
-    for line in answer(events, available.min(112), p) {
-        eprintln!("  {line}");
+    eprintln!(
+        "{}",
+        reply_block(events, width, p, false, false, false, 0, &mut 0)
+    );
+}
+
+pub(super) fn reply_block(
+    events: &[Event],
+    width: usize,
+    p: &Paint,
+    live: bool,
+    open: bool,
+    verbose: bool,
+    detail_room: usize,
+    page: &mut usize,
+) -> String {
+    let room = width.saturating_sub(4).max(1);
+    let mut lines = vec![format!("  {}", header(events, room, p, live, open))];
+    if open && detail_room >= 2 {
+        lines.extend(boxed_page(events, width, p, verbose, detail_room, page));
     }
+    lines.push(String::new());
+    lines.extend(
+        answer(events, room.min(112), p)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    lines.join("\n")
+}
+
+fn boxed_page(
+    events: &[Event],
+    width: usize,
+    p: &Paint,
+    verbose: bool,
+    detail_room: usize,
+    page: &mut usize,
+) -> Vec<String> {
+    // Match the info banner's width and leave the terminal's final column
+    // untouched. A narrow or tall history entry wraps inside its box.
+    let inner = width.saturating_sub(3).min(78).saturating_sub(4);
+    let mut log = details(events, inner, p, verbose);
+    if log.is_empty() {
+        log.push(p.dim("No activity details."));
+    }
+    let per_page = if log.len() > detail_room {
+        detail_room - 1
+    } else {
+        detail_room
+    };
+    let pages = log.len().div_ceil(per_page);
+    *page = (*page).min(pages - 1);
+    let mut rows = log
+        .into_iter()
+        .skip(*page * per_page)
+        .take(per_page)
+        .map(|painted| (markdown::clean(&painted), painted))
+        .collect::<Vec<_>>();
+    if pages > 1 {
+        let label = format!("{}/{} · PgUp/PgDn", *page + 1, pages);
+        let label = if label.width() <= inner {
+            label
+        } else {
+            format!("{}/{} PgUp/Dn", *page + 1, pages)
+        };
+        rows.push((label.clone(), p.dim(&label)));
+    }
+    rounded_box(rows, inner, p)
+        .into_iter()
+        .map(|row| format!("  {row}"))
+        .collect()
+}
+
+/// A normal-screen disclosure for a reply whose answer has already left the
+/// live viewport. Never replay any answer or replace the user's draft.
+pub(super) fn preview(
+    events: &[Event],
+    width: usize,
+    p: &Paint,
+    verbose: bool,
+    detail_room: usize,
+    page: &mut usize,
+    shrunk: bool,
+) -> String {
+    let width = width.saturating_sub(1);
+    if width < 22 || detail_room < 2 {
+        let log = details(events, width.max(1), p, verbose);
+        if log.is_empty() {
+            return p.dim(markdown::clip("Activity · no details", width));
+        }
+        *page = (*page).min(log.len() - 1);
+        let item = markdown::clean(&log[*page]);
+        let line = format!("Activity {}/{} · {}", *page + 1, log.len(), item.trim());
+        return p.dim(markdown::clip(&line, width));
+    }
+    let heading = if shrunk {
+        "  ▾ Latest Activity · /reply to reread"
+    } else {
+        "  ▾ Latest Activity"
+    };
+    let hint = format!("{heading}  Ctrl+O to close");
+    let title = if hint.width() <= width {
+        &hint
+    } else {
+        heading
+    };
+    let mut lines = vec![p.dim(markdown::clip(title, width))];
+    lines.extend(boxed_page(events, width + 1, p, verbose, detail_room, page));
+    lines.join("\n")
+}
+
+/// Legacy history command; the current reply does not need a command.
+pub(super) fn inline_block(
+    events: &[Event],
+    reply: usize,
+    total: usize,
+    width: usize,
+    p: &Paint,
+    verbose: bool,
+) -> String {
+    let room = width.saturating_sub(4).max(1);
+    let accent = |s: &str| p.wrap(&format!("38;5;{ACCENT}"), s);
+    let title = format!("Activity · reply {reply}/{total}");
+    let mut lines = markdown::literal(&title, room)
+        .into_iter()
+        .map(|line| format!("  {}", accent(&line)))
+        .collect::<Vec<_>>();
+    let log = details(events, room, p, verbose);
+    if log.is_empty() {
+        lines.push(format!("  {}", p.dim("No activity details.")));
+    }
+    for line in log {
+        lines.push(format!("  {}{line}", accent("│ ")));
+    }
+    lines.join("\n")
 }
 
 /// A plain-text tool log with styling applied after wrapping. Never parse a tool
@@ -430,4 +562,74 @@ pub(super) fn details(events: &[Event], width: usize, p: &Paint, verbose: bool) 
         );
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(text: &str) -> Event {
+        Event {
+            seq: 1,
+            ts: 1,
+            kind: EventKind::Note {
+                turn: 1,
+                kind: "test".into(),
+                text: text.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn rounded_preview_has_one_border_and_aligned_edges_at_narrow_width() {
+        let p = Paint { on: true };
+        let events = [
+            note("漢字 👩‍💻 e\u{301} turned off"),
+            note("this second note fills the preview"),
+        ];
+        let open = reply_block(&events, 24, &p, true, true, false, 2, &mut 0);
+        let plain_rows: Vec<_> = open.lines().map(markdown::clean).collect();
+        assert!(plain_rows[0].contains("2 notices"));
+        assert!(plain_rows[1].starts_with("  ╭") && plain_rows[1].ends_with('╮'));
+        assert!(plain_rows[2].contains("漢字") && plain_rows[2].starts_with("  │"));
+        assert!(plain_rows[3].contains("PgUp"));
+        assert!(plain_rows[4].starts_with("  ╰") && plain_rows[4].ends_with('╯'));
+        assert!(plain_rows[1..5].iter().all(|row| row.width() == 23));
+        assert!(open.contains("\x1b[2m╭"));
+        let closed = reply_block(&events, 24, &p, true, false, false, 2, &mut 0);
+        assert!(closed.contains("2 notices") && !closed.contains('╭'));
+    }
+
+    #[test]
+    fn every_activity_row_is_reachable_without_a_command() {
+        let p = Paint { on: false };
+        let events = (1..=7)
+            .map(|i| note(&format!("activity item {i}")))
+            .collect::<Vec<_>>();
+        let mut viewed = Vec::new();
+        for requested in 0..4 {
+            let mut page = requested;
+            let block = preview(&events, 54, &p, false, 3, &mut page, false);
+            assert_eq!(page, requested);
+            assert!(block.contains(&format!("{}/4 · PgUp/PgDn", page + 1)));
+            assert!(!block.contains("/details"));
+            viewed.push(block);
+        }
+        for i in 1..=7 {
+            assert_eq!(
+                viewed
+                    .iter()
+                    .filter(|x| x.contains(&format!("activity item {i}")))
+                    .count(),
+                1
+            );
+        }
+        let mut page = usize::MAX;
+        assert!(preview(&events, 54, &p, false, 3, &mut page, true).contains("activity item 7"));
+        assert_eq!(page, 3);
+        let historical = inline_block(&events, 1, 3, 80, &p, false);
+        assert!(
+            historical.contains("Activity · reply 1/3") && historical.contains("activity item 7")
+        );
+    }
 }
