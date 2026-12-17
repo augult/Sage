@@ -1298,7 +1298,13 @@ mod tests {
             let root = parent.join(tree);
             fs::create_dir(&root).unwrap();
             git(&root, &["init", "-q"]);
-            for name in [b"ordinary".as_slice(), b"not-utf8-\xff"] {
+            // macOS rejects invalid UTF-8 filenames; still exercise a non-ASCII path.
+            let unusual = if cfg!(target_os = "macos") {
+                "non-ascii-\u{00f6}".as_bytes()
+            } else {
+                b"not-utf8-\xff".as_slice()
+            };
+            for name in [b"ordinary".as_slice(), unusual] {
                 let file = root.join(std::ffi::OsStr::from_bytes(name));
                 fs::write(&file, "first").unwrap();
                 let before = git_changes(&root, &mut Racy::default()).unwrap();
