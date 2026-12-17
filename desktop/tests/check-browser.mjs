@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
+import { checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave } from './deep-browser.mjs';
 import { checkLive, checkStart } from './live-browser.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -39,7 +40,7 @@ try {
       }
     }
   }
-  for (const check of [checkLive, checkStart]) {
+  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave]) {
     try {
       await check(browser, port);
     } catch (error) {

@@ -13,14 +13,16 @@ import { openOutput } from './output.js';
 import { skillCommands } from './skills.js';
 import { createTimeline } from './timeline.js';
 
-// Where each session's timeline was left, what was unfolded in it and what was typed in its box
-// and not sent, so coming back loses none of them.
+// Scroll and disclosure state, and each session's composer (including any pending send).
+// An IPC request can settle after the view was left and opened again.
 const places = new Map();
 const unfolded = new Map();
 const drafts = new Map();
 
 export function mountSession(main, side, app, meta) {
   const entry = store.open(meta);
+  if (!drafts.has(entry.id)) drafts.set(entry.id, { text: '', revision: 0, sending: false, awaitingRun: null, error: null, redraw: null });
+  const draft = drafts.get(entry.id);
   const panel = mountPanel(document.getElementById('inspector-tabs'), side, { id: entry.id, title: meta.title });
   const noticeText = h('p');
   const tryAgain = h('button.btn', { type: 'button', hidden: true, onclick: () => store.reload(entry) }, 'Try again');
@@ -37,7 +39,7 @@ export function mountSession(main, side, app, meta) {
     canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
-    canReply: () => !entry.model.running && !entry.error,
+    canReply: () => !entry.model.running && !entry.error && !draft.sending && draft.awaitingRun === null,
     reply: (text) => send(text),
     openOutput: (handle) => openOutput(entry.id, handle),
   });
@@ -82,20 +84,20 @@ export function mountSession(main, side, app, meta) {
   }
 
   // Follow-up box. Typing ahead is fine; sending waits for the run to end.
-  let draftRevision = 0;
   const box = h('textarea', {
     id: 'followup',
     rows: 1,
     'aria-label': 'Follow-up message',
     placeholder: 'Follow-up',
     oninput: () => {
-      draftRevision++;
+      draft.revision++;
+      draft.text = box.value;
       fitBox(box);
       markIdle(sendButton, box);
     },
     onkeydown: (event) => skills.key(event) || onSendKey(event, send),
   });
-  box.value = drafts.get(entry.id) ?? '';
+  box.value = draft.text;
   // Skills go with the next message, as commands typed into the box. What the session has is on
   // for good, and the conventional loop takes none.
   const skills = skillCommands({
@@ -116,11 +118,9 @@ export function mountSession(main, side, app, meta) {
     sendError.hidden = false;
   };
   const mic = dictation({ box, fail });
-  let sending = false;
   // Between a message being accepted and its `user` event arriving, the run has not visibly started.
   // Holds how many messages the timeline had when the last one was sent, until it shows one more.
   // Not "until a redraw sees the run": a run can start and end between two redraws.
-  let awaitingRun = null;
   const messages = () => entry.model.items.filter((item) => item.kind === 'user').length;
 
   /**
@@ -134,10 +134,11 @@ export function mountSession(main, side, app, meta) {
     const text = own ? answer : box.value.trim();
     if (!text || sendButton.disabled || sendButton.hidden) return;
     const before = messages();
-    const revision = draftRevision;
+    const revision = draft.revision;
     const sentSkills = picked;
     const sentFiles = files.paths();
-    sending = true;
+    draft.sending = true;
+    draft.error = null;
     sendError.hidden = true;
     mic.stop();
     render();
@@ -145,21 +146,19 @@ export function mountSession(main, side, app, meta) {
       await api.sendMessage(entry.id, text, sentSkills, changes(), sentFiles);
       // A session from an earlier launch has been brought back by the message: follow it from here.
       store.resume(entry);
-      if (!own && draftRevision === revision) {
-        if (!gone) box.value = '';
-        else if (drafts.get(entry.id) === box.value) drafts.delete(entry.id);
+      if (!own && draft.revision === revision) draft.text = '';
+      if (!gone) {
+        skills.remove(sentSkills);
+        files.remove(sentFiles);
+        pinned = true;
       }
-      skills.remove(sentSkills);
-      files.remove(sentFiles);
-      fitBox(box);
-      awaitingRun = before;
-      pinned = true;
+      draft.awaitingRun = before;
     } catch (problem) {
       if (own) throw problem;
-      fail(problem);
+      draft.error = String(problem);
     } finally {
-      sending = false;
-      render();
+      draft.sending = false;
+      draft.redraw?.();
     }
   }
 
@@ -238,10 +237,9 @@ export function mountSession(main, side, app, meta) {
       // As tall as a draft brought back from an earlier visit.
       fitBox(box);
     }
-    if (awaitingRun !== null && messages() > awaitingRun) awaitingRun = null;
     if (!model.running) stopping = false;
     sendButton.hidden = model.running;
-    sendButton.disabled = sending || awaitingRun !== null || Boolean(entry.error);
+    sendButton.disabled = draft.sending || draft.awaitingRun !== null || Boolean(entry.error);
     stopButton.hidden = !model.running;
     stopButton.disabled = stopping;
     if (stopShown !== String(stopping)) {
@@ -287,6 +285,11 @@ export function mountSession(main, side, app, meta) {
       tryAgain.disabled = entry.syncing;
     }
     if (!model) return;
+    if (draft.awaitingRun !== null && messages() > draft.awaitingRun) draft.awaitingRun = null;
+    if (box.value !== draft.text) {
+      box.value = draft.text;
+      fitBox(box);
+    }
     timeline.update(model.items);
     renderFoot(model);
     // A run that has just ended may have changed the files and left something to push.
@@ -319,7 +322,12 @@ export function mountSession(main, side, app, meta) {
     });
   });
   const ticker = setInterval(tick, 200);
-  render();
+  function redrawDraft() {
+    if (draft.error !== null) fail(draft.error);
+    render();
+  }
+  draft.redraw = redrawDraft;
+  redrawDraft();
   api.skills(entry.meta.cwd).then(
     (listed) => {
       if (gone) return;
@@ -337,8 +345,7 @@ export function mountSession(main, side, app, meta) {
       clearInterval(ticker);
       cancelAnimationFrame(frame);
       places.set(entry.id, { pinned, top: scroller.scrollTop });
-      if (box.value.trim()) drafts.set(entry.id, box.value);
-      else drafts.delete(entry.id);
+      if (draft.redraw === redrawDraft) draft.redraw = null;
       mic.stop();
       panel.unmount();
     },

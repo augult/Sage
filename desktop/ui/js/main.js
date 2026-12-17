@@ -130,8 +130,10 @@ async function go(view) {
 
 /** One view back along the trail (`by` -1) or forward again (1). */
 async function step(by) {
+  if (!trail[at + by] || !(await settleUnsaved())) return;
+  // Another navigation request can have completed while both waited for a save.
   const to = trail[at + by];
-  if (!to || !(await settleUnsaved())) return;
+  if (!to) return;
   at += by;
   app.show(to, false);
 }
