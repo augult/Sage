@@ -156,7 +156,7 @@ def main():
                 (root / "attachment" / "project notes.txt").write_text("sage-fixture-3b36 file contents")
                 with Terminal(binary, root / "attachment", port,
                               ["--mode", "default"]) as chat:
-                    chat.wait_for("Type a task")
+                    chat.wait_for("\x1b[?2026l")
                     chat.send(b"Please read @proj\t")
                     chat.wait_for("project notes.txt")
                     # Enter takes the suggestion while the menu is open;

@@ -88,8 +88,9 @@ $ sage
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
 | `/init`, `/diff`, `/cost`, `/status` | Write an `AGENTS.md`; see what changed, what it cost and what is set. |
 
-`@file` attaches a file, `!command` runs one yourself, Tab completes, Ctrl-C stops a run. `/help`
-lists the rest.
+`@file` attaches a file. Use `@"file with spaces"` for a path with spaces. Tab opens completion;
+Enter accepts an attachment suggestion. `!command` runs one yourself and Ctrl-C stops a run.
+`/help` lists the rest.
 
 > [!WARNING]
 > Sage edits files and runs shell commands without asking, unless you set `/permissions ask` (or
