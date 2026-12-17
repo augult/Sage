@@ -207,13 +207,13 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A patch release for Sage’s terminal chat and agent harness.
+          A patch release for Sage’s terminal chat, desktop app, and agent harness.
 
           ## Changes
-          - Sent messages use a full-width gray background with compact, balanced padding.
-          - Ctrl+O opens or closes Activity without leaving chat or capturing the mouse. Page Up and Page Down page through longer logs.
-          - Tool activity appears in a rounded box. When a reply is already in scrollback, Ctrl+O shows its activity above the prompt without duplicating the reply.
-          - Includes verification, streaming, retry accounting, and search-context fixes accumulated since the previous release.
+          - Terminal chat loads saved sessions and skills when their pickers open, and reuses rendered answers when paging through inline Activity.
+          - Desktop chat preserves draft attachments, typed text, and clipboard selection; avoids duplicate session starts and unnecessary idle transcript scans.
+          - Completed provider replies survive a late disconnect. Interrupted session logs replay their valid events, and invalid follow-ups leave stored sessions untouched.
+          - Workspace verification respects scan budgets and tracks staged renames and unusual paths correctly. Unattended local goal commands return without hanging.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.
