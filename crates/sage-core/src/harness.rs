@@ -1445,6 +1445,16 @@ impl Harness {
     /// Everything so far plus a live feed, with no gap between the two. A session that is only
     /// stored has no feed: continue it with `send_with` or `resume` first, or read its log with `events`.
     pub fn subscribe(&self, id: &str) -> Result<(Vec<Event>, broadcast::Receiver<Event>), String> {
+        self.subscribe_since(id, 0)
+    }
+
+    /// Retained events strictly after `after`, plus the live feed. Taking the backlog slice
+    /// and creating the receiver under the same lock leaves no gap at the handoff.
+    pub fn subscribe_since(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Result<(Vec<Event>, broadcast::Receiver<Event>), String> {
         let live = match self.live(id) {
             Ok(live) => live,
             Err(not_live) if self.stored(id).is_none() => return Err(not_live),
@@ -1455,7 +1465,18 @@ impl Harness {
             }
         };
         let backlog = live.events.lock().unwrap();
-        Ok((backlog.clone(), live.tx.subscribe()))
+        let start = backlog.partition_point(|event| event.seq <= after);
+        Ok((backlog[start..].to_vec(), live.tx.subscribe()))
+    }
+
+    /// The latest retained event sequence, or zero when there is no event yet.
+    /// Unlike `events`, this does not copy the history of a live session.
+    pub fn last_event_seq(&self, id: &str) -> Result<u64, String> {
+        if let Ok(live) = self.live(id) {
+            let backlog = live.events.lock().unwrap();
+            return Ok(backlog.last().map_or(0, |event| event.seq));
+        }
+        Ok(self.events(id)?.last().map_or(0, |event| event.seq))
     }
 
     /// Stored events of any session, running or past.
@@ -1838,6 +1859,44 @@ mod persistence_tests {
             Some("test-b")
         );
         assert!(b.state().auto_retry);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribing_after_a_cursor_delivers_only_new_events_without_a_gap() {
+        let data = scratch();
+        let cwd = data.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let harness = Harness::at(data.clone());
+        let meta = harness
+            .start_scripted(
+                StartRequest {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    without: vec!["survey".into()],
+                    ..Default::default()
+                },
+                MockProvider::new(Vec::new()),
+            )
+            .unwrap();
+        let live = harness.live(&meta.id).unwrap();
+        let emit = |text: &str| live.emit(EventKind::Env { text: text.into() });
+        emit("old");
+        let cursor = harness.last_event_seq(&meta.id).unwrap();
+        emit("backlog");
+        let (backlog, mut feed) = harness.subscribe_since(&meta.id, cursor).unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert!(matches!(&backlog[0].kind, EventKind::Env { text } if text == "backlog"));
+        assert!(matches!(
+            feed.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        emit("live");
+        let event = feed.try_recv().unwrap();
+        assert!(event.seq > backlog[0].seq);
+        assert!(matches!(event.kind, EventKind::Env { text } if text == "live"));
+        assert_eq!(harness.last_event_seq(&meta.id).unwrap(), event.seq);
+        assert_eq!(harness.close_all().await, 1);
+        assert_eq!(harness.last_event_seq(&meta.id).unwrap(), event.seq);
         std::fs::remove_dir_all(data).unwrap();
     }
 

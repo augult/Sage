@@ -636,6 +636,8 @@ impl Runner<'_> {
                 Some("the user stopped the run")
             } else if res.finished.is_some() {
                 Some("the task was already finished in this reply")
+            } else if !closing && self.sess.deadline.is_some_and(|at| Instant::now() >= at) {
+                Some("the time budget expired")
             } else {
                 None
             };
@@ -856,12 +858,31 @@ impl Runner<'_> {
                 })
                 .to_string(),
         });
-        let allow = tokio::select! {
-            answer = rx => answer.unwrap_or(false),
-            _ = self.cancel.cancelled() => false,
+        let deadline = self.sess.deadline;
+        let timed_out = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending::<()>().await,
+            }
         };
-        self.sink.emit(EventKind::ApprovalResolved { id, allow });
-        (!allow).then(|| denied("[denied] the user declined this step. Do not retry it; continue another way or ask what they want.".to_string()))
+        let refusal = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Some("[denied] the run was stopped while waiting for approval."),
+            _ = timed_out => Some("[denied] the time budget expired while waiting for approval."),
+            answer = rx => match answer {
+                Ok(true) => None,
+                Ok(false) => Some("[denied] the user declined this step. Do not retry it; continue another way or ask what they want."),
+                Err(_) => Some("[denied] the approval was no longer available."),
+            },
+        };
+        // A timeout or stop can finish the receiver without the UI responding. Remove the
+        // pending entry before dismissing the prompt; a late response must not be accepted.
+        self.approvals.pending.lock().unwrap().remove(&id);
+        self.sink.emit(EventKind::ApprovalResolved {
+            id,
+            allow: refusal.is_none(),
+        });
+        refusal.map(|message| denied(message.to_string()))
     }
 
     async fn execute(
@@ -2046,6 +2067,79 @@ mod tests {
                 .1
                 .contains("recursive delete of the filesystem root")
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_approvals_dismiss_the_prompt_and_ignore_late_answers() {
+        for stops in [false, true] {
+            let mut s = test_session("script-approval-interrupted", Features::sage());
+            s.deadline = (!stops).then(|| Instant::now() + std::time::Duration::from_secs(1));
+            let sink = MemorySink::default();
+            let cancel = CancellationToken::new();
+            let approvals = Approvals::default();
+            let mut stats = Stats::default();
+            let mut runner = Runner {
+                sess: &mut s,
+                sink: &sink,
+                cancel: &cancel,
+                approvals: &approvals,
+                stats: &mut stats,
+                turn: 1,
+                autonomy: Autonomy::Ask,
+                interactive: true,
+                landing: false,
+            };
+            let list = calls(&[(
+                "write",
+                json!({"path": "blocked.txt", "content": "not written"}),
+            )]);
+            let stop = async {
+                if stops {
+                    while !sink
+                        .events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|e| matches!(e, EventKind::Approval { .. }))
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    cancel.cancel();
+                }
+            };
+            let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(runner.run(&list), stop)
+            })
+            .await
+            .expect("the approval must not keep the run alive");
+            assert!(result.observations[0].1.contains(if stops {
+                "stopped"
+            } else {
+                "time budget expired"
+            }));
+            assert!(!s.ws.root.join("blocked.txt").exists());
+            assert!(approvals.pending.lock().unwrap().is_empty());
+            assert!(!approvals.resolve(1, true));
+            let events = sink.events.lock().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, EventKind::Approval { id: 1, .. }))
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        EventKind::ApprovalResolved {
+                            id: 1,
+                            allow: false
+                        }
+                    ))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
