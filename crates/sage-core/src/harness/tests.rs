@@ -1322,10 +1322,10 @@ async fn a_session_is_renamed_and_deleted_unless_it_runs_or_another_process_has_
     );
 
     // Not while it runs; once it does not, it goes with everything it stored, and the folder stays.
-    h.live(&id).unwrap().set_status(SessionStatus::Running);
+    h.live(&id).unwrap().meta.lock().unwrap().status = SessionStatus::Running;
     assert!(h.delete(&id).await.unwrap_err().contains("stop it first"));
     assert!(h.is_live(&id) && session_dir(&h, &id).is_dir());
-    h.live(&id).unwrap().set_status(SessionStatus::Idle);
+    h.live(&id).unwrap().meta.lock().unwrap().status = SessionStatus::Idle;
     h.delete(&id).await.unwrap();
     assert!(
         !h.is_live(&id)
