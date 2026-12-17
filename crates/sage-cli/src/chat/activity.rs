@@ -229,7 +229,7 @@ pub(super) fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
 pub(super) fn print_reply(events: &[Event], width: usize, p: &Paint) {
     eprintln!(
         "{}",
-        reply_block(events, width, p, false, false, false, 0, &mut 0)
+        reply_block(events, width, p, false, false, false, (0, &mut 0))
     );
 }
 
@@ -240,9 +240,9 @@ pub(super) fn reply_block(
     live: bool,
     open: bool,
     verbose: bool,
-    detail_room: usize,
-    page: &mut usize,
+    pager: (usize, &mut usize),
 ) -> String {
+    let (detail_room, page) = pager;
     let room = width.saturating_sub(4).max(1);
     let mut lines = vec![format!("  {}", header(events, room, p, live, open))];
     if open && detail_room >= 2 {
@@ -587,7 +587,7 @@ mod tests {
             note("漢字 👩‍💻 e\u{301} turned off"),
             note("this second note fills the preview"),
         ];
-        let open = reply_block(&events, 24, &p, true, true, false, 2, &mut 0);
+        let open = reply_block(&events, 24, &p, true, true, false, (2, &mut 0));
         let plain_rows: Vec<_> = open.lines().map(markdown::clean).collect();
         assert!(plain_rows[0].contains("2 notices"));
         assert!(plain_rows[1].starts_with("  ╭") && plain_rows[1].ends_with('╮'));
@@ -596,7 +596,7 @@ mod tests {
         assert!(plain_rows[4].starts_with("  ╰") && plain_rows[4].ends_with('╯'));
         assert!(plain_rows[1..5].iter().all(|row| row.width() == 23));
         assert!(open.contains("\x1b[2m╭"));
-        let closed = reply_block(&events, 24, &p, true, false, false, 2, &mut 0);
+        let closed = reply_block(&events, 24, &p, true, false, false, (2, &mut 0));
         assert!(closed.contains("2 notices") && !closed.contains('╭'));
     }
 

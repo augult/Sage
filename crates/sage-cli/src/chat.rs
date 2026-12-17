@@ -540,8 +540,7 @@ impl LiveReply {
                     true,
                     self.open,
                     self.verbose,
-                    detail_room,
-                    &mut self.page,
+                    (detail_room, &mut self.page),
                 );
                 separator = "\r\n\r\n";
             } else {
@@ -579,8 +578,7 @@ impl LiveReply {
             false,
             false,
             self.verbose,
-            0,
-            &mut 0,
+            (0, &mut 0),
         )
     }
 }
