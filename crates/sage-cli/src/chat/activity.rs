@@ -672,7 +672,7 @@ mod tests {
         assert!(plain_rows[3].contains("PgUp"));
         assert!(plain_rows[4].starts_with("  ╰") && plain_rows[4].ends_with('╯'));
         assert!(plain_rows[1..5].iter().all(|row| row.width() == 23));
-        assert!(open.contains("\x1b[2m╭"));
+        assert!(open.contains(&format!("\x1b[38;5;{ACCENT}m╭")));
         let closed = reply_block(&events, 24, &p, &body, true, None);
         assert!(closed.contains("2 notices") && !closed.contains('╭'));
     }
