@@ -242,12 +242,19 @@
 }
 
 /* What `/` at the start of a chat bar's box lists: each command by its name, with what it is for.
-   It opens upwards from the bar, and the arrow keys walk it while the focus stays in the box. */
+   It prefers to open upwards, but stays inside the sheet. The arrow keys walk it while the
+   focus stays in the box. */
 .slash-menu {
   top: auto;
   bottom: calc(100% + 6px);
   min-width: 0;
   max-width: min(100%, 560px);
+  max-height: min(336px, var(--slash-room, 336px));
+}
+
+.slash-menu.opens-down {
+  top: calc(100% + 6px);
+  bottom: auto;
 }
 
 .slash-menu .menu-item {

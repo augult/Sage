@@ -268,7 +268,10 @@ fn answer_width(columns: usize) -> usize {
 
 pub(super) fn print_reply(events: &[Event], width: usize, p: &Paint) {
     let body = answer(events, answer_width(width), p);
-    eprintln!("{}", reply_block(events, width, p, &body, false, None));
+    eprintln!(
+        "{}",
+        reply_block(events, width, p, &body, false, None, false)
+    );
 }
 
 pub(super) fn reply_block(
@@ -278,16 +281,36 @@ pub(super) fn reply_block(
     body: &[String],
     live: bool,
     pager: Option<PageView<'_>>,
+    recent_question: bool,
 ) -> String {
     let room = width.saturating_sub(4).max(1);
     let mut lines = vec![format!(
         "  {}",
         header(events, room, p, live, pager.is_some())
     )];
-    if let Some(pager) = pager.filter(|pager| pager.room >= 2) {
-        lines.extend(boxed_page(events, width, p, pager));
+    if let Some(pager) = pager {
+        if pager.room >= 2 {
+            let width = if recent_question {
+                width.min(48)
+            } else {
+                width
+            };
+            lines.extend(boxed_page(events, width, p, pager));
+        } else if recent_question && pager.room == 1 && width >= 24 {
+            let inner = width.min(48).saturating_sub(7);
+            let line = compact_page(events, inner, p, pager);
+            lines.extend(
+                rounded_box(vec![(markdown::clean(&line), line)], inner, p)
+                    .into_iter()
+                    .map(|row| format!("  {row}")),
+            );
+        } else {
+            lines.push(format!("  {}", compact_page(events, room, p, pager)));
+        }
     }
-    lines.push(String::new());
+    if !recent_question || lines.len() == 1 {
+        lines.push(String::new());
+    }
     lines.extend(body.iter().map(|line| format!("  {line}")));
     lines.join("\n")
 }
@@ -343,30 +366,12 @@ fn boxed_page(
 
 /// A normal-screen disclosure for a reply whose answer has already left the
 /// live viewport. Never replay any answer or replace the user's draft.
-pub(super) fn preview(
-    events: &[Event],
-    width: usize,
-    p: &Paint,
-    pager: PageView<'_>,
-    shrunk: bool,
-) -> String {
+pub(super) fn preview(events: &[Event], width: usize, p: &Paint, pager: PageView<'_>) -> String {
     let width = width.saturating_sub(1);
     if width < 22 || pager.room < 2 {
-        let log = pager.cache.get(events, width.max(1), p, pager.verbose);
-        let page = pager.index;
-        if log.is_empty() {
-            return p.dim(markdown::clip("Activity · no details", width));
-        }
-        *page = (*page).min(log.len() - 1);
-        let item = markdown::clean(&log[*page]);
-        let line = format!("Activity {}/{} · {}", *page + 1, log.len(), item.trim());
-        return p.dim(markdown::clip(&line, width));
+        return compact_page(events, width, p, pager);
     }
-    let heading = if shrunk {
-        "  ▾ Latest Activity · /reply to reread"
-    } else {
-        "  ▾ Latest Activity"
-    };
+    let heading = "  ▾ Latest Activity";
     let hint = format!("{heading}  Ctrl+O to close");
     let title = if hint.width() <= width {
         &hint
@@ -376,6 +381,18 @@ pub(super) fn preview(
     let mut lines = vec![p.dim(markdown::clip(title, width))];
     lines.extend(boxed_page(events, width + 1, p, pager));
     lines.join("\n")
+}
+
+fn compact_page(events: &[Event], width: usize, p: &Paint, pager: PageView<'_>) -> String {
+    let log = pager.cache.get(events, width.max(1), p, pager.verbose);
+    let page = pager.index;
+    if log.is_empty() {
+        return p.dim(markdown::clip("Activity · no details", width));
+    }
+    *page = (*page).min(log.len() - 1);
+    let item = markdown::clean(&log[*page]);
+    let line = format!("Activity {}/{} · {}", *page + 1, log.len(), item.trim());
+    p.dim(markdown::clip(&line, width))
 }
 
 /// Legacy history command; the current reply does not need a command.
@@ -664,6 +681,7 @@ mod tests {
                 cache: &mut DetailCache::default(),
                 verbose: false,
             }),
+            false,
         );
         let plain_rows: Vec<_> = open.lines().map(markdown::clean).collect();
         assert!(plain_rows[0].contains("2 notices"));
@@ -673,7 +691,7 @@ mod tests {
         assert!(plain_rows[4].starts_with("  ╰") && plain_rows[4].ends_with('╯'));
         assert!(plain_rows[1..5].iter().all(|row| row.width() == 23));
         assert!(open.contains(&format!("\x1b[38;5;{ACCENT}m╭")));
-        let closed = reply_block(&events, 24, &p, &body, true, None);
+        let closed = reply_block(&events, 24, &p, &body, true, None, false);
         assert!(closed.contains("2 notices") && !closed.contains('╭'));
     }
 
@@ -697,7 +715,6 @@ mod tests {
                     cache: &mut cache,
                     verbose: false,
                 },
-                false,
             );
             let mut same_page = requested;
             let fresh = preview(
@@ -710,7 +727,6 @@ mod tests {
                     cache: &mut DetailCache::default(),
                     verbose: false,
                 },
-                false,
             );
             assert_eq!(block, fresh);
             assert_eq!(page, requested);
@@ -739,7 +755,6 @@ mod tests {
                     cache: &mut cache,
                     verbose: false,
                 },
-                true
             )
             .contains("activity item 7")
         );
@@ -753,7 +768,6 @@ mod tests {
                 cache: &mut cache,
                 verbose: false,
             },
-            true,
         );
         let fresh = preview(
             &events,
@@ -765,7 +779,6 @@ mod tests {
                 cache: &mut DetailCache::default(),
                 verbose: false,
             },
-            true,
         );
         assert_eq!(narrow, fresh);
         assert_eq!(page, 3);

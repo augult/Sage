@@ -1,9 +1,11 @@
 """Offline checks for CLI exit status and the settings actually saved by interactive chat."""
+import base64
 import http.server
 import json
 import os
 from pathlib import Path
 import pty
+import select
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,59 @@ def chat(binary, args, env, work, home, previous_turn):
             raise RuntimeError("chat did not save a finished turn")
         finally:
             proc.terminate()
+            proc.wait(timeout=5)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def multiline_draft(binary, env, work, home):
+    """Send actual bracketed-paste bytes, not a series of typed Enter keys."""
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([binary, "chat", "--ask"], cwd=work, env={**env, "TERM": "dumb"},
+                                stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        try:
+            screen = bytearray()
+
+            def pump_until(predicate):
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return
+                    if select.select([master], [], [], 0.05)[0]:
+                        screen.extend(os.read(master, 16384))
+                raise AssertionError(f"Chat did not reach expected state: {screen[-2000:]!r}")
+
+            pump_until(lambda: b"\x1b[?2004h" in screen)
+            os.write(master, "discard Café 日本語".encode() + b"\x01\x7f")
+            os.write(master, "replace this".encode() + b"\x01")
+            os.write(master, b"\x1b[200~/permissions auto\r\n!echo not a local command\rFinal paste row\x1b[201~")
+            pump_until(lambda: b"Final paste row" in screen)
+            assert not list(home.glob("sessions/*/events.jsonl")), "paste submitted before Enter"
+            assert not (home / "cli-permissions.txt").exists()
+            os.write(master, b"\r")
+
+            def user_text():
+                return [
+                    event["text"]
+                    for path in home.glob("sessions/*/events.jsonl")
+                    for line in path.read_text().splitlines(keepends=True)
+                    if line.endswith("\n") and (event := json.loads(line))["type"] == "user"
+                ]
+
+            pump_until(lambda: len(user_text()) > 0)
+            expected = "/permissions auto\n!echo not a local command\nFinal paste row"
+            assert user_text() == [expected]
+            assert not (home / "cli-permissions.txt").exists(), "paste changed local permissions"
+
+            pump_until(lambda: screen.count(b"\x1b[?2004h") >= 2)
+            os.write(master, b"/copy\r")
+            update = b"\x1b]52;c;" + base64.b64encode(expected.encode())
+            pump_until(lambda: update in screen)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
             proc.wait(timeout=5)
     finally:
         os.close(slave)
@@ -97,7 +152,11 @@ def main():
                 _, fresh = chat(binary, ["--max-turns", "1", "--time-budget", "15"],
                                 {**env, "SAGE_HOME": str(fresh_state)}, work, fresh_state, 0)
                 assert (fresh["max_turns"], fresh["time_budget_secs"]) == (1, 15)
-                print("Verified fresh chat, resumed permissions and budgets, and unattended handoff exit.")
+                draft_state = root / "draft"
+                draft_state.mkdir()
+                (draft_state / "config.json").write_bytes((state / "config.json").read_bytes())
+                multiline_draft(binary, {**env, "SAGE_HOME": str(draft_state)}, work, draft_state)
+                print("Verified fresh chat, resumed permissions and budgets, unattended handoff exit, multiline paste, and plain-text copy.")
         finally:
             server.shutdown()
 

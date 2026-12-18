@@ -206,6 +206,8 @@ export function renderSessionList(list, sessions, currentId, home, acts) {
             {
               type: 'button',
               dataset: { session: meta.id },
+              'data-tooltip': titleOf(meta),
+              'data-tooltip-overflow': '',
               'aria-current': meta.id === currentId ? 'page' : null,
               onclick: () => acts.open(meta.id),
               oncontextmenu: (event) => menuAt(event, meta),

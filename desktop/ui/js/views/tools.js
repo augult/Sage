@@ -2,7 +2,7 @@
 // its output. The output is the engine's own text, or where it has a shape, that shape: an edit as
 // a before and after, a web search as its sources.
 //
-// ctx: { expanded: Map, openOutput(handle) }
+// ctx: { expanded: Map, openOutput(handle), onFoldOpened?(fold) }
 
 import { toolKind } from '../activity.js';
 import { copyButton, h, icon } from '../dom.js';
@@ -45,6 +45,7 @@ export function fold(ctx, key, toggle, content, onToggle) {
     const open = toggle.getAttribute('aria-expanded') !== 'true';
     ctx.expanded.set(key, open);
     show(open);
+    if (open) ctx.onFoldOpened?.(wrap);
   });
   show(ctx.expanded.get(key) === true);
   return wrap;

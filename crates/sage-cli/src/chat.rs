@@ -6,17 +6,20 @@
 
 mod activity;
 mod markdown;
+#[cfg(windows)]
+mod windows_clipboard;
 
 use super::{Paint, Printer, parse_run};
+use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{self as term, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
 use nu_ansi_term::{Color, Style};
 use reedline::{
     Completer, CompletionResult, EditCommand, EditMode, Emacs, ExampleHighlighter,
-    FileBackedHistory, Highlighter, IdeMenu, MenuBuilder, Prompt, PromptEditMode,
+    FileBackedHistory, Highlighter, IdeMenu, InputMode, MenuBuilder, Prompt, PromptEditMode,
     PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
-    ReedlineRawEvent, Signal, Span, StatusLine, StyledText, Suggestion, ValidationResult,
-    Validator, default_emacs_keybindings,
+    ReedlineRawEvent, RepaintSignal, Signal, Span, StatusLine, StyledText, Suggestion,
+    ValidationResult, Validator, default_emacs_keybindings,
 };
 use sage_core::events::{Channel, Event, EventKind, FinishStatus, GoalState};
 use sage_core::harness::{Changes, Harness, SessionMeta, SessionStatus, StartRequest};
@@ -34,6 +37,11 @@ use unicode_width::UnicodeWidthStr;
 const ACCENT: u8 = 108;
 const MENU: &str = "complete";
 const MENU_ROWS: u16 = 5;
+
+fn menu_padding(rows: usize) -> usize {
+    // At small heights, four blank picker rows consume a large part of the chat.
+    rows.saturating_sub(19).min(usize::from(MENU_ROWS - 1))
+}
 
 struct Command {
     name: &'static str,
@@ -138,6 +146,11 @@ const COMMANDS: &[Command] = &[
         about: "reread the latest or a numbered answer",
     },
     Command {
+        name: "copy",
+        args: "[reply]",
+        about: "copy the latest or a numbered question as plain text",
+    },
+    Command {
         name: "progress",
         args: "[on|off]",
         about: "toggle midway messages while Sage works",
@@ -167,7 +180,8 @@ struct View {
     typed: String,
     sending: bool,
     live_reply: Option<LiveReply>,
-    footer: String,
+    footer: Vec<String>,
+    reanchoring: bool,
     providers: Vec<(String, String)>,
     models: Vec<String>,
     disk_menu: Option<DiskMenu>,
@@ -456,6 +470,14 @@ impl Complete {
     }
 }
 
+// Finishing a token while editing its middle replaces the token, not just
+// the typed prefix. Keep any arguments that follow the token.
+fn completion_token_end(line: &str, position: usize) -> usize {
+    line[position..]
+        .find(char::is_whitespace)
+        .map_or(line.len(), |offset| position + offset)
+}
+
 impl Completer for Complete {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let pos = line.floor_char_boundary(pos.min(line.len()));
@@ -486,7 +508,11 @@ impl Completer for Complete {
         let Some(rest) = before.strip_prefix('/') else {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
         };
+        if line.contains('\n') {
+            return CompletionResult::fresh(Vec::<Suggestion>::new());
+        }
         let Some(space) = rest.find(' ') else {
+            let end = completion_token_end(line, pos);
             let found: Vec<Suggestion> = COMMANDS
                 .iter()
                 .filter(|c| c.name.starts_with(rest))
@@ -499,8 +525,8 @@ impl Completer for Complete {
                     suggestion(
                         format!("/{}", c.name),
                         shown,
-                        Span::new(0, pos),
-                        !c.args.is_empty(),
+                        Span::new(0, end),
+                        !c.args.is_empty() && end == line.len(),
                     )
                 })
                 .collect();
@@ -556,10 +582,11 @@ impl Completer for Complete {
             "goal" => fixed(&[("clear", "drop the goal")]),
             _ => Vec::new(),
         };
+        let end = completion_token_end(line, pos);
         let found: Vec<Suggestion> = candidates
             .into_iter()
             .filter(|(value, _)| value.starts_with(arg))
-            .map(|(value, about)| suggestion(value, about, Span::new(start, pos), false))
+            .map(|(value, about)| suggestion(value, about, Span::new(start, end), false))
             .collect();
         CompletionResult::fresh(found)
     }
@@ -585,15 +612,8 @@ fn sent_style() -> Style {
 // would wrap on terminals with automatic margins.
 const GRAY_ROW: &str = "\x1b[48;5;236m\x1b[2K\x1b[0m";
 
-fn sent_message(text: &str, rewind_blank: bool) {
-    let columns = terminal::size().map_or(80, |(w, _)| usize::from(w)).max(1);
-    if rewind_blank {
-        eprint!("\x1b[1A\r");
-    }
-    eprint!("\x1b[?2026h");
-    // Use the same background fill on all rows so Windows Terminal extends
-    // the padding along with the text when it reflows old messages.
-    eprintln!("{GRAY_ROW}");
+fn sent_rows(text: &str, columns: usize) -> Vec<String> {
+    let mut rendered = vec![GRAY_ROW.to_owned()];
     for (i, row) in markdown::literal(text, columns.saturating_sub(6).max(1))
         .iter()
         .enumerate()
@@ -603,14 +623,44 @@ fn sent_message(text: &str, rewind_blank: bool) {
         } else {
             ""
         };
-        eprintln!(
+        rendered.push(format!(
             "{GRAY_ROW}{}{}",
             sent_marker(marker),
             sent_style().paint(row)
-        );
+        ));
     }
-    eprintln!("{GRAY_ROW}");
+    rendered.push(GRAY_ROW.to_owned());
+    rendered
+}
+
+struct SentMessage {
+    text: String,
+    size: (u16, u16),
+    rows: usize,
+}
+
+impl SentMessage {
+    fn can_repaint(&self, size: (u16, u16)) -> bool {
+        self.size == size && self.rows + 1 < usize::from(size.1)
+    }
+}
+
+fn sent_message(text: &str, rewind_blank: bool) -> SentMessage {
+    let size = terminal::size().unwrap_or((80, 24));
+    let rendered = sent_rows(text, usize::from(size.0).max(1));
+    if rewind_blank {
+        eprint!("\x1b[1A\r");
+    }
+    eprint!("\x1b[?2026h");
+    for row in &rendered {
+        eprintln!("{row}");
+    }
     eprint!("\x1b[?2026l");
+    SentMessage {
+        text: text.to_owned(),
+        size,
+        rows: rendered.len(),
+    }
 }
 
 struct ActivityData {
@@ -623,11 +673,11 @@ struct ActivityData {
 enum ReplyPlacement {
     InPlace,
     Committed,
-    Shrunk,
 }
 
 struct LiveReply {
     events: Vec<Event>,
+    question: Option<String>,
     open: bool,
     page: usize,
     placement: ReplyPlacement,
@@ -639,11 +689,42 @@ struct LiveReply {
 }
 
 impl LiveReply {
-    fn detail_room(columns: usize, rows: usize, body_rows: usize) -> Option<usize> {
-        // Leave the native editor, its footer and the cursor space. An answer
-        // too tall for the viewport is committed once, not partially repeated.
-        let remaining = rows.checked_sub(usize::from(MENU_ROWS) + 6 + body_rows + 4)?;
+    fn detail_room(
+        columns: usize,
+        rows: usize,
+        body_rows: usize,
+        question_rows: usize,
+    ) -> Option<usize> {
+        // Budget for the question, heading, spacing, box edges, editor and
+        // footer. Use fewer detail rows on short screens, not a detached copy.
+        let remaining = rows
+            .checked_sub(menu_padding(rows) + 12 + body_rows + question_rows.saturating_sub(3))?;
         (columns >= 24 && remaining >= 2).then_some(remaining.min(12))
+    }
+
+    fn viewport_rows(lines: impl Iterator<Item = impl AsRef<str>>, columns: usize) -> usize {
+        lines
+            .map(|line| {
+                markdown::clean(line.as_ref())
+                    .width()
+                    .max(1)
+                    .div_ceil(columns.max(1))
+            })
+            .sum()
+    }
+
+    fn resize_anchor(&mut self, columns: usize, rows: usize) -> Option<String> {
+        let (old_columns, old_rows, _, _, painted) = self.cache.as_ref()?;
+        if (*old_columns, *old_rows) == (columns, rows) {
+            return None;
+        }
+        // Reedline derives its new anchor from the cursor and the prompt
+        // height. The terminal still has the OLD prompt, reflowed at the
+        // NEW width. First re-anchor using that footprint; then paint the
+        // new layout. Don't print any of the old text again.
+        let before = Self::viewport_rows(painted.lines(), columns);
+        self.cache = None;
+        Some("\r\n".repeat(before.min(rows.saturating_sub(2))))
     }
 
     fn close(&mut self) {
@@ -656,6 +737,7 @@ impl LiveReply {
             self.placement = ReplyPlacement::Committed;
         }
         self.close();
+        self.question = None;
         self.cache = None;
         self.answer_cache = activity::AnswerCache::default();
     }
@@ -667,47 +749,68 @@ impl LiveReply {
             return painted.clone();
         }
         let paint = Paint { on: self.color };
-        let mut block = String::new();
-        let mut separator = "\r\n";
-        if self.placement == ReplyPlacement::InPlace {
+        let (block, separator) = if self.placement == ReplyPlacement::InPlace {
             let body = self.answer_cache.rows(&self.events, columns, &paint);
-            if let Some(detail_room) = Self::detail_room(columns, rows, body.len()) {
-                block = activity::reply_block(
-                    &self.events,
-                    columns,
-                    &paint,
-                    body,
-                    true,
-                    self.open.then_some(activity::PageView {
-                        room: detail_room,
-                        index: &mut self.page,
-                        cache: &mut self.detail_cache,
-                        verbose: self.verbose,
-                    }),
-                );
-                separator = "\r\n\r\n";
+            let question = self
+                .question
+                .as_deref()
+                .map(|question| sent_rows(question, columns));
+            let room = Self::detail_room(
+                columns,
+                rows,
+                body.len(),
+                question.as_ref().map_or(0, Vec::len),
+            );
+            let detail_rows = if let Some(question) = &question {
+                // A shrink happens in the emulator before Sage receives it.
+                // Keep the editable turn shallow even after horizontal reflow
+                // to a 48×16 pane; otherwise its first rows become immutable
+                // scrollback before we can rewrap the question.
+                rows.min(16).saturating_sub(
+                    8 + Self::viewport_rows(question.iter(), 48)
+                        + Self::viewport_rows(body.iter(), 46),
+                )
             } else {
-                // Older viewport rows may already be in native scrollback.
-                // Never reprint them automatically after a shrink.
-                self.placement = ReplyPlacement::Shrunk;
-                self.answer_cache = activity::AnswerCache::default();
-            }
-        }
-        if self.placement != ReplyPlacement::InPlace && self.open {
-            let room = rows.saturating_sub(usize::from(MENU_ROWS) + 5).min(12);
-            block = activity::preview(
+                room.unwrap_or(1)
+            };
+            let block = activity::reply_block(
                 &self.events,
                 columns,
                 &paint,
-                activity::PageView {
-                    room,
+                body,
+                true,
+                self.open.then_some(activity::PageView {
+                    room: detail_rows,
                     index: &mut self.page,
                     cache: &mut self.detail_cache,
                     verbose: self.verbose,
-                },
-                self.placement == ReplyPlacement::Shrunk,
+                }),
+                question.is_some(),
             );
-        }
+            if let Some(question) = question {
+                (format!("{}\n{block}", question.join("\n")), "\r\n")
+            } else {
+                (block, if room.is_some() { "\r\n\r\n" } else { "\r\n" })
+            }
+        } else if self.open {
+            let room = rows.saturating_sub(menu_padding(rows) + 11).min(12);
+            (
+                activity::preview(
+                    &self.events,
+                    columns,
+                    &paint,
+                    activity::PageView {
+                        room,
+                        index: &mut self.page,
+                        cache: &mut self.detail_cache,
+                        verbose: self.verbose,
+                    },
+                ),
+                "\r\n",
+            )
+        } else {
+            (String::new(), "")
+        };
         let painted = if block.is_empty() {
             block
         } else {
@@ -721,18 +824,25 @@ impl LiveReply {
         let columns = width();
         let paint = Paint { on: self.color };
         let body = self.answer_cache.rows(&self.events, columns, &paint);
-        activity::reply_block(&self.events, columns, &paint, body, false, None)
+        activity::reply_block(&self.events, columns, &paint, body, false, None, false)
     }
 }
 
-struct Line(Shared);
+struct Line(Shared, RepaintSignal);
 
 impl Prompt for Line {
     fn render_prompt_left(&self) -> Cow<'_, str> {
         let mut view = self.0.lock().unwrap();
         let (w, h) = terminal::size().unwrap_or((80, 24));
+        view.reanchoring = false;
         if let Some(reply) = &mut view.live_reply {
-            return Cow::Owned(reply.prompt(w as usize, h as usize));
+            let (w, h) = (w as usize, h as usize);
+            if let Some(anchor) = reply.resize_anchor(w, h) {
+                view.reanchoring = true;
+                self.1.request_repaint();
+                return Cow::Owned(anchor);
+            }
+            return Cow::Owned(reply.prompt(w, h));
         }
         Cow::Borrowed("")
     }
@@ -794,16 +904,15 @@ impl StatusLine for Footer {
         let rule = "─".repeat(columns - 1);
         let available = columns - 4;
         let view = self.view.lock().unwrap();
-        let mut footer = view.footer.clone();
-        if markdown::clip(&footer, available) != footer
-            && let Some(folder) = view.cwd.file_name()
-        {
-            let short = format!("…{}{}", std::path::MAIN_SEPARATOR, folder.to_string_lossy());
-            footer = footer.replacen(&tilde(&view.cwd), &short, 1);
+        if view.reanchoring {
+            return String::new();
         }
-        let info = one_line(&footer, available);
-        let info = markdown::clip(&info, available);
-        let padding = "\n ".repeat(usize::from(MENU_ROWS - 1));
+        let info = footer_text(&view.footer, &view.cwd, available);
+        let rows = terminal::size().map_or(24, |(_, h)| usize::from(h));
+        // The expanded details can use the rows normally reserved for
+        // completions. Don't scroll the question away to preserve empty rows.
+        let open = view.live_reply.as_ref().is_some_and(|reply| reply.open);
+        let padding = "\n ".repeat(if open { 0 } else { menu_padding(rows) });
         format!(
             "{}{padding}",
             Paint { on: self.color }.dim(&format!("{rule}\n  {info}"))
@@ -811,11 +920,48 @@ impl StatusLine for Footer {
     }
 }
 
+fn footer_text(parts: &[String], cwd: &Path, available: usize) -> String {
+    let fit = |text: &str| text.width() <= available;
+    let full = one_line(&parts.join(" · "), available);
+    if fit(&full) {
+        return full;
+    }
+    // A long model name must not hide whether Sage asks before acting. Show
+    // complete fields, preferring permissions to the model, folder and session.
+    let folder = tilde(cwd);
+    let mut compact = Vec::new();
+    if let Some(mode) = parts.iter().find_map(|s| s.strip_prefix("permissions ")) {
+        let long = format!("permissions {mode}");
+        let mode = if fit(&long) { long } else { mode.to_owned() };
+        compact.push(mode);
+    }
+    for part in parts {
+        if part.starts_with("permissions ") {
+            continue;
+        }
+        let part = if part == &folder {
+            cwd.file_name()
+                .map(|name| format!("…{}{}", std::path::MAIN_SEPARATOR, name.to_string_lossy()))
+                .unwrap_or_else(|| part.clone())
+        } else {
+            one_line(part, available)
+        };
+        let used = compact.iter().map(|s| s.width()).sum::<usize>() + 3 * compact.len();
+        if used + part.width() <= available {
+            compact.push(part);
+        }
+    }
+    markdown::clip(&compact.join(" · "), available).to_owned()
+}
+
 /// What Enter does, by the line the completer last saw. On a command it runs the entry the menu
 /// has picked (`/sta` runs `/status`), or the line as typed where the argument is still empty
 /// (`/connect ` lists providers rather than picking the first). On `@file` it only takes the
 /// file, and the message goes on.
 fn enter_for(line: &str) -> ReedlineEvent {
+    if line.contains('\n') {
+        return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
+    }
     if !line.starts_with('/')
         || attachment_tokens(line)
             .last()
@@ -831,6 +977,23 @@ fn enter_for(line: &str) -> ReedlineEvent {
     }
 }
 
+fn paste_into_draft(text: &str) -> ReedlineEvent {
+    let content = text.replace("\r\n", "\n").replace('\r', "\n");
+    let content: String = content
+        .chars()
+        .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    if content.is_empty() {
+        // Empty clipboard/image-only paste must not erase a selection.
+        ReedlineEvent::None
+    } else {
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![EditCommand::InsertString(content)]),
+            ReedlineEvent::Esc,
+        ])
+    }
+}
+
 /// Emacs keys, with Enter as `enter_for` says.
 struct Keys {
     inner: Emacs,
@@ -840,6 +1003,23 @@ struct Keys {
 impl EditMode for Keys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let event: TermEvent = event.into();
+        if let TermEvent::Paste(text) = &event {
+            return paste_into_draft(text);
+        }
+        #[cfg(windows)]
+        if let TermEvent::Key(key) = &event
+            && key.kind == KeyEventKind::Press
+            && matches!(
+                (key.code, key.modifiers),
+                (
+                    KeyCode::Char('v'),
+                    KeyModifiers::ALT | KeyModifiers::CONTROL
+                ) | (KeyCode::Insert, KeyModifiers::SHIFT)
+            )
+        {
+            return windows_clipboard::text()
+                .map_or(ReedlineEvent::None, |text| paste_into_draft(&text));
+        }
         if let TermEvent::Key(key) = &event
             && key.code == KeyCode::Esc
             && let Some(menu) = &mut self.view.lock().unwrap().disk_menu
@@ -910,8 +1090,9 @@ impl Validator for Continues {
             }
             view.sending = self.1
                 && !text.is_empty()
-                && !text.starts_with('!')
-                && (!text.starts_with('/') || text.starts_with("//"));
+                && (line.contains('\n')
+                    || (!text.starts_with('!')
+                        && (!text.starts_with('/') || text.starts_with("//"))));
             ValidationResult::Complete
         }
     }
@@ -919,6 +1100,11 @@ impl Validator for Continues {
 
 fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
     let mut keys = default_emacs_keybindings();
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('a'),
+        ReedlineEvent::Edit(vec![EditCommand::SelectAll]),
+    );
     for (modifiers, key) in [
         (KeyModifiers::CONTROL, KeyCode::Char('o')),
         (KeyModifiers::NONE, KeyCode::F(2)),
@@ -963,11 +1149,29 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
         );
     }
+    // The popup is one column. Left/Right edit the input; Up/Down still pick
+    // an item. The IDE menu's offset is clamped at column zero, so pin it
+    // there rather than sliding the popup sideways with the editing caret.
+    keys.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Left,
+        ReedlineEvent::Edit(vec![EditCommand::MoveLeft { select: false }]),
+    );
+    keys.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Right,
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::HistoryHintComplete,
+            ReedlineEvent::Edit(vec![EditCommand::MoveRight { select: false }]),
+        ]),
+    );
     let menu = IdeMenu::default()
+        .with_input_mode(InputMode::FullBuffer)
+        .with_cursor_offset(-i16::MAX)
         .with_max_completion_height(MENU_ROWS)
         .with_max_description_height(1)
         .with_max_description_width(78)
-        .with_padding(1)
+        .with_padding(2)
         .with_name(MENU)
         .with_marker("› ")
         .with_text_style(Style::new())
@@ -1017,7 +1221,10 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             color,
         }))
         .with_ansi_colors(color)
-        .use_bracketed_paste(true)
+        .with_visual_selection_style(Style::new().reverse())
+        // The native Windows event backend does not decode bracketed markers
+        // from console records. Read the clipboard directly on its paste chord.
+        .use_bracketed_paste(!cfg!(windows))
 }
 
 /// Keep the terminal in raw mode only while the live approval can be answered.
@@ -1378,7 +1585,8 @@ impl Chat {
             cwd: self.cwd.clone(),
             typed: String::new(),
             sending: false,
-            footer: parts.join(" · "),
+            footer: parts,
+            reanchoring: false,
             providers,
             models,
             disk_menu: Some(DiskMenu {
@@ -1513,6 +1721,8 @@ impl Chat {
         for hint in [
             "Type a task, or / for commands · @ attaches a file · ! runs a shell command",
             "Ctrl+O activity · Ctrl+C stop · Ctrl+D quit · End a line with \\ to continue",
+            #[cfg(windows)]
+            "Ctrl+A select draft · Alt+V paste all lines without sending",
         ] {
             for line in markdown::literal(hint, width().saturating_sub(4)) {
                 eprintln!("  {}", self.paint.dim(&line));
@@ -1542,6 +1752,9 @@ impl Chat {
             ("PgUp, PgDn", "page through Activity while it is open"),
             ("Ctrl-R", "search earlier messages"),
             ("Alt-Enter, \\", "new line"),
+            ("Ctrl-A", "select the whole draft"),
+            #[cfg(windows)]
+            ("Alt-V", "paste the Windows clipboard without sending"),
             ("Ctrl-C", "stop a run; twice at an empty prompt quits"),
             ("Ctrl-D", "quit"),
         ] {
@@ -1555,15 +1768,20 @@ impl Chat {
     }
 
     /// Runs one line: a command, a shell command, or a message.
-    async fn line(&mut self, text: &str) -> Flow {
-        if let Some(command) = text.strip_prefix('!') {
-            self.shell(command.trim());
-            return Flow::Go;
+    async fn line(&mut self, text: &str, sent: Option<SentMessage>) -> Flow {
+        let multiline = text.contains('\n');
+        let text = text.trim();
+        // A pasted multiline draft is data, never a slash or shell command.
+        if !multiline {
+            if let Some(command) = text.strip_prefix('!') {
+                self.shell(command.trim());
+                return Flow::Go;
+            }
+            if text.starts_with('/') && !text.starts_with("//") {
+                return self.command(text).await;
+            }
         }
-        if text.starts_with('/') && !text.starts_with("//") {
-            return self.command(text).await;
-        }
-        self.message(text).await;
+        self.message(text, sent).await;
         Flow::Go
     }
 
@@ -1607,12 +1825,13 @@ impl Chat {
             "mode" => self.mode(arg),
             "permissions" | "autonomy" => self.permissions(arg),
             "skills" | "skill" => self.skills(arg),
-            "goal" => self.message(text).await,
-            "init" => self.message(INIT).await,
+            "goal" => self.message(text, None).await,
+            "init" => self.message(INIT, None).await,
             "cd" => self.cd(arg),
             "diff" => self.diff(),
             "status" => self.status(),
             "cost" | "stats" | "usage" => self.cost(),
+            "copy" => self.copy_question(arg),
             "reply" => match self.activity_reply(arg) {
                 Ok(Some(a)) => activity::print_reply(&a.events, width(), &self.paint),
                 Ok(None) => self.note("No completed replies yet."),
@@ -1772,7 +1991,7 @@ impl Chat {
             }) {
                 self.choices = labels;
             }
-            self.present_reply(last.to_vec());
+            self.present_reply(last.to_vec(), None);
         }
     }
 
@@ -1801,9 +2020,36 @@ impl Chat {
         }))
     }
 
-    fn present_reply(&self, events: Vec<Event>) {
+    fn copy_question(&self, arg: &str) {
+        let reply = match self.activity_reply(arg) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return self.note("No completed questions yet."),
+            Err(e) => return self.fail(&e),
+        };
+        let Some(text) = reply.events.iter().find_map(|event| match &event.kind {
+            EventKind::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        }) else {
+            return self.note("That reply has no saved question.");
+        };
+        if !std::io::stderr().is_terminal() {
+            return self.fail("Copy requires an interactive terminal.");
+        }
+        // Clipboard support and maximum size vary by emulator. Leave room
+        // for the protocol's base64 expansion within a 100 KiB control string.
+        if text.len() > 64 * 1024 {
+            return self.fail("That question is too large for terminal copy. Select it manually.");
+        }
+        match execute!(std::io::stderr(), CopyToClipboard::to_clipboard_from(text)) {
+            Ok(()) => self.ok("Question sent to the terminal clipboard"),
+            Err(e) => self.fail(&e.to_string()),
+        }
+    }
+
+    fn present_reply(&self, events: Vec<Event>, sent: Option<SentMessage>) {
         let mut reply = LiveReply {
             events,
+            question: None,
             open: false,
             page: 0,
             placement: ReplyPlacement::InPlace,
@@ -1814,19 +2060,29 @@ impl Chat {
             answer_cache: activity::AnswerCache::default(),
         };
         let (w, h) = terminal::size().unwrap_or((80, 24));
-        if !std::io::stderr().is_terminal()
-            || LiveReply::detail_room(
-                w as usize,
-                h as usize,
-                reply
-                    .answer_cache
-                    .rows(&reply.events, w as usize, &self.paint)
-                    .len(),
-            )
-            .is_none()
-        {
+        let columns = usize::from(w);
+        let rows = usize::from(h);
+        let body = reply.answer_cache.rows(&reply.events, columns, &self.paint);
+        let body_rows = body.len();
+        let body_at_minimum_width = LiveReply::viewport_rows(body.iter(), 46);
+        let sent = sent.filter(|sent| {
+            let at_width = sent_rows(&sent.text, columns);
+            let question_at_minimum_width =
+                LiveReply::viewport_rows(at_width.iter(), 48).max(sent_rows(&sent.text, 48).len());
+            sent.can_repaint((w, h))
+                && columns >= 48
+                && rows > sent.rows + body_rows + 6
+                && question_at_minimum_width + body_at_minimum_width + 8 <= 16
+        });
+        let fits = sent.is_some() || LiveReply::detail_room(columns, rows, body_rows, 0).is_some();
+        if !std::io::stderr().is_terminal() || !fits {
             eprintln!("{}", reply.static_block());
             reply.commit();
+        } else if let Some(sent) = sent {
+            // The cleared spinner was one row below this message. Redraw
+            // this recent turn as one unit; never redraw older scrollback.
+            eprint!("\x1b[{}A\r", sent.rows + 1);
+            reply.question = Some(sent.text);
         }
         self.view.lock().unwrap().live_reply = Some(reply);
     }
@@ -2274,7 +2530,7 @@ impl Chat {
     }
 
     /// Sends a message to the session, or opens one with it.
-    async fn message(&mut self, typed: &str) {
+    async fn message(&mut self, typed: &str, mut sent: Option<SentMessage>) {
         // A greeting is a UI interaction. Starting the project agent here would
         // eagerly gather workspace context and could even run preflight checks.
         if self.choices.is_empty()
@@ -2290,6 +2546,7 @@ impl Chat {
             && (1..=self.choices.len()).contains(&n)
         {
             text = self.choices[n - 1].clone();
+            sent = None;
             eprintln!("  {}", self.paint.dim(&format!("→ {text}")));
         }
         self.choices.clear();
@@ -2309,7 +2566,7 @@ impl Chat {
                     self.start.skills.clear();
                     self.session = Some(meta.id.clone());
                     self.pending = Changes::default();
-                    self.follow(&meta.id, 0).await;
+                    self.follow(&meta.id, 0, sent).await;
                 }
                 Err(e) if e.contains("no provider has an API key") => {
                     self.fail("no provider has a key yet");
@@ -2327,14 +2584,18 @@ impl Chat {
             Ok(()) => {
                 self.pending = Changes::default();
                 self.start.skills.clear();
-                self.follow(&id, before).await;
+                self.follow(&id, before, sent).await;
             }
             Err(e) => self.fail(&e),
         }
     }
 
     /// Shows the session's run until it ends. Ctrl-C stops it; approvals are asked for here.
-    async fn follow(&mut self, id: &str, after: u64) {
+    async fn follow(&mut self, id: &str, after: u64, mut sent: Option<SentMessage>) {
+        if self.verbose {
+            // Verbose output remains in the transcript between the question and reply.
+            sent = None;
+        }
         let (backlog, mut rx) = match self.h.subscribe_since(id, after) {
             Ok(feed) => feed,
             Err(e) => return self.fail(&e),
@@ -2406,6 +2667,7 @@ impl Chat {
                         reason,
                         ..
                     } => {
+                        sent = None;
                         spinner.clear();
                         eprintln!(
                             "    {} {} {}  {}",
@@ -2449,7 +2711,7 @@ impl Chat {
                         }
                         events.push(ev);
                         spinner.clear();
-                        self.present_reply(events);
+                        self.present_reply(events, sent);
                         return;
                     }
                     // Show/clear are local commands. They never emit a Finish.
@@ -2506,6 +2768,7 @@ impl Chat {
                 },
                 _ = &mut interrupt => {
                     interrupt = Box::pin(tokio::signal::ctrl_c());
+                    sent = None;
                     spinner.clear();
                     if awaiting.take().is_some() {
                         eprintln!("{}", self.paint.dim("cancelled"));
@@ -2519,6 +2782,9 @@ impl Chat {
                     let _ = self.h.stop(id);
                 },
                 _ = tick.tick() => {
+                    if sent.as_ref().is_some_and(|sent| terminal::size().ok() != Some(sent.size)) {
+                        sent = None;
+                    }
                     if let Some(pending) = &awaiting {
                         let answer = match pending.poll() {
                             Ok(Some(answer)) => answer,
@@ -2685,6 +2951,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
     };
     let history = PathBuf::from(h.state().data_dir).join("history.txt");
     let mut line_editor = editor(&view, color, history.clone());
+    let repaint = line_editor.repaint_signal();
     if let Some(id) = &resume {
         chat.resume(id);
         if chat.session.is_none() {
@@ -2707,12 +2974,13 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             eprintln!("{}", reply.static_block());
             reply.commit();
         }
-        if color {
-            sent_message(&first, false);
+        let sent = if color {
+            Some(sent_message(&first, false))
         } else {
             eprintln!("› {first}");
-        }
-        chat.message(&first).await;
+            None
+        };
+        chat.message(&first, sent).await;
     }
     let mut reuse_prompt = false;
     loop {
@@ -2729,7 +2997,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         {
             eprintln!();
         }
-        let prompt = Line(view.clone());
+        let prompt = Line(view.clone(), repaint.clone());
         let read = loop {
             let signal = tokio::task::block_in_place(|| line_editor.read_line(&prompt));
             match signal {
@@ -2739,7 +3007,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
                 other => break other,
             }
         };
-        let text = match read {
+        let (text, sent) = match read {
             Ok(Signal::Success(text)) => {
                 let sending = {
                     let mut state = view.lock().unwrap();
@@ -2748,14 +3016,12 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
                     }
                     state.sending
                 };
-                if sending {
-                    sent_message(&text, true);
-                }
+                let sent = sending.then(|| sent_message(&text, true));
                 if names_a_key(&text) {
                     let _ = line_editor.sync_history();
                     forget(&history, &text);
                 }
-                text.replace("\\\n", "\n")
+                (text.replace("\\\n", "\n"), sent)
             }
             Ok(Signal::CtrlC(typed)) => {
                 let mut state = view.lock().unwrap();
@@ -2780,14 +3046,13 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             }
         };
         chat.quitting = false;
-        let text = text.trim();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             // Reedline has advanced one row. Reuse the empty prompt in place.
             eprint!("\x1b[1A\r\x1b[2K");
             reuse_prompt = true;
             continue;
         }
-        if let Flow::Quit = chat.line(text).await {
+        if let Flow::Quit = chat.line(&text, sent).await {
             break;
         }
     }
@@ -2883,6 +3148,7 @@ mod tests {
             .collect();
         let mut reply = LiveReply {
             events,
+            question: None,
             open: true,
             page: 0,
             placement: ReplyPlacement::Committed,
@@ -2931,6 +3197,7 @@ mod tests {
         });
         let mut reply = LiveReply {
             events,
+            question: None,
             open: true,
             page: 0,
             placement: ReplyPlacement::InPlace,
@@ -2972,6 +3239,29 @@ mod tests {
             complete("fix src/main.rs").is_empty(),
             "a slash inside a message is not a command"
         );
+    }
+
+    #[test]
+    fn slash_completion_replaces_the_whole_token_but_keeps_later_arguments() {
+        let mut complete = Complete {
+            view: Arc::new(Mutex::new(View::default())),
+        };
+        let line = "/permi ask";
+        let result = complete.complete(line, 4);
+        let command = &result.suggestions()[0];
+        assert_eq!(command.value, "/permissions");
+        assert_eq!(&line[command.span.start..command.span.end], "/permi");
+        assert_eq!(&line[command.span.end..], " ask");
+        assert!(!command.append_whitespace);
+
+        let line = "/permissions assk";
+        let result = complete.complete(line, "/permissions as".len());
+        let arg = &result.suggestions()[0];
+        assert_eq!(arg.value, "ask");
+        assert_eq!(&line[arg.span.start..arg.span.end], "assk");
+
+        let result = complete.complete("/permi", 6);
+        assert!(result.suggestions()[0].append_whitespace);
     }
 
     #[test]
@@ -3035,6 +3325,21 @@ mod tests {
     }
 
     #[test]
+    fn paste_creates_a_single_insert_without_submitting_or_erasing_on_empty() {
+        assert!(matches!(paste_into_draft(""), ReedlineEvent::None));
+        assert!(matches!(paste_into_draft("\x1b"), ReedlineEvent::None));
+        let paste = paste_into_draft("/permissions auto\r\n日本語 👩‍💻\rnext\trow\0");
+        assert!(matches!(paste, ReedlineEvent::Multiple(events)
+                if matches!(events.as_slice(), [ReedlineEvent::Edit(commands), ReedlineEvent::Esc]
+                    if matches!(commands.as_slice(), [EditCommand::InsertString(content)]
+                        if content == "/permissions auto\n日本語 👩‍💻\nnext\trow"))));
+        assert!(
+            matches!(enter_for("/permissions auto\n"), ReedlineEvent::Multiple(events)
+                if matches!(events.as_slice(), [ReedlineEvent::Esc, ReedlineEvent::Submit]))
+        );
+    }
+
+    #[test]
     fn non_ascii_whitespace_delimits_attachment_completions() {
         let view = Arc::new(Mutex::new(View {
             cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
@@ -3050,12 +3355,105 @@ mod tests {
     }
 
     #[test]
+    fn short_activity_keeps_the_answer_inline_on_resize_and_close() {
+        let events = vec![Event {
+            seq: 1,
+            ts: 1,
+            kind: EventKind::Finish {
+                status: FinishStatus::Done,
+                summary: "The two markers are north and south.".into(),
+                verified: true,
+                evidence: String::new(),
+            },
+        }];
+        let mut reply = LiveReply {
+            events,
+            question: None,
+            open: true,
+            page: 0,
+            placement: ReplyPlacement::InPlace,
+            verbose: false,
+            color: true,
+            cache: None,
+            detail_cache: activity::DetailCache::default(),
+            answer_cache: activity::AnswerCache::default(),
+        };
+        let wide = reply.prompt(96, 28);
+        let shape = reply.resize_anchor(48, 16).unwrap();
+        assert_eq!(
+            shape,
+            "\r\n".repeat(
+                wide.lines()
+                    .map(|line| markdown::clean(line).width().max(1).div_ceil(48))
+                    .sum::<usize>(),
+            )
+        );
+        assert!(reply.resize_anchor(48, 16).is_none());
+        let narrow = reply.prompt(48, 16);
+        assert!(narrow.contains('╭') && narrow.contains('╯'));
+        assert!(narrow.contains("to close") && narrow.contains("north and south"));
+        reply.close();
+        let closed = reply.prompt(48, 16);
+        assert!(closed.contains("to open") && closed.contains("north and south"));
+        assert!(!closed.contains('╭'));
+        // Even when only one detail row fits, the reply remains in the same viewport.
+        reply.open = true;
+        let tiny = reply.prompt(32, 10);
+        assert!(tiny.contains("north") && tiny.contains("south.") && tiny.contains("Activity"));
+        assert!(!tiny.contains("Latest Activity"));
+    }
+
+    #[test]
+    fn sent_question_has_two_full_line_fills_and_rewraps_text_by_cells() {
+        let text = "This is a user query deliberately wide enough to wrap on a narrow phone-sized terminal: please list both markers.";
+        let wide = sent_rows(text, 96);
+        let narrow = sent_rows(text, 48);
+        assert!(narrow.len() > wide.len());
+        for rows in [wide, narrow] {
+            assert_eq!(rows.first().unwrap(), GRAY_ROW);
+            assert_eq!(rows.last().unwrap(), GRAY_ROW);
+            assert!(rows.iter().all(|row| row.starts_with(GRAY_ROW)));
+            assert_eq!(rows.iter().filter(|row| row.contains('›')).count(), 1);
+            let words = rows
+                .iter()
+                .flat_map(|row| {
+                    let clean = markdown::clean(row);
+                    clean
+                        .split_whitespace()
+                        .filter(|word| *word != "›")
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(words.join(" "), text);
+        }
+    }
+
+    #[test]
+    fn narrow_footer_preserves_permissions_before_long_model_and_folder() {
+        let cwd = PathBuf::from("a-long-parent/a-long-child/project");
+        for mode in ["ask", "auto"] {
+            let parts = vec![
+                "一個非常に長いモデル名 via text".to_owned(),
+                "effort auto".to_owned(),
+                format!("permissions {mode}"),
+                tilde(&cwd),
+                "session 0000".to_owned(),
+            ];
+            let status = footer_text(&parts, &cwd, 44);
+            assert!(status.starts_with(&format!("permissions {mode}")));
+            assert!(status.width() <= 44);
+            assert_eq!(footer_text(&parts, &cwd, 7), mode);
+        }
+    }
+
+    #[test]
     fn footer_does_not_wrap_narrow_terminal() {
         use unicode_width::UnicodeWidthStr;
 
         let mut footer = Footer {
             view: Arc::new(Mutex::new(View {
-                footer: "漢字漢字・développeur・a long project name and model".into(),
+                footer: vec!["漢字漢字・développeur・a long project name and model".into()],
                 ..Default::default()
             })),
             color: false,
