@@ -1,21 +1,31 @@
 """Offline checks for CLI exit status and the settings actually saved by interactive chat."""
 import base64
+import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
 import pty
 import select
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
 
 class LocalModel(http.server.BaseHTTPRequestHandler):
+    hold = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
+        if self.hold.is_set():
+            self.entered.set()
+            self.release.wait(timeout=20)
         message = {"role": "assistant", "content": "Which filename should I use?"}
         body = json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}).encode()
         self.send_response(200)
@@ -92,11 +102,68 @@ def multiline_draft(binary, env, work, home):
             assert user_text() == [expected]
             assert not (home / "cli-permissions.txt").exists(), "paste changed local permissions"
 
-            pump_until(lambda: screen.count(b"\x1b[?2004h") >= 2)
+            pump_until(lambda: b"Which filename" in screen)
             os.write(master, b"/copy\r")
             update = b"\x1b]52;c;" + base64.b64encode(expected.encode())
             pump_until(lambda: update in screen)
         finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def live_draft(binary, env, work, home):
+    """The editor remains live, but Enter does not overlap provider turns."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    LocalModel.release.clear()
+    LocalModel.entered.clear()
+    LocalModel.hold.set()
+    try:
+        proc = subprocess.Popen([binary, "chat", "--ask"], cwd=work, env={**env, "TERM": "dumb"},
+                                stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        try:
+            screen = bytearray()
+
+            def pump_until(predicate):
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return
+                    if select.select([master], [], [], 0.05)[0]:
+                        screen.extend(os.read(master, 16384))
+                raise AssertionError(f"Chat did not reach expected state: {screen[-2000:]!r}")
+
+            def events():
+                return [
+                    json.loads(line)
+                    for path in home.glob("sessions/*/events.jsonl")
+                    for line in path.read_text().splitlines(keepends=True)
+                    if line.endswith("\n")
+                ]
+
+            pump_until(lambda: b"\x1b[?2004h" in screen)
+            os.write(master, b"Hold this PTY turn until a follow-up is queued\r")
+            pump_until(lambda: b"Enter queue" in screen and LocalModel.entered.is_set())
+            os.write(master, b"queued PTY follow-up\r")
+            pump_until(lambda: b"1 queued" in screen)
+            os.write(master, b"unsubmitted draft")
+            pump_until(lambda: b"unsubmitted draft" in screen)
+            queued_users = [ev["text"] for ev in events() if ev["type"] == "user"]
+            assert queued_users == ["Hold this PTY turn until a follow-up is queued"], queued_users
+            LocalModel.release.set()
+            pump_until(lambda: sum(ev["type"] == "finish" for ev in events()) == 2)
+            records = events()
+            first, second = [ev for ev in records if ev["type"] == "user"]
+            assert first["text"] == "Hold this PTY turn until a follow-up is queued"
+            assert second["text"] == "queued PTY follow-up"
+            assert second["seq"] > next(ev["seq"] for ev in records if ev["type"] == "finish")
+        finally:
+            LocalModel.release.set()
+            LocalModel.hold.clear()
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=5)
@@ -156,7 +223,11 @@ def main():
                 draft_state.mkdir()
                 (draft_state / "config.json").write_bytes((state / "config.json").read_bytes())
                 multiline_draft(binary, {**env, "SAGE_HOME": str(draft_state)}, work, draft_state)
-                print("Verified fresh chat, resumed permissions and budgets, unattended handoff exit, multiline paste, and plain-text copy.")
+                live_state = root / "live"
+                live_state.mkdir()
+                (live_state / "config.json").write_bytes((state / "config.json").read_bytes())
+                live_draft(binary, {**env, "SAGE_HOME": str(live_state)}, work, live_state)
+                print("Verified fresh and resumed chat, multiline paste, plain-text copy, and non-overlapping queued turns.")
         finally:
             server.shutdown()
 

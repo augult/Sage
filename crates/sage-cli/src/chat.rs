@@ -6,6 +6,7 @@
 
 mod activity;
 mod markdown;
+mod run_editor;
 #[cfg(windows)]
 mod windows_clipboard;
 
@@ -21,16 +22,17 @@ use reedline::{
     ReedlineRawEvent, RepaintSignal, Signal, Span, StatusLine, StyledText, Suggestion,
     ValidationResult, Validator, default_emacs_keybindings,
 };
-use sage_core::events::{Channel, Event, EventKind, FinishStatus, GoalState};
+use run_editor::{Controls, FollowUps, Outcome, Running, Transcript};
+use sage_core::events::{Event, EventKind, FinishStatus};
 use sage_core::harness::{Changes, Harness, SessionMeta, SessionStatus, StartRequest};
 use sage_core::util::one_line;
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+#[cfg(test)]
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 /// Sage green, from the 256-colour palette.
@@ -180,6 +182,9 @@ struct View {
     typed: String,
     sending: bool,
     live_reply: Option<LiveReply>,
+    running: Option<Running>,
+    queued: usize,
+    queue_paused: bool,
     footer: Vec<String>,
     reanchoring: bool,
     providers: Vec<(String, String)>,
@@ -224,12 +229,6 @@ type Shared = Arc<Mutex<View>>;
 enum Flow {
     Go,
     Quit,
-}
-
-enum Answer {
-    Yes,
-    No,
-    Stop,
 }
 
 /// `~` for the home directory, as people write paths.
@@ -828,13 +827,21 @@ impl LiveReply {
     }
 }
 
-struct Line(Shared, RepaintSignal);
+struct Line(Shared, RepaintSignal, bool);
 
 impl Prompt for Line {
     fn render_prompt_left(&self) -> Cow<'_, str> {
         let mut view = self.0.lock().unwrap();
         let (w, h) = terminal::size().unwrap_or((80, 24));
         view.reanchoring = false;
+        let (queued, paused) = (view.queued, view.queue_paused);
+        if let Some(running) = &mut view.running {
+            let paint = Paint { on: self.2 };
+            let (block, anchoring) =
+                running.draw(w.into(), h.into(), queued, paused, &self.1, &paint);
+            view.reanchoring = anchoring;
+            return Cow::Owned(block);
+        }
         if let Some(reply) = &mut view.live_reply {
             let (w, h) = (w as usize, h as usize);
             if let Some(anchor) = reply.resize_anchor(w, h) {
@@ -911,8 +918,15 @@ impl StatusLine for Footer {
         let rows = terminal::size().map_or(24, |(_, h)| usize::from(h));
         // The expanded details can use the rows normally reserved for
         // completions. Don't scroll the question away to preserve empty rows.
-        let open = view.live_reply.as_ref().is_some_and(|reply| reply.open);
+        let open =
+            view.running.is_some() || view.live_reply.as_ref().is_some_and(|reply| reply.open);
         let padding = "\n ".repeat(if open { 0 } else { menu_padding(rows) });
+        let info = if view.running.is_none() && view.queued > 0 {
+            format!("{} queued (paused) · F7 resume", view.queued)
+        } else {
+            info
+        };
+        let info = markdown::clip(&info, available);
         format!(
             "{}{padding}",
             Paint { on: self.color }.dim(&format!("{rule}\n  {info}"))
@@ -1019,6 +1033,24 @@ impl EditMode for Keys {
         {
             return windows_clipboard::text()
                 .map_or(ReedlineEvent::None, |text| paste_into_draft(&text));
+        }
+        if let TermEvent::Key(key) = &event
+            && key.kind == KeyEventKind::Press
+        {
+            let running = self.view.lock().unwrap().running.is_some();
+            let command = match (key.code, key.modifiers, running) {
+                (KeyCode::Enter, KeyModifiers::NONE, true) => Some("run-queue"),
+                (KeyCode::F(3), KeyModifiers::NONE, true) => Some("run-steer"),
+                (KeyCode::F(5), KeyModifiers::NONE, true) => Some("run-allow"),
+                (KeyCode::F(6), KeyModifiers::NONE, true) => Some("run-deny"),
+                (KeyCode::F(7), KeyModifiers::NONE, false) => Some("run-resume-queue"),
+                (KeyCode::Char('c'), KeyModifiers::CONTROL, true) => Some("run-stop"),
+                (KeyCode::Char('d'), KeyModifiers::CONTROL, true) => Some("run-keep"),
+                _ => None,
+            };
+            if let Some(command) = command {
+                return ReedlineEvent::ExecuteHostCommand(command.into());
+            }
         }
         if let TermEvent::Key(key) = &event
             && key.code == KeyCode::Esc
@@ -1227,50 +1259,6 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .use_bracketed_paste(!cfg!(windows))
 }
 
-/// Keep the terminal in raw mode only while the live approval can be answered.
-/// The event feed must stay live while waiting: the run can expire without a key.
-struct PendingApproval(u64);
-
-impl PendingApproval {
-    fn open(id: u64) -> std::io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self(id))
-    }
-
-    fn poll(&self) -> std::io::Result<Option<Answer>> {
-        if term::poll(Duration::ZERO)? {
-            return Ok(approval_key(term::read()?));
-        }
-        Ok(None)
-    }
-}
-
-impl Drop for PendingApproval {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-fn approval_key(event: TermEvent) -> Option<Answer> {
-    let TermEvent::Key(key) = event else {
-        return None;
-    };
-    if key.kind != KeyEventKind::Press {
-        return None;
-    }
-    match key.code {
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Answer::Stop),
-        KeyCode::Char('y' | 'Y')
-            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-        {
-            Some(Answer::Yes)
-        }
-        KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => Some(Answer::No),
-        _ => None,
-    }
-}
-
-/// A secret typed or pasted without showing it. `None` when cancelled.
 pub(crate) fn read_secret() -> Option<String> {
     let mut err = std::io::stderr();
     let _ = err.flush();
@@ -1314,123 +1302,15 @@ pub(crate) fn read_secret() -> Option<String> {
     done.then(|| secret.trim().to_string())
 }
 
-/// The line under a run in progress: what it is doing and for how long.
-struct Spinner {
-    on: bool,
-    shown: bool,
-    last_text: String,
-    since: Instant,
-    doing: String,
-    color: bool,
-    updates: VecDeque<String>,
-    displayed: usize,
-}
-
-impl Drop for Spinner {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
-impl Spinner {
-    fn draw(&mut self, counts: &activity::Counts) {
-        if !self.on {
-            return;
-        }
-        let mut output = String::new();
-        if !self.shown {
-            output.push_str("\x1b[?25l");
-            let (cols, height) = terminal::size().unwrap_or((80, 24));
-            let max_rows = (height as usize).saturating_sub(5);
-            let mut rows = VecDeque::new();
-            for message in self.updates.iter().rev() {
-                let lines = markdown::render(
-                    message,
-                    (cols as usize).saturating_sub(6).min(112),
-                    self.color,
-                );
-                for line in lines.into_iter().rev().take(max_rows - rows.len()) {
-                    rows.push_front(line);
-                }
-                if rows.len() == max_rows {
-                    break;
-                }
-            }
-            self.displayed = rows.len();
-            for row in rows {
-                output.push_str(&format!("  {row}\r\n"));
-            }
-        }
-        let secs = self.since.elapsed().as_secs();
-        let mut detail = counts.description();
-        if !detail.is_empty() {
-            detail.insert_str(0, " · ");
-        }
-        let text = one_line(
-            &format!("{}{detail} · {secs}s · ctrl-c stops", self.doing),
-            width().saturating_sub(6),
-        );
-        // A terminal can present each write. Never blank a live status before replacing it.
-        if self.shown && text == self.last_text {
-            return;
-        }
-        if self.color {
-            if self.shown {
-                output.push_str("\r\x1b[4C");
-            } else {
-                output.push_str(&format!("  \x1b[38;5;{ACCENT}m●\x1b[0m "));
-            }
-            output.push_str(&format!("\x1b[2m{text}\x1b[0m\x1b[K"));
-        } else {
-            output.push_str(&format!("\r  * {text}\x1b[K"));
-        }
-        self.last_text = text;
-        let _ = std::io::stderr().lock().write_all(output.as_bytes());
-        self.shown = true;
-    }
-
-    fn update(&mut self, message: &str, counts: &activity::Counts) {
-        let message = message.trim();
-        if message.is_empty() || self.updates.back().is_some_and(|s| s == message) {
-            return;
-        }
-        // Hold the previous progress block on screen until the new one is ready.
-        eprint!("\x1b[?2026h");
-        self.erase();
-        self.updates.push_back(message.to_owned());
-        let limit = terminal::size().map_or(24, |(_, h)| h as usize);
-        while self.updates.len() > limit {
-            self.updates.pop_front();
-        }
-        self.draw(counts);
-        eprint!("\x1b[?2026l");
-    }
-
-    fn erase(&mut self) {
-        if self.shown {
-            if self.displayed > 0 {
-                eprint!("\x1b[{}A", self.displayed);
-            }
-            eprint!("\r\x1b[J");
-            self.shown = false;
-        }
-    }
-
-    fn clear(&mut self) {
-        if self.shown {
-            self.erase();
-            eprint!("\x1b[?25h");
-            let _ = std::io::stderr().flush();
-        }
-    }
-}
-
 struct Chat {
     permission_path: PathBuf,
     h: Harness,
     paint: Paint,
     color: bool,
     view: Shared,
+    terminal_ui: Controls,
+    active: Option<tokio::task::JoinHandle<Outcome>>,
+    follow_ups: FollowUps,
     cwd: PathBuf,
     /// The session messages go to; none until the first message opens one.
     session: Option<String>,
@@ -1580,7 +1460,11 @@ impl Chat {
             .collect();
         let mut view = self.view.lock().unwrap();
         let live_reply = view.live_reply.take();
+        let running = view.running.take();
         *view = View {
+            running,
+            queued: self.follow_ups.len(),
+            queue_paused: self.follow_ups.paused,
             live_reply,
             cwd: self.cwd.clone(),
             typed: String::new(),
@@ -1752,6 +1636,13 @@ impl Chat {
             ("PgUp, PgDn", "page through Activity while it is open"),
             ("Ctrl-R", "search earlier messages"),
             ("Alt-Enter, \\", "new line"),
+            ("Enter while working", "queue a follow-up"),
+            (
+                "F3 while working",
+                "stop the run and send the draft once it is idle",
+            ),
+            ("F5 / F6", "allow or deny an approval request while working"),
+            ("F7", "resume a paused queue"),
             ("Ctrl-A", "select the whole draft"),
             #[cfg(windows)]
             ("Alt-V", "paste the Windows clipboard without sending"),
@@ -1781,7 +1672,7 @@ impl Chat {
                 return self.command(text).await;
             }
         }
-        self.message(text, sent).await;
+        self.message(text, sent, false);
         Flow::Go
     }
 
@@ -1825,8 +1716,12 @@ impl Chat {
             "mode" => self.mode(arg),
             "permissions" | "autonomy" => self.permissions(arg),
             "skills" | "skill" => self.skills(arg),
-            "goal" => self.message(text, None).await,
-            "init" => self.message(INIT, None).await,
+            "goal" => {
+                self.message(text, None, false);
+            }
+            "init" => {
+                self.message(INIT, None, false);
+            }
             "cd" => self.cd(arg),
             "diff" => self.diff(),
             "status" => self.status(),
@@ -1991,7 +1886,7 @@ impl Chat {
             }) {
                 self.choices = labels;
             }
-            self.present_reply(last.to_vec(), None);
+            self.present_reply(last.to_vec());
         }
     }
 
@@ -2046,10 +1941,10 @@ impl Chat {
         }
     }
 
-    fn present_reply(&self, events: Vec<Event>, sent: Option<SentMessage>) {
-        let mut reply = LiveReply {
+    fn make_reply(&self, events: Vec<Event>, question: Option<String>) -> LiveReply {
+        LiveReply {
             events,
-            question: None,
+            question,
             open: false,
             page: 0,
             placement: ReplyPlacement::InPlace,
@@ -2058,33 +1953,257 @@ impl Chat {
             cache: None,
             detail_cache: activity::DetailCache::default(),
             answer_cache: activity::AnswerCache::default(),
-        };
+        }
+    }
+
+    fn reply_fits(&self, reply: &mut LiveReply) -> bool {
         let (w, h) = terminal::size().unwrap_or((80, 24));
         let columns = usize::from(w);
         let rows = usize::from(h);
         let body = reply.answer_cache.rows(&reply.events, columns, &self.paint);
-        let body_rows = body.len();
-        let body_at_minimum_width = LiveReply::viewport_rows(body.iter(), 46);
-        let sent = sent.filter(|sent| {
-            let at_width = sent_rows(&sent.text, columns);
+        if let Some(question) = &reply.question {
+            let rendered = sent_rows(question, columns);
             let question_at_minimum_width =
-                LiveReply::viewport_rows(at_width.iter(), 48).max(sent_rows(&sent.text, 48).len());
-            sent.can_repaint((w, h))
-                && columns >= 48
-                && rows > sent.rows + body_rows + 6
-                && question_at_minimum_width + body_at_minimum_width + 8 <= 16
-        });
-        let fits = sent.is_some() || LiveReply::detail_room(columns, rows, body_rows, 0).is_some();
-        if !std::io::stderr().is_terminal() || !fits {
+                LiveReply::viewport_rows(rendered.iter(), 48).max(sent_rows(question, 48).len());
+            columns >= 48
+                && rows > rendered.len() + body.len() + 6
+                && question_at_minimum_width + LiveReply::viewport_rows(body.iter(), 46) + 8 <= 16
+        } else {
+            LiveReply::detail_room(columns, rows, body.len(), 0).is_some()
+        }
+    }
+
+    fn present_reply(&self, events: Vec<Event>) {
+        let mut reply = self.make_reply(events, None);
+        if !self.reply_fits(&mut reply) {
             eprintln!("{}", reply.static_block());
             reply.commit();
-        } else if let Some(sent) = sent {
-            // The cleared spinner was one row below this message. Redraw
-            // this recent turn as one unit; never redraw older scrollback.
-            eprint!("\x1b[{}A\r", sent.rows + 1);
-            reply.question = Some(sent.text);
         }
         self.view.lock().unwrap().live_reply = Some(reply);
+    }
+
+    fn commit_watched_reply(&self, reply: &mut LiveReply) {
+        if let Some(question) = &reply.question {
+            self.terminal_ui
+                .transcript
+                .push(sent_rows(question, width()).join("\n"));
+        }
+        self.terminal_ui.transcript.push(reply.static_block());
+        self.terminal_ui.transcript.push(String::new());
+        reply.commit();
+    }
+
+    fn show_queue(&self) {
+        let mut view = self.view.lock().unwrap();
+        view.queued = self.follow_ups.len();
+        view.queue_paused = self.follow_ups.paused;
+        self.terminal_ui.changed();
+    }
+
+    fn run_notice(&self, message: impl Into<String>) {
+        let message = message.into();
+        let mut view = self.view.lock().unwrap();
+        if let Some(running) = &mut view.running {
+            running.warning = Some(format!("  {message}"));
+        } else {
+            self.terminal_ui.transcript.push(format!("  {message}"));
+        }
+        self.terminal_ui.changed();
+    }
+
+    fn dispatch_next(&mut self) -> bool {
+        if !self.follow_ups.ready() || self.active.is_some() {
+            return false;
+        }
+        if self.session != self.follow_ups.session {
+            self.follow_ups.hold();
+            self.show_queue();
+            self.run_notice("Resume the original session to send its queued messages.");
+            return false;
+        }
+        let Some(text) = self.follow_ups.pop() else {
+            return false;
+        };
+        let reply = self.view.lock().unwrap().live_reply.take();
+        if let Some(mut reply) = reply
+            && reply.placement == ReplyPlacement::InPlace
+        {
+            self.commit_watched_reply(&mut reply);
+        }
+        if !self.message(&text, None, true) {
+            self.follow_ups.restore(text);
+        }
+        self.show_queue();
+        true
+    }
+
+    async fn finish_watched(&mut self) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        let outcome = active.await.unwrap_or(Outcome::Closed);
+        let question = self
+            .view
+            .lock()
+            .unwrap()
+            .running
+            .take()
+            .and_then(|run| run.question);
+        match outcome {
+            Outcome::Finished(events, status) => {
+                self.choices = events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match &event.kind {
+                        EventKind::Question { choices, .. } => {
+                            Some(choices.iter().map(|choice| choice.label.clone()).collect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if matches!(
+                    status,
+                    FinishStatus::Error | FinishStatus::Incomplete | FinishStatus::Budget
+                ) {
+                    self.follow_ups.hold();
+                }
+                let mut reply = self.make_reply(events, question);
+                if self.follow_ups.ready() || !self.reply_fits(&mut reply) {
+                    self.commit_watched_reply(&mut reply);
+                }
+                self.view.lock().unwrap().live_reply = Some(reply);
+            }
+            Outcome::Goal(message) => {
+                self.terminal_ui.transcript.push(format!("  {message}"));
+            }
+            Outcome::Closed => {
+                self.follow_ups.hold();
+                if let Some(question) = question {
+                    self.terminal_ui
+                        .transcript
+                        .push(sent_rows(&question, width()).join("\n"));
+                }
+                self.run_notice(
+                    "Session closed before a reply arrived. Queued messages were kept.",
+                );
+            }
+        }
+        self.show_queue();
+        self.dispatch_next();
+    }
+
+    fn run_key(&mut self, command: &str, editor: &mut Reedline) -> bool {
+        if command == "run-resume-queue" {
+            if self.follow_ups.len() != 0 && self.active.is_none() {
+                self.follow_ups.paused = false;
+                self.dispatch_next();
+                self.show_queue();
+            }
+            return true;
+        }
+        let Some(id) = self.session.as_deref() else {
+            return false;
+        };
+        if self.active.is_none() || !command.starts_with("run-") {
+            return false;
+        }
+        match command {
+            "run-keep" => self.run_notice("Ctrl+C stops the run and keeps your draft."),
+            "run-allow" | "run-deny" => {
+                let pending = self
+                    .view
+                    .lock()
+                    .unwrap()
+                    .running
+                    .as_ref()
+                    .and_then(|run| (!run.stopping).then_some(run.approval).flatten());
+                if let Some(approval) = pending {
+                    let result = self.h.approve(id, approval, command == "run-allow");
+                    if result.is_ok() {
+                        if let Some(run) = &mut self.view.lock().unwrap().running
+                            && run.approval == Some(approval)
+                        {
+                            run.approval = None;
+                        }
+                        self.run_notice(if command == "run-allow" {
+                            "Allowed"
+                        } else {
+                            "Denied"
+                        });
+                    } else if let Err(problem) = result {
+                        self.run_notice(problem);
+                    }
+                }
+            }
+            "run-stop" => {
+                if let Err(problem) = self.h.stop(id) {
+                    self.run_notice(problem);
+                } else {
+                    self.follow_ups.hold();
+                    if let Some(run) = &mut self.view.lock().unwrap().running {
+                        run.stopping = true;
+                        run.steering = false;
+                    }
+                    self.show_queue();
+                }
+            }
+            "run-queue" | "run-steer" => {
+                let steer = command == "run-steer";
+                let text = editor.current_buffer_contents().replace("\\\n", "\n");
+                let text = text.trim();
+                if text.is_empty() {
+                    return true;
+                }
+                let local_command = !text.contains('\n')
+                    && ((text.starts_with('/') && !text.starts_with("//"))
+                        || text.starts_with('!'));
+                // Goal directives are also interpreted by the core; don't run one from a queue.
+                if local_command || text.split_whitespace().next() == Some("/goal") {
+                    self.run_notice("Only chat messages can be queued; this draft was kept.");
+                    return true;
+                }
+                if self.follow_ups.len() >= 16 {
+                    self.run_notice("Queue is full; this draft was kept.");
+                    return true;
+                }
+                if self.follow_ups.len() == 0 {
+                    self.follow_ups.session = Some(id.to_owned());
+                    self.follow_ups.paused = false;
+                }
+                if self.follow_ups.session.as_deref() != Some(id) {
+                    self.run_notice(
+                        "The queue belongs to a different session; this draft was kept.",
+                    );
+                    return true;
+                }
+                if steer {
+                    let stopping = self
+                        .view
+                        .lock()
+                        .unwrap()
+                        .running
+                        .as_ref()
+                        .is_some_and(|run| run.stopping);
+                    if stopping {
+                        self.run_notice("Already stopping; this draft was kept.");
+                        return true;
+                    }
+                    if let Err(problem) = self.h.stop(id) {
+                        self.run_notice(problem);
+                        return true;
+                    }
+                    if let Some(run) = &mut self.view.lock().unwrap().running {
+                        run.stopping = true;
+                        run.steering = true;
+                    }
+                }
+                self.follow_ups.push(text.to_owned(), steer);
+                editor.run_edit_commands(&[EditCommand::Clear]);
+                self.show_queue();
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn activity_key(&self, command: &str) -> bool {
@@ -2529,21 +2648,21 @@ impl Chat {
         }
     }
 
-    /// Sends a message to the session, or opens one with it.
-    async fn message(&mut self, typed: &str, mut sent: Option<SentMessage>) {
-        // A greeting is a UI interaction. Starting the project agent here would
-        // eagerly gather workspace context and could even run preflight checks.
-        if self.choices.is_empty()
+    /// Starts a run, leaving Reedline as the sole reader for the whole turn.
+    fn message(&mut self, typed: &str, mut sent: Option<SentMessage>, queued: bool) -> bool {
+        if !queued
+            && self.choices.is_empty()
             && self.start.goal.is_none()
             && self.start.skills.is_empty()
             && greeting(typed)
         {
             eprintln!("\n  Hello! What would you like to work on?");
-            return;
+            return true;
         }
         let mut text = typed.to_string();
         if let Ok(n) = text.trim().parse::<usize>()
             && (1..=self.choices.len()).contains(&n)
+            && !queued
         {
             text = self.choices[n - 1].clone();
             sent = None;
@@ -2551,7 +2670,21 @@ impl Chat {
         }
         self.choices.clear();
         let files = attachments(&text, &self.cwd);
-        let Some(id) = self.session.clone() else {
+        let (id, after) = if let Some(id) = self.session.clone() {
+            let before = self.h.last_event_seq(&id).unwrap_or(0);
+            if let Err(problem) =
+                self.h
+                    .send_with(&id, &text, &self.start.skills, &files, self.pending.clone())
+            {
+                if queued {
+                    self.run_notice(problem);
+                } else {
+                    self.fail(&problem);
+                }
+                return false;
+            }
+            (id, before)
+        } else {
             let req = StartRequest {
                 cwd: self.cwd.to_string_lossy().into_owned(),
                 task: text,
@@ -2560,266 +2693,60 @@ impl Chat {
                 files,
                 ..self.start.clone()
             };
-            match self.h.start(req) {
-                Ok(meta) => {
-                    self.start.goal = None;
-                    self.start.skills.clear();
-                    self.session = Some(meta.id.clone());
-                    self.pending = Changes::default();
-                    self.follow(&meta.id, 0, sent).await;
-                }
-                Err(e) if e.contains("no provider has an API key") => {
-                    self.fail("no provider has a key yet");
-                    self.note("/connect <provider> adds one, for example /connect openrouter");
-                }
-                Err(e) => self.fail(&e),
-            }
-            return;
-        };
-        let before = self.h.last_event_seq(&id).unwrap_or(0);
-        match self
-            .h
-            .send_with(&id, &text, &self.start.skills, &files, self.pending.clone())
-        {
-            Ok(()) => {
-                self.pending = Changes::default();
-                self.start.skills.clear();
-                self.follow(&id, before, sent).await;
-            }
-            Err(e) => self.fail(&e),
-        }
-    }
-
-    /// Shows the session's run until it ends. Ctrl-C stops it; approvals are asked for here.
-    async fn follow(&mut self, id: &str, after: u64, mut sent: Option<SentMessage>) {
-        if self.verbose {
-            // Verbose output remains in the transcript between the question and reply.
-            sent = None;
-        }
-        let (backlog, mut rx) = match self.h.subscribe_since(id, after) {
-            Ok(feed) => feed,
-            Err(e) => return self.fail(&e),
-        };
-        let mut printer = Printer {
-            paint: Paint { on: self.color },
-            verbose: self.verbose,
-            pending: None,
-            width: if self.verbose {
-                0
-            } else {
-                width().saturating_sub(1)
-            },
-        };
-        let started = Instant::now();
-        let mut spinner = Spinner {
-            on: std::io::stderr().is_terminal(),
-            color: self.color,
-            updates: VecDeque::new(),
-            displayed: 0,
-            shown: false,
-            last_text: String::new(),
-            since: started,
-            doing: "starting".into(),
-        };
-        let mut queue: VecDeque<Event> = backlog.into();
-        let mut events = Vec::new();
-        let mut counts = activity::Counts::default();
-        let mut last_seq = after;
-        let mut stopping = false;
-        let mut awaiting: Option<PendingApproval> = None;
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut interrupt = Box::pin(tokio::signal::ctrl_c());
-        eprintln!();
-        spinner.draw(&counts);
-        'run: loop {
-            while let Some(ev) = queue.pop_front() {
-                if ev.seq != 0 && ev.seq <= last_seq {
-                    continue;
-                }
-                spinner.doing = match &ev.kind {
-                    EventKind::TurnStart { .. } => "thinking".into(),
-                    EventKind::Delta {
-                        channel: Channel::Reasoning,
-                        ..
-                    } => "thinking".into(),
-                    EventKind::Delta {
-                        channel: Channel::Content,
-                        ..
-                    } => "writing".into(),
-                    EventKind::StepStart { .. }
-                    | EventKind::StepEnd { .. }
-                    | EventKind::Watch { .. } => "working".into(),
-                    EventKind::Retry { .. } => "retrying".into(),
-                    _ => std::mem::take(&mut spinner.doing),
-                };
-                if ev.kind.transient() {
-                    continue;
-                }
-                last_seq = last_seq.max(ev.seq);
-                counts.record(&ev.kind);
-                match &ev.kind {
-                    EventKind::SessionStart { .. } | EventKind::User { .. } => {}
-                    EventKind::Approval {
-                        id: asked,
-                        tool,
-                        summary,
-                        reason,
-                        ..
-                    } => {
-                        sent = None;
-                        spinner.clear();
-                        eprintln!(
-                            "    {} {} {}  {}",
-                            self.paint.yellow("?"),
-                            self.paint.bold(&markdown::clean(tool)),
-                            markdown::clean(summary),
-                            self.paint.dim(&format!("({})", markdown::clean(reason)))
-                        );
-                        match PendingApproval::open(*asked) {
-                            Ok(pending) => {
-                                // Start reading raw keys before showing the prompt; a
-                                // quick Ctrl-C would otherwise be consumed by the tty.
-                                awaiting = Some(pending);
-                                eprint!(
-                                    "      allow? {} {}  ",
-                                    self.accent("[y]es"),
-                                    self.paint.dim("[n]o · ctrl-c stops the run")
-                                );
-                                let _ = std::io::stderr().flush();
-                            }
-                            Err(_) => {
-                                eprintln!("{}", self.paint.red("no (terminal input unavailable)"));
-                                let _ = self.h.approve(id, *asked, false);
-                            }
-                        }
-                    }
-                    EventKind::ApprovalResolved { id: resolved, .. }
-                        if awaiting
-                            .as_ref()
-                            .is_some_and(|pending| pending.0 == *resolved) =>
-                    {
-                        awaiting = None;
-                        eprintln!("{}", self.paint.dim("resolved"));
-                    }
-                    EventKind::Question { choices, .. } => {
-                        self.choices = choices.iter().map(|c| c.label.clone()).collect();
-                    }
-                    EventKind::Finish { .. } => {
-                        if awaiting.take().is_some() {
-                            eprintln!("{}", self.paint.dim("run ended"));
-                        }
-                        events.push(ev);
-                        spinner.clear();
-                        self.present_reply(events, sent);
-                        return;
-                    }
-                    // Show/clear are local commands. They never emit a Finish.
-                    EventKind::Goal {
-                        state: GoalState::Shown | GoalState::Cleared,
-                        ..
-                    } => {
-                        spinner.clear();
-                        printer.print(&ev);
-                        return;
-                    }
-                    EventKind::Model {
-                        reasoning,
-                        calls,
-                        content,
-                        ..
-                    } => {
-                        if self.verbose && !reasoning.trim().is_empty() {
-                            spinner.clear();
-                            for line in
-                                markdown::literal(reasoning.trim(), width().saturating_sub(6))
-                            {
-                                eprintln!("    {}", self.paint.dim(&line));
-                            }
-                        }
-                        if self.progress
-                            && !calls.is_empty()
-                            && !content.contains("<tool_call>")
-                            && !calls.iter().any(|c| c.id.starts_with("text_"))
-                        {
-                            spinner.update(content, &counts);
-                        }
-                    }
-                    EventKind::Error { .. } => {}
-                    _ if self.verbose => {
-                        spinner.clear();
-                        printer.print(&ev);
-                    }
-                    _ => {}
-                }
-                events.push(ev);
-            }
-            tokio::select! {
-                ev = rx.recv() => match ev {
-                    Ok(ev) => queue.push_back(ev),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Transient text can overrun the channel. Recover persisted events
-                        // so the disclosure, approval prompts and final reply stay complete.
-                        if let Ok(missed) = self.h.events_since(id, last_seq) {
-                            queue.extend(missed);
-                        }
-                    }
-                    Err(_) => break 'run,
-                },
-                _ = &mut interrupt => {
-                    interrupt = Box::pin(tokio::signal::ctrl_c());
-                    sent = None;
-                    spinner.clear();
-                    if awaiting.take().is_some() {
-                        eprintln!("{}", self.paint.dim("cancelled"));
-                    }
-                    if stopping {
-                        eprintln!("  {}", self.paint.yellow("still stopping; back to the prompt (the run ends on its own)"));
-                        break 'run;
-                    }
-                    stopping = true;
-                    eprintln!("  {}", self.paint.yellow("stopping… (Ctrl-C again to return to the prompt)"));
-                    let _ = self.h.stop(id);
-                },
-                _ = tick.tick() => {
-                    if sent.as_ref().is_some_and(|sent| terminal::size().ok() != Some(sent.size)) {
-                        sent = None;
-                    }
-                    if let Some(pending) = &awaiting {
-                        let answer = match pending.poll() {
-                            Ok(Some(answer)) => answer,
-                            Ok(None) => continue,
-                            Err(_) => Answer::No,
-                        };
-                        let asked = pending.0;
-                        awaiting = None;
-                        if matches!(answer, Answer::Stop) {
-                            eprintln!("{}", self.paint.dim("cancelled"));
-                            if !stopping {
-                                stopping = true;
-                                let _ = self.h.stop(id);
-                                eprintln!("  {}", self.paint.yellow("stopping…"));
-                            }
-                        } else {
-                            let allow = matches!(answer, Answer::Yes);
-                            match self.h.approve(id, asked, allow) {
-                                Ok(()) => eprintln!("{}", if allow { self.paint.green("yes") } else { self.paint.red("no") }),
-                                Err(_) => eprintln!("{}", self.paint.dim("no longer pending")),
-                            }
-                        }
+            let meta = match self.h.start(req) {
+                Ok(meta) => meta,
+                Err(problem) => {
+                    if queued {
+                        self.run_notice(problem);
                     } else {
-                        spinner.draw(&counts);
+                        self.fail(&problem);
                     }
-                },
+                    return false;
+                }
+            };
+            self.start.goal = None;
+            self.session = Some(meta.id.clone());
+            (meta.id, 0)
+        };
+        self.start.skills.clear();
+        self.pending = Changes::default();
+
+        let dimensions = terminal::size().unwrap_or((80, 24));
+        let can_adopt = |text: &str| {
+            self.color && dimensions.0 >= 48 && dimensions.1 >= 14 && sent_rows(text, 48).len() <= 7
+        };
+        let question = if queued {
+            if can_adopt(typed) {
+                Some(typed.to_owned())
+            } else {
+                let question = if self.color {
+                    sent_rows(typed, width()).join("\n")
+                } else {
+                    format!("› {typed}")
+                };
+                self.terminal_ui.transcript.push(question);
+                None
             }
-        }
-        if awaiting.take().is_some() {
-            eprintln!("{}", self.paint.dim("run ended"));
-        }
-        spinner.clear();
-        if !stopping {
-            self.fail("Session closed before a reply arrived.");
-        }
+        } else {
+            sent.filter(|sent| sent.can_repaint(dimensions) && can_adopt(&sent.text))
+                .map(|sent| {
+                    // Reedline has not started yet; the just-printed question is
+                    // still visible directly above us. Give it to the live layout.
+                    eprint!("\x1b[{}A\r", sent.rows);
+                    sent.text
+                })
+        };
+        self.view.lock().unwrap().running = Some(Running::new(question));
+        self.active = Some(tokio::spawn(run_editor::watch(
+            self.h.clone(),
+            id,
+            after,
+            self.terminal_ui.clone(),
+            self.verbose,
+            self.progress,
+            self.color,
+        )));
+        true
     }
 }
 
@@ -2929,11 +2856,26 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
     opts.req.autonomy = chat_permission(&permission_path, ask);
     let autonomy = opts.req.autonomy.clone().unwrap_or_else(|| "auto".into());
     let first = std::mem::take(&mut opts.req.task);
+    let history = PathBuf::from(h.state().data_dir).join("history.txt");
+    let done = Arc::new(AtomicBool::new(false));
+    let transcript = Transcript::default();
+    let mut line_editor = editor(&view, color, history.clone())
+        .with_break_signal(done.clone())
+        .with_external_printer(transcript.clone());
+    let repaint = line_editor.repaint_signal();
     let mut chat = Chat {
         h: h.clone(),
         paint: Paint { on: color },
         color,
         view: view.clone(),
+        terminal_ui: Controls {
+            view: view.clone(),
+            repaint: repaint.clone(),
+            done,
+            transcript,
+        },
+        active: None,
+        follow_ups: FollowUps::default(),
         cwd,
         session: None,
         start: opts.req,
@@ -2949,9 +2891,6 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         choices: Vec::new(),
         quitting: false,
     };
-    let history = PathBuf::from(h.state().data_dir).join("history.txt");
-    let mut line_editor = editor(&view, color, history.clone());
-    let repaint = line_editor.repaint_signal();
     if let Some(id) = &resume {
         chat.resume(id);
         if chat.session.is_none() {
@@ -2980,14 +2919,14 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             eprintln!("› {first}");
             None
         };
-        chat.message(&first, sent).await;
+        chat.message(&first, sent, false);
     }
     let mut reuse_prompt = false;
     loop {
         chat.refresh();
-        // follow() already left a blank row below the sent message. Put a
-        // live reply at the spinner's cleared position, not a row below it.
+        // A live turn or reply owns its own space above the editor.
         if !std::mem::take(&mut reuse_prompt)
+            && chat.active.is_none()
             && view
                 .lock()
                 .unwrap()
@@ -2997,13 +2936,30 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         {
             eprintln!();
         }
-        let prompt = Line(view.clone(), repaint.clone());
+        let prompt = Line(view.clone(), repaint.clone(), color);
         let read = loop {
+            if chat
+                .active
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                // A very fast turn can finish before the next editor read.
+                chat.terminal_ui
+                    .done
+                    .store(false, std::sync::atomic::Ordering::Release);
+                chat.finish_watched().await;
+                chat.refresh();
+            }
             let signal = tokio::task::block_in_place(|| line_editor.read_line(&prompt));
             match signal {
                 // Reedline suspends the same input buffer. It repaints the
                 // preview with the prompt, so closing it leaves no appended copy.
-                Ok(Signal::HostCommand(cmd)) if chat.activity_key(&cmd) => {}
+                Ok(Signal::HostCommand(cmd))
+                    if chat.activity_key(&cmd) || chat.run_key(&cmd, &mut line_editor) => {}
+                Ok(Signal::ExternalBreak(_)) => {
+                    chat.finish_watched().await;
+                    chat.refresh();
+                }
                 other => break other,
             }
         };
@@ -3055,6 +3011,12 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         if let Flow::Quit = chat.line(&text, sent).await {
             break;
         }
+    }
+    if let Some(active) = &chat.active {
+        if let Some(id) = &chat.session {
+            let _ = chat.h.stop(id);
+        }
+        active.abort();
     }
     if let Some(meta) = chat.meta() {
         chat.note(&format!(

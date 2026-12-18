@@ -95,6 +95,12 @@ Ctrl+A selects the whole draft; Backspace removes the selection. A bracketed ter
 keeps all text in the draft until you press Enter. In native Windows terminals, use **Alt+V**
 to paste directly into Sage: the terminal's own paste shortcut may send unmarked keystrokes
 instead. Multiline drafts are messages, not slash commands or shell commands.
+While Sage works, keep typing. **Enter** queues the draft for the next turn. **F3** stops the
+current run and sends the draft as soon as the session is idle; it doesn't inject text into
+an in-flight model request. **Ctrl+C** stops the run and pauses the queue without clearing your
+draft, and **F7** resumes that queue once idle. Use **F5** to allow or **F6** to deny a displayed
+approval; typing and Enter never approve it. Jobs explicitly started in the background
+keep their usual lifecycle; stopping the turn does not kill those jobs.
 `/help` lists the rest.
 
 > [!WARNING]
