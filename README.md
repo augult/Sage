@@ -79,7 +79,7 @@ $ sage
 |---|---|
 | `/connect <provider>` | Store an API key. `/connect <url> <model>` adds any OpenAI-compatible endpoint, such as Ollama or LM Studio. |
 | `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
-| `/permissions ask` | Ask before every edit and command. |
+| `/permissions ask`, `/permissions auto` | Save the permission mode for all chat folders, including resumed chats. Use `--ask` to ask for this launch only. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
 | Ctrl+O / F2 | Open or close Activity for the latest reply. It appears before the answer while both fit, or above the prompt for a reply in scrollback. PgUp and PgDn page through Activity while it is open. |
 | `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |

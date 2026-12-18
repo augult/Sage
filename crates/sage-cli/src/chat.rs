@@ -1201,6 +1201,7 @@ impl Spinner {
 }
 
 struct Chat {
+    permission_path: PathBuf,
     h: Harness,
     paint: Paint,
     color: bool,
@@ -1223,10 +1224,22 @@ struct Chat {
     quitting: bool,
 }
 
-/// An explicit request to ask carries across session switches. Otherwise keep the saved mode.
-fn resume_permission<'a>(requested: Option<&str>, events: &'a [Event]) -> &'a str {
-    if requested == Some("ask") {
-        return "ask";
+/// Keep the interactive preference in Sage's data directory, outside the project.
+fn chat_permission(path: &Path, ask: bool) -> Option<String> {
+    if ask {
+        return Some("ask".into());
+    }
+    match std::fs::read_to_string(path) {
+        Ok(value) if value.trim() == "auto" => Some("auto".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some("ask".into()),
+    }
+}
+
+/// With no explicit or global choice, preserve the session's permission.
+fn resume_permission<'a>(requested: Option<&'a str>, events: &'a [Event]) -> &'a str {
+    if let Some(mode @ ("auto" | "ask")) = requested {
+        return mode;
     }
     events
         .iter()
@@ -1319,9 +1332,7 @@ impl Chat {
             _ => parts.push("no key yet: /connect".into()),
         }
         parts.push(format!("effort {}", self.effort_label()));
-        if self.autonomy == "ask" {
-            parts.push("asks first".into());
-        }
+        parts.push(format!("permissions {}", self.autonomy));
         if let Some(meta) = self.meta() {
             parts.push(format!("session {}", short(&meta.id)));
         } else {
@@ -1658,7 +1669,7 @@ impl Chat {
         self.session = Some(meta.id.clone());
         self.autonomy = resume_permission(self.start.autonomy.as_deref(), &events).into();
         self.pending = Changes {
-            autonomy: (self.autonomy == "ask").then(|| self.autonomy.clone()),
+            autonomy: Some(self.autonomy.clone()),
             interactive: Some(true),
             max_turns: self.start.max_turns,
             time_budget_secs: self.start.time_budget_secs,
@@ -1983,12 +1994,19 @@ impl Chat {
     fn permissions(&mut self, arg: &str) {
         match arg {
             "" => self.note(&format!(
-                "permissions {} · /permissions ask asks before every edit and command, auto does not",
+                "permissions {} · /permissions ask or auto saves the choice across all folders",
                 self.autonomy
             )),
             "auto" | "ask" => {
                 self.start.autonomy = Some(arg.into());
                 self.autonomy = arg.into();
+                if let Err(e) =
+                    sage_core::resume::write_atomic(&self.permission_path, arg.as_bytes())
+                {
+                    self.fail(&format!(
+                        "Permissions changed for this chat only. Could not save ({e})"
+                    ));
+                }
                 if self.session.is_some() {
                     self.pending.autonomy = Some(arg.into());
                 }
@@ -2556,7 +2574,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
     };
     let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let view: Shared = Arc::new(Mutex::new(View::default()));
-    opts.req.autonomy = ask.then(|| "ask".into());
+    let permission_path = PathBuf::from(h.state().data_dir).join("cli-permissions.txt");
+    opts.req.autonomy = chat_permission(&permission_path, ask);
+    let autonomy = opts.req.autonomy.clone().unwrap_or_else(|| "auto".into());
     let first = std::mem::take(&mut opts.req.task);
     let mut chat = Chat {
         h: h.clone(),
@@ -2566,7 +2586,8 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         cwd,
         session: None,
         start: opts.req,
-        autonomy: if ask { "ask".into() } else { "auto".into() },
+        permission_path,
+        autonomy,
         pending: Changes::default(),
         verbose: opts.verbose,
         progress: std::fs::read_to_string(
@@ -2692,6 +2713,23 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_permissions_persist_and_ask_overrides_without_writing() {
+        let path =
+            std::env::temp_dir().join(format!("sage-permission-{}", sage_core::util::rand_hex(8)));
+        assert_eq!(chat_permission(&path, false), None);
+        for mode in ["ask", "auto"] {
+            sage_core::resume::write_atomic(&path, mode.as_bytes()).unwrap();
+            assert_eq!(chat_permission(&path, true).as_deref(), Some("ask"));
+            let saved = chat_permission(&path, false);
+            assert_eq!(saved.as_deref(), Some(mode));
+            assert_eq!(resume_permission(saved.as_deref(), &[]), mode);
+        }
+        std::fs::write(&path, "invalid").unwrap();
+        assert_eq!(chat_permission(&path, false).as_deref(), Some("ask"));
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn complete(line: &str) -> Vec<String> {
         let view: Shared = Arc::new(Mutex::new(View {
