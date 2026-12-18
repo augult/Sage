@@ -110,6 +110,46 @@ export function skillCommands({ box, list, usable = () => true, locked = () => [
       icon('check', 12),
     );
 
+  // The composer can be centred near the top of a short window. Fit the menu to the actual
+  // space inside the sheet, not merely to a fixed maximum that can hide its first commands.
+  function fitMenu() {
+    if (!menu.isConnected || menu.hidden) return;
+    const sheet = menu.closest('#main').getBoundingClientRect();
+    const bar = menu.parentElement.getBoundingClientRect();
+    const above = Math.max(0, bar.top - sheet.top - 10);
+    const below = Math.max(0, sheet.bottom - bar.bottom - 10);
+    const wants = Math.min(336, menu.scrollHeight + 2);
+    const under = above < Math.min(wants, 112) && below > above;
+    menu.classList.toggle('opens-down', under);
+    menu.style.setProperty('--slash-room', `${Math.floor(under ? below : above)}px`);
+  }
+
+  function reflowMenu(event) {
+    // Scrolling the menu itself must not jump back to the highlighted option.
+    if (event?.target && menu.contains(event.target)) return;
+    fitMenu();
+    mark();
+  }
+
+  let stopWatching = null;
+  function watchMenu() {
+    if (stopWatching) return;
+    const sheet = menu.closest('#main');
+    const size = new ResizeObserver(reflowMenu);
+    const detached = new MutationObserver(() => { if (!menu.isConnected) stopWatching?.(); });
+    size.observe(sheet);
+    size.observe(menu.parentElement);
+    sheet.addEventListener('scroll', reflowMenu, true);
+    // Blur need not fire when navigation removes the input.
+    detached.observe(sheet, { childList: true });
+    stopWatching = () => {
+      size.disconnect();
+      detached.disconnect();
+      sheet.removeEventListener('scroll', reflowMenu, true);
+      stopWatching = null;
+    };
+  }
+
   /** Shows which row the arrow keys are on, to the eye and to a screen reader, and keeps it in view. */
   function mark() {
     const rows = [...menu.querySelectorAll('.menu-item')];
@@ -135,6 +175,11 @@ export function skillCommands({ box, list, usable = () => true, locked = () => [
     const refused = open && !usable() && [BROWSE, ...list().map((skill) => skill.name)].some((name) => name.startsWith(typed));
     menu.replaceChildren(...(refused ? [h('div.menu-note', 'Default mode takes no skills')] : listed.map(row)));
     menu.hidden = !refused && !listed.length;
+    if (menu.hidden) stopWatching?.();
+    else {
+      fitMenu();
+      watchMenu();
+    }
     mark();
   }
 

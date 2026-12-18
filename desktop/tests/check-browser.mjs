@@ -1,12 +1,14 @@
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { checkClipboard } from './clipboard-browser.mjs';
+import { checkShellLayout } from './shell-layout-browser.mjs';
 import { checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave } from './deep-browser.mjs';
 import { checkArchivedQuestions, checkIdleClock } from './session-lifecycle.mjs';
 import { checkFollowupDraftParts } from './followup-parts-browser.mjs';
 import { checkDictationEdits } from './dictation-browser.mjs';
 import { checkStartDuringNavigation } from './new-session-browser.mjs';
 import { checkLive, checkStart } from './live-browser.mjs';
+import { checkChatStability } from './chat-stability-browser.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 process.env.HOST = '127.0.0.1';
@@ -19,6 +21,7 @@ try {
   const { port } = server.address();
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE });
   await checkClipboard(browser, port);
+  await checkShellLayout(browser, port);
   for (const [width, height] of [[940, 600], [1320, 860], [1920, 1080], [2560, 1440], [3840, 2160]]) {
     for (const scheme of ['light', 'dark']) {
       const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
@@ -46,7 +49,7 @@ try {
       }
     }
   }
-  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave, checkArchivedQuestions, checkIdleClock, checkStartDuringNavigation, checkDictationEdits, checkFollowupDraftParts]) {
+  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave, checkArchivedQuestions, checkIdleClock, checkStartDuringNavigation, checkDictationEdits, checkFollowupDraftParts, checkChatStability]) {
     try {
       await check(browser, port);
     } catch (error) {

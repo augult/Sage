@@ -59,22 +59,46 @@ watchUnsaved(() => [
 export function mountSettings(main, app, section) {
   const live = h('div.contents');
   const dataFolder = h('section.panel', h('h2.section-title', 'Data folder'), h('div.data-path.mono', tilde(app.state.data_dir, app.state.home)));
-  main.append(
-    h('div.view-body', h('div.view-column', h('h1.view-title', 'Settings'), appearanceSection(), messagesSection(app), live, skillsSection(), systemSection(), instructionsSection(), dataFolder)),
-  );
+  const page = h('div.view-body', h('div.view-column', h('h1.view-title', 'Settings'), appearanceSection(), messagesSection(app), live, skillsSection(), systemSection(), instructionsSection(), dataFolder));
+  main.append(page);
 
   /** Reloads the engine state and redraws, since a key changes what both sections offer. */
   async function refresh() {
     await app.reloadState();
-    draw();
+    if (live.isConnected) draw();
+  }
+
+  // A held arrow can change Defaults again before the native save returns. Keep the order of
+  // those changes and redraw only after the latest queued save, so older values cannot flash back.
+  let defaultsSave = Promise.resolve();
+  let latestDefault = 0;
+  function applyDefault(change) {
+    const revision = ++latestDefault;
+    defaultsSave = defaultsSave.catch(() => {}).then(async () => {
+      try {
+        await api.setDefaults(change);
+      } catch (problem) {
+        notices.set('defaults', { error: String(problem) });
+      }
+      if (revision === latestDefault) await refresh();
+    });
+    return defaultsSave;
   }
 
   // Only these two follow the engine state. The editors below them keep what is being typed.
   function draw() {
     const { state } = app;
-    // A key is kept as its field is left, which redraws: the key field moved on to keeps the focus.
+    // A save redraws both sections. Keep the current control, not the one that began a
+    // possibly slow save: the user may have moved on in the meantime.
     const at = document.activeElement;
-    const typing = live.contains(at) && at.matches('.provider input') ? at.closest('[data-provider]').dataset.provider : null;
+    const scroll = page.scrollTop;
+    let focus;
+    if (live.contains(at)) {
+      if (at.matches('.provider input')) focus = `[data-provider="${CSS.escape(at.closest('[data-provider]').dataset.provider)}"] input`;
+      else if (at.matches('input[name="default-effort"]')) focus = 'input[name="default-effort"]:checked';
+      else if (at.id) focus = `#${CSS.escape(at.id)}`;
+      else if (at.closest('.pick-menu')) focus = `#${CSS.escape(at.closest('.pick-menu').id.replace(/-menu$/, ''))}`;
+    }
     live.replaceChildren(
       h(
         'section.panel',
@@ -82,9 +106,10 @@ export function mountSettings(main, app, section) {
         h('div.section-head', h('h2.section-title', 'API keys'), h('button.btn.quiet', { id: 'add-provider', type: 'button', onclick: () => providerDialog(refresh) }, icon('plus', 12), 'Add provider')),
         state.providers.map((provider) => providerRow(provider, refresh)),
       ),
-      defaults(state, refresh),
+      defaults(state, applyDefault),
     );
-    if (typing) live.querySelector(`[data-provider="${CSS.escape(typing)}"] input`)?.focus();
+    if (page.scrollTop !== scroll) page.scrollTop = scroll;
+    if (focus) live.querySelector(focus)?.focus({ preventScroll: true });
   }
 
   draw();
@@ -390,20 +415,10 @@ function providerDialog(refresh) {
   name.focus();
 }
 
-function defaults(state, refresh) {
+function defaults(state, apply) {
   const provider = state.providers.find((candidate) => candidate.id === state.provider && candidate.has_key);
   const error = h('div.form-error', { role: 'alert', hidden: !notices.has('defaults') }, notices.get('defaults')?.error ?? null);
   notices.delete('defaults');
-  // Kept the moment it is chosen.
-  const apply = async (change) => {
-    try {
-      await api.setDefaults(change);
-    } catch (problem) {
-      notices.set('defaults', { error: String(problem) });
-    }
-    await refresh();
-  };
-
   return h(
     'section.panel',
     { id: 'settings-defaults' },
@@ -534,8 +549,12 @@ function skillsSection() {
     await load();
   };
 
-  async function load() {
-    skills = await api.skills(null);
+  let requested = 0;
+  async function load(anchor) {
+    const request = ++requested;
+    const listed = await api.skills(null);
+    if (request !== requested || !list.isConnected) return;
+    skills = listed;
     const skill = skills.find((candidate) => candidate.name === openSkill);
     if (openSkill === NEW) {
       const key = `skill:${NEW}`;
@@ -555,7 +574,7 @@ function skillsSection() {
       const mine = skill.source !== 'builtin';
       const text = await api.skillFile(skill.name, null);
       // Another row was opened while this file was read: that one's load draws.
-      if (openSkill !== skill.name) return;
+      if (request !== requested || !list.isConnected || openSkill !== skill.name) return;
       const revert = async (open) => {
         const draft = drafts.get(key);
         await api.deleteSkill(skill.name);
@@ -577,17 +596,24 @@ function skillsSection() {
     } else {
       openSkill = null;
     }
-    draw();
+    draw(anchor);
   }
 
-  function draw() {
+  function draw(anchor) {
+    const page = list.closest('.view-body');
+    const active = document.activeElement;
+    const focused = list.contains(active) && active.matches('.skill-row') ? active.dataset.skill : null;
+    const bounds = page.getBoundingClientRect();
+    const y = anchor?.getBoundingClientRect().top;
+    const keepY = anchor?.isConnected && y + anchor.offsetHeight > bounds.top && y < bounds.bottom;
+    const scroll = page.scrollTop;
     const rows = openSkill === NEW ? [editor.el] : [];
     for (const skill of skills) {
       const open = skill.name === openSkill;
       rows.push(
         h(
           'button.skill-row',
-          { type: 'button', 'data-tooltip': skill.description || null, 'aria-expanded': String(open), dataset: { skill: skill.name }, onclick: () => show(open ? null : skill.name) },
+          { type: 'button', 'data-tooltip': skill.description || null, 'aria-expanded': String(open), dataset: { skill: skill.name }, onclick: (event) => show(open ? null : skill.name, event.currentTarget) },
           icon('chevron', 12),
           h('span.skill-title', skill.title),
           h('span.skill-state', skillState(skill)),
@@ -596,12 +622,20 @@ function skillsSection() {
       if (open) rows.push(editor.el);
     }
     list.replaceChildren(...rows);
+    const row = (name) => list.querySelector(`.skill-row[data-skill="${CSS.escape(name)}"]`);
+    // Replacing an editor above the clicked header should not send that header up the page.
+    // Where the scroll bounds prevent an exact match, let the scroll position clamp.
+    const next = keepY && row(anchor.dataset.skill);
+    if (next) page.scrollTop += next.getBoundingClientRect().top - y;
+    else if (page.scrollTop !== scroll) page.scrollTop = scroll;
+    if (focused) row(focused)?.focus({ preventScroll: true });
+    else if (list.contains(active)) active.focus({ preventScroll: true });
   }
 
-  async function show(name) {
+  async function show(name, anchor) {
     openSkill = name;
-    await load();
-    if (name !== NEW) return;
+    await load(anchor);
+    if (name !== NEW || openSkill !== NEW || !editor.area.isConnected) return;
     editor.area.focus();
     // Start typing where the name goes.
     if (editor.area.value === NEW_SKILL) editor.area.setSelectionRange(10, 10);

@@ -83,6 +83,7 @@ $ sage
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
 | Ctrl+O / F2 | Open or close Activity for the latest reply. It appears before the answer while both fit, or above the prompt for a reply in scrollback. PgUp and PgDn page through Activity while it is open. |
 | `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
+| `/copy [reply]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
 | `/sessions`, `/resume <id>` | Go back to earlier work. Sessions survive restarts; `sage -c` continues the last one in a folder. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
@@ -90,6 +91,10 @@ $ sage
 
 `@file` attaches a file. Use `@"file with spaces"` for a path with spaces. Tab opens completion;
 Enter accepts an attachment suggestion. `!command` runs one yourself and Ctrl-C stops a run.
+Ctrl+A selects the whole draft; Backspace removes the selection. A bracketed terminal paste
+keeps all text in the draft until you press Enter. In native Windows terminals, use **Alt+V**
+to paste directly into Sage: the terminal's own paste shortcut may send unmarked keystrokes
+instead. Multiline drafts are messages, not slash commands or shell commands.
 `/help` lists the rest.
 
 > [!WARNING]

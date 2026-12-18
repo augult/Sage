@@ -44,6 +44,7 @@ export function mountSession(main, side, app, meta) {
   const writable = () => entry.live || entry.resumable;
   const timeline = createTimeline(timelineEl, {
     expanded: unfolded.get(entry.id),
+    onFoldOpened: pauseForFold,
     canAnswer: () => entry.live && entry.model.running && !entry.error,
     answer: (approval, allow) => api.approve(entry.id, approval, allow),
     // A question is answered when no run is in progress; the answer goes as the next message.
@@ -55,11 +56,25 @@ export function mountSession(main, side, app, meta) {
   // Follow the newest content while the user is at the end; leave the scroll alone once they are not.
   const place = places.get(entry.id) ?? { pinned: entry.live || entry.resumable, top: 0 };
   let pinned = place.pinned;
-  const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 32;
+  let reading = null;
+  const endMargin = 32;
+  const atEnd = (margin = endMargin) => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < margin;
+  const showJump = () => { jump.hidden = pinned || atEnd(reading ? 1 : endMargin); };
+  function pauseForFold(fold) {
+    // Opening details is a request to read them in place, even if they only overflow
+    // after their opening animation or another token. Scrolling to the end resumes following.
+    if (pinned || reading) {
+      reading = { fold, top: scroller.scrollTop };
+      pinned = false;
+    }
+  }
   function follow(force) {
-    if (force) pinned = true;
+    if (force) {
+      reading = null;
+      pinned = true;
+    }
     // Hide the bar first: it takes room from the scroller, which moves where the end is.
-    jump.hidden = pinned || atEnd();
+    showJump();
     if (pinned) scroller.scrollTop = scroller.scrollHeight;
     const waiting = sessionState(entry.meta, entry).approvals > 0;
     const label = waiting ? 'Approval needed' : 'Jump to the end';
@@ -68,8 +83,11 @@ export function mountSession(main, side, app, meta) {
   scroller.addEventListener(
     'scroll',
     () => {
+      // A pending scroll event from before the fold opened is not a new scroll.
+      if (reading?.top === scroller.scrollTop) return;
+      reading = null;
       pinned = atEnd();
-      jump.hidden = pinned;
+      showJump();
     },
     { passive: true },
   );
@@ -105,6 +123,35 @@ export function mountSession(main, side, app, meta) {
     onkeydown: (event) => skills.key(event) || onSendKey(event, send),
   });
   box.value = draft.text;
+
+  // A sidebar/inspector toggle, drag or window resize can rewrap the draft without an input event.
+  // Observe only actual width changes so setting the height cannot start a measurement loop.
+  let boxWidth = 0;
+  const sizes = new ResizeObserver((entries) => {
+    for (const { target, contentRect } of entries) {
+      if (target === box) {
+        const { width } = contentRect;
+        if (width > 0 && width !== boxWidth) {
+          boxWidth = width;
+          const top = box.scrollTop;
+          fitBox(box);
+          box.scrollTop = top;
+          follow();
+        } else {
+          boxWidth = width;
+        }
+      } else {
+        // A fold may have made scrolling possible, without scroll or stream events.
+        if (reading && (!reading.fold.isConnected || reading.fold.closest('.fold:not(.is-open)')) && atEnd(1)) {
+          reading = null;
+          pinned = true;
+        }
+        showJump();
+      }
+    }
+  });
+  sizes.observe(timelineEl);
+  sizes.observe(box);
   // Skills go with the next message, as commands typed into the box. What the session has is on
   // for good, and the conventional loop takes none.
   const skills = skillCommands({
@@ -350,6 +397,7 @@ export function mountSession(main, side, app, meta) {
     if (sent) {
       skills.remove(sent.skills);
       files.remove(sent.files);
+      reading = null;
       pinned = true;
       return; // Draw once sending is cleared in the completion path.
     }
@@ -372,6 +420,7 @@ export function mountSession(main, side, app, meta) {
     unmount() {
       gone = true;
       unlisten();
+      sizes.disconnect();
       clearInterval(ticker);
       cancelAnimationFrame(frame);
       places.set(entry.id, { pinned, top: scroller.scrollTop });
