@@ -12,7 +12,7 @@ use crossterm::event::{self as term, Event as TermEvent, KeyCode, KeyEventKind, 
 use crossterm::{execute, terminal};
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    Completer, CompletionResult, DefaultHinter, EditCommand, EditMode, Emacs, ExampleHighlighter,
+    Completer, CompletionResult, EditCommand, EditMode, Emacs, ExampleHighlighter,
     FileBackedHistory, Highlighter, IdeMenu, MenuBuilder, Prompt, PromptEditMode,
     PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
     ReedlineRawEvent, Signal, Span, StatusLine, StyledText, Suggestion, ValidationResult,
@@ -234,7 +234,7 @@ fn width() -> usize {
 
 /// A one-cell inset on each side, as in the Sage information banner.
 fn rounded_box(rows: Vec<(String, String)>, inner: usize, paint: &Paint) -> Vec<String> {
-    let edge = |s: &str| paint.dim(s);
+    let edge = |s: &str| paint.wrap(&format!("38;5;{ACCENT}"), s);
     let border = "─".repeat(inner + 2);
     let mut result = Vec::with_capacity(rows.len() + 2);
     result.push(edge(&format!("╭{border}╮")));
@@ -585,21 +585,15 @@ fn sent_style() -> Style {
 // would wrap on terminals with automatic margins.
 const GRAY_ROW: &str = "\x1b[48;5;236m\x1b[2K\x1b[0m";
 
-fn sent_half_row(glyph: char, columns: usize) {
-    // CR cancels terminal wrap-pending after writing the last cell, before
-    // LF advances. A single foreground run keeps half blocks flush together.
-    eprint!(
-        "\x1b[49;38;5;{SENT_GRAY_INDEX}m{}\x1b[0m\r\n",
-        glyph.to_string().repeat(columns)
-    );
-}
-
 fn sent_message(text: &str, rewind_blank: bool) {
     let columns = terminal::size().map_or(80, |(w, _)| usize::from(w)).max(1);
     if rewind_blank {
         eprint!("\x1b[1A\r");
     }
-    sent_half_row('▄', columns);
+    eprint!("\x1b[?2026h");
+    // Use the same background fill on all rows so Windows Terminal extends
+    // the padding along with the text when it reflows old messages.
+    eprintln!("{GRAY_ROW}");
     for (i, row) in markdown::literal(text, columns.saturating_sub(6).max(1))
         .iter()
         .enumerate()
@@ -615,7 +609,8 @@ fn sent_message(text: &str, rewind_blank: bool) {
             sent_style().paint(row)
         );
     }
-    sent_half_row('▀', columns);
+    eprintln!("{GRAY_ROW}");
+    eprint!("\x1b[?2026l");
 }
 
 struct ActivityData {
@@ -785,12 +780,28 @@ impl StatusLine for Footer {
         // The picker replaces the usual footer. Reserve its footprint before
         // opening it so the conversation stays anchored even at the bottom.
         if line.starts_with('/') && !line.starts_with("//") {
+            if let Some((name, _)) = line[1..].split_once(' ')
+                && let Some(cmd) = COMMANDS
+                    .iter()
+                    .find(|c| c.name == name && !c.args.is_empty())
+            {
+                let hint = format!("  {}  {}", cmd.args, cmd.about);
+                return Paint { on: self.color }.dim(markdown::clip(&hint, columns - 1));
+            }
             let hint = markdown::clip("  ↑ ↓ browse    Enter select    Esc dismiss", columns - 1);
             return Paint { on: self.color }.dim(hint);
         }
         let rule = "─".repeat(columns - 1);
         let available = columns - 4;
-        let info = one_line(&self.view.lock().unwrap().footer, available);
+        let view = self.view.lock().unwrap();
+        let mut footer = view.footer.clone();
+        if markdown::clip(&footer, available) != footer
+            && let Some(folder) = view.cwd.file_name()
+        {
+            let short = format!("…{}{}", std::path::MAIN_SEPARATOR, folder.to_string_lossy());
+            footer = footer.replacen(&tilde(&view.cwd), &short, 1);
+        }
+        let info = one_line(&footer, available);
         let info = markdown::clip(&info, available);
         let padding = "\n ".repeat(usize::from(MENU_ROWS - 1));
         format!(
@@ -996,9 +1007,6 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
         .with_history(history)
         .with_history_exclusion_prefix(Some(" ".into()))
-        .with_hinter(Box::new(
-            DefaultHinter::default().with_style(Style::new().dimmed()),
-        ))
         .with_validator(Box::new(Continues(view.clone(), color)))
         .with_highlighter(Box::new(SentHighlight(
             view.clone(),
@@ -1103,7 +1111,7 @@ pub(crate) fn read_secret() -> Option<String> {
 struct Spinner {
     on: bool,
     shown: bool,
-    frame: usize,
+    last_text: String,
     since: Instant,
     doing: String,
     color: bool,
@@ -1118,14 +1126,13 @@ impl Drop for Spinner {
 }
 
 impl Spinner {
-    const FRAMES: [&'static str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
     fn draw(&mut self, counts: &activity::Counts) {
         if !self.on {
             return;
         }
+        let mut output = String::new();
         if !self.shown {
-            eprint!("\x1b[?25l");
+            output.push_str("\x1b[?25l");
             let (cols, height) = terminal::size().unwrap_or((80, 24));
             let max_rows = (height as usize).saturating_sub(5);
             let mut rows = VecDeque::new();
@@ -1144,11 +1151,9 @@ impl Spinner {
             }
             self.displayed = rows.len();
             for row in rows {
-                eprintln!("  {row}");
+                output.push_str(&format!("  {row}\r\n"));
             }
         }
-        let frame = Self::FRAMES[self.frame % Self::FRAMES.len()];
-        self.frame += 1;
         let secs = self.since.elapsed().as_secs();
         let mut detail = counts.description();
         if !detail.is_empty() {
@@ -1158,12 +1163,22 @@ impl Spinner {
             &format!("{}{detail} · {secs}s · ctrl-c stops", self.doing),
             width().saturating_sub(6),
         );
-        if self.color {
-            eprint!("\r\x1b[2K  \x1b[38;5;{ACCENT}m{frame}\x1b[0m \x1b[2m{text}\x1b[0m");
-        } else {
-            eprint!("\r\x1b[2K  {frame} {text}");
+        // A terminal can present each write. Never blank a live status before replacing it.
+        if self.shown && text == self.last_text {
+            return;
         }
-        let _ = std::io::stderr().flush();
+        if self.color {
+            if self.shown {
+                output.push_str("\r\x1b[4C");
+            } else {
+                output.push_str(&format!("  \x1b[38;5;{ACCENT}m●\x1b[0m "));
+            }
+            output.push_str(&format!("\x1b[2m{text}\x1b[0m\x1b[K"));
+        } else {
+            output.push_str(&format!("\r  * {text}\x1b[K"));
+        }
+        self.last_text = text;
+        let _ = std::io::stderr().lock().write_all(output.as_bytes());
         self.shown = true;
     }
 
@@ -1172,6 +1187,8 @@ impl Spinner {
         if message.is_empty() || self.updates.back().is_some_and(|s| s == message) {
             return;
         }
+        // Hold the previous progress block on screen until the new one is ready.
+        eprint!("\x1b[?2026h");
         self.erase();
         self.updates.push_back(message.to_owned());
         let limit = terminal::size().map_or(24, |(_, h)| h as usize);
@@ -1179,6 +1196,7 @@ impl Spinner {
             self.updates.pop_front();
         }
         self.draw(counts);
+        eprint!("\x1b[?2026l");
     }
 
     fn erase(&mut self) {
@@ -1325,7 +1343,7 @@ impl Chat {
     fn refresh(&self) {
         let state = self.h.state();
         let (provider, model) = self.target();
-        let mut parts = vec![tilde(&self.cwd)];
+        let mut parts = Vec::new();
         match (&provider, &model) {
             (Some(p), Some(m)) => parts.push(format!("{m} via {p}")),
             (Some(p), None) => parts.push(format!("via {p}")),
@@ -1333,6 +1351,7 @@ impl Chat {
         }
         parts.push(format!("effort {}", self.effort_label()));
         parts.push(format!("permissions {}", self.autonomy));
+        parts.push(tilde(&self.cwd));
         if let Some(meta) = self.meta() {
             parts.push(format!("session {}", short(&meta.id)));
         } else {
@@ -1369,6 +1388,75 @@ impl Chat {
         };
     }
 
+    fn effort_row(&self) -> String {
+        let mode = match self.start.mode.as_deref() {
+            Some(mode) if mode != "sage" => format!(" · mode {mode}"),
+            _ => String::new(),
+        };
+        format!(
+            "{}{mode} · permissions {}",
+            self.effort_label(),
+            self.autonomy
+        )
+    }
+
+    #[cfg(windows)]
+    fn update_banner(&self) {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReadConsoleOutputCharacterW(
+                handle: *mut std::ffi::c_void,
+                buf: *mut u16,
+                len: u32,
+                coord: u32,
+                read: *mut u32,
+            ) -> i32;
+        }
+        let Ok((cols, rows)) = terminal::size() else {
+            return;
+        };
+        let mut buf = vec![0u16; usize::from(cols.min(100))];
+        let handle = std::io::stderr().as_raw_handle();
+        let mut read = 0;
+        for y in 0..rows {
+            // SAFETY: stderr stays open, the buffer has len writable UTF-16
+            // units, and read is a writable DWORD. COORD packs x=0 and y.
+            if unsafe {
+                ReadConsoleOutputCharacterW(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    u32::from(y) << 16,
+                    &mut read,
+                )
+            } == 0
+            {
+                return;
+            }
+            let line = String::from_utf16_lossy(&buf[..read as usize]);
+            let Some(rest) = line.strip_prefix("│   effort  ") else {
+                continue;
+            };
+            let Some((old, _)) = rest.split_once('│') else {
+                continue;
+            };
+            if !old.contains(" · permissions ") {
+                continue;
+            }
+            let label = self.effort_row();
+            if label.width() > old.width() {
+                return;
+            }
+            let padding = " ".repeat(old.width().saturating_sub(label.width()));
+            eprint!("\x1b7\x1b[{};13H{label}{padding}\x1b8", y + 1);
+            return;
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn update_banner(&self) {}
+
     fn banner(&self) {
         let state = self.h.state();
         let (provider, model) = self.target();
@@ -1397,16 +1485,7 @@ impl Chat {
                 )
             },
             {
-                // The mode is a developer option: shown only when one was set that is not the default.
-                let mode = match self.start.mode.as_deref() {
-                    Some(mode) if mode != "sage" => format!(" · mode {mode}"),
-                    _ => String::new(),
-                };
-                let text = format!(
-                    "{}{mode} · permissions {}",
-                    self.effort_label(),
-                    self.autonomy
-                );
+                let text = self.effort_row();
                 (
                     format!("  effort  {text}"),
                     format!("  {}  {text}", self.paint.dim("effort")),
@@ -1676,6 +1755,7 @@ impl Chat {
             ..Changes::default()
         };
         self.cwd = PathBuf::from(&meta.cwd);
+        self.update_banner();
         self.ok(&format!(
             "continuing “{}” · {} turns · {}",
             meta.title,
@@ -1971,6 +2051,7 @@ impl Chat {
             self.pending.effort = Some(value.into());
         }
         let _ = self.h.set_defaults(None, None, Some(value.into()));
+        self.update_banner();
         self.ok(&format!("effort {arg}"));
     }
 
@@ -1982,6 +2063,7 @@ impl Chat {
             )),
             "sage" | "default" => {
                 self.start.mode = Some(arg.into());
+                self.update_banner();
                 self.ok(&format!("mode {arg} for new sessions"));
                 if self.session.is_some() {
                     self.note("this session keeps its mode: /new starts one in the new mode");
@@ -2007,6 +2089,7 @@ impl Chat {
                         "Permissions changed for this chat only. Could not save ({e})"
                     ));
                 }
+                self.update_banner();
                 if self.session.is_some() {
                     self.pending.autonomy = Some(arg.into());
                 }
@@ -2055,6 +2138,7 @@ impl Chat {
         match sage_core::util::canonical(&path) {
             Ok(dir) if dir.is_dir() => {
                 self.cwd = dir;
+                self.update_banner();
                 self.ok(&format!("folder {}", tilde(&self.cwd)));
                 if self.session.take().is_some() {
                     self.pending = Changes::default();
@@ -2272,7 +2356,7 @@ impl Chat {
             updates: VecDeque::new(),
             displayed: 0,
             shown: false,
-            frame: 0,
+            last_text: String::new(),
             since: started,
             doing: "starting".into(),
         };
@@ -2283,6 +2367,7 @@ impl Chat {
         let mut stopping = false;
         let mut awaiting: Option<PendingApproval> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut interrupt = Box::pin(tokio::signal::ctrl_c());
         eprintln!();
         spinner.draw(&counts);
@@ -2629,16 +2714,18 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         }
         chat.message(&first).await;
     }
+    let mut reuse_prompt = false;
     loop {
         chat.refresh();
         // follow() already left a blank row below the sent message. Put a
         // live reply at the spinner's cleared position, not a row below it.
-        if view
-            .lock()
-            .unwrap()
-            .live_reply
-            .as_ref()
-            .is_none_or(|reply| reply.placement != ReplyPlacement::InPlace)
+        if !std::mem::take(&mut reuse_prompt)
+            && view
+                .lock()
+                .unwrap()
+                .live_reply
+                .as_ref()
+                .is_none_or(|reply| reply.placement != ReplyPlacement::InPlace)
         {
             eprintln!();
         }
@@ -2695,6 +2782,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         chat.quitting = false;
         let text = text.trim();
         if text.is_empty() {
+            // Reedline has advanced one row. Reuse the empty prompt in place.
+            eprint!("\x1b[1A\r\x1b[2K");
+            reuse_prompt = true;
             continue;
         }
         if let Flow::Quit = chat.line(text).await {
@@ -2713,6 +2803,31 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_hints_remain_visible_while_typing_arguments() {
+        let mut footer = Footer {
+            view: Arc::new(Mutex::new(View::default())),
+            color: false,
+        };
+        for (line, expected) in [
+            ("/permissions ", "[auto|ask]"),
+            ("/permissions a", "[auto|ask]"),
+            ("/effort h", "[auto|low|high|max]"),
+            ("/progress ", "[on|off]"),
+        ] {
+            assert!(
+                footer
+                    .status(line, line.len(), 80, false)
+                    .contains(expected)
+            );
+        }
+        assert!(
+            !footer
+                .status("//permissions ", 14, 80, false)
+                .contains("[auto|ask]")
+        );
+    }
 
     #[test]
     fn chat_permissions_persist_and_ask_overrides_without_writing() {
