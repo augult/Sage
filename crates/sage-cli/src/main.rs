@@ -237,30 +237,37 @@ impl Printer {
     }
 
     fn print(&mut self, ev: &Event) {
+        self.emit(ev, |line| eprintln!("{line}"));
+    }
+
+    fn emit(&mut self, ev: &Event, mut output: impl FnMut(std::fmt::Arguments<'_>)) {
+        macro_rules! out {
+            ($($arg:tt)*) => { output(format_args!($($arg)*)) }
+        }
         let p = &self.paint;
         match &ev.kind {
             EventKind::SessionStart { id, cwd, provider, model, effort, mode, simulated, skills, .. } => {
                 let sim = if *simulated { p.yellow("  [simulated model]") } else { String::new() };
                 let skills = if skills.is_empty() { String::new() } else { format!(" · skills: {}", skills.join(", ")) };
-                eprintln!("{} {model} via {provider} · effort {effort} · {mode}{skills}{sim}\n{}", p.bold("sage"), p.dim(&format!("{cwd} · session {id}")));
+                out!("{} {model} via {provider} · effort {effort} · {mode}{skills}{sim}\n{}", p.bold("sage"), p.dim(&format!("{cwd} · session {id}")));
             }
-            EventKind::Env { text } if self.verbose => eprintln!("{}", p.dim(&indent(text, "  ", 12))),
-            EventKind::Retry { attempt, wait_ms, reason, .. } => eprintln!("  {}", p.yellow(&format!("provider hiccup (attempt {attempt}): {reason} — retrying in {}", fmt_duration(*wait_ms)))),
+            EventKind::Env { text } if self.verbose => out!("{}", p.dim(&indent(text, "  ", 12))),
+            EventKind::Retry { attempt, wait_ms, reason, .. } => out!("  {}", p.yellow(&format!("provider hiccup (attempt {attempt}): {reason} — retrying in {}", fmt_duration(*wait_ms)))),
             EventKind::Model { turn, content, reasoning, usage, ms, repairs, .. } => {
                 let fixed = if *repairs > 0 { format!(" · {repairs} repaired") } else { String::new() };
-                eprintln!(
+                out!(
                     "{} {}",
                     p.cyan(&format!("▸ {turn}")),
                     p.dim(&format!("{} · in {} ({} cached) · out {} ({} thinking){fixed}", fmt_duration(*ms), k(usage.prompt), pct(usage.cached, usage.prompt), k(usage.output), k(usage.reasoning)))
                 );
                 if self.verbose && !reasoning.trim().is_empty() {
-                    eprintln!("{}", p.dim(&indent(reasoning.trim(), "    ~ ", 14)));
+                    out!("{}", p.dim(&indent(reasoning.trim(), "    ~ ", 14)));
                 }
                 if !content.trim().is_empty() {
-                    eprintln!("{}", indent(content.trim(), "    ", 40));
+                    out!("{}", indent(content.trim(), "    ", 40));
                 }
             }
-            EventKind::Cache { verdict: CacheVerdict::Bust, .. } => eprintln!("    {}", p.yellow("the start of the prompt changed (old output trimmed, or a tool added): the provider cache restarts from there")),
+            EventKind::Cache { verdict: CacheVerdict::Bust, .. } => out!("    {}", p.yellow("the start of the prompt changed (old output trimmed, or a tool added): the provider cache restarts from there")),
             EventKind::StepStart { tool, summary, expect, .. } => self.pending = Some((tool.clone(), summary.clone(), expect.clone())),
             EventKind::StepEnd { status, observation, ms, violations, .. } => {
                 let (tool, summary, expect) = self.pending.take().unwrap_or_default();
@@ -274,40 +281,40 @@ impl Printer {
                 };
                 let predicted = expect.map(|e| p.dim(&format!("  ⟨expect {e}⟩"))).unwrap_or_default();
                 let took = if *ms >= 100 { p.dim(&format!("  {}", fmt_duration(*ms))) } else { String::new() };
-                eprintln!("    {mark} {tool:<6} {summary}{predicted}{took}");
+                out!("    {mark} {tool:<6} {summary}{predicted}{took}");
                 match status {
                     StepStatus::Surprise | StepStatus::Error | StepStatus::Denied | StepStatus::Running => {
                         if !violations.is_empty() {
-                            eprintln!("        {}", p.red(&fit(&violations.join("; "), self.width.saturating_sub(8))));
+                            out!("        {}", p.red(&fit(&violations.join("; "), self.width.saturating_sub(8))));
                         }
-                        eprintln!("{}", p.dim(&fit(&indent(observation, "        | ", if self.verbose { 60 } else { 12 }), self.width)));
+                        out!("{}", p.dim(&fit(&indent(observation, "        | ", if self.verbose { 60 } else { 12 }), self.width)));
                     }
-                    StepStatus::Ok if self.verbose => eprintln!("{}", p.dim(&indent(observation, "        | ", 30))),
+                    StepStatus::Ok if self.verbose => out!("{}", p.dim(&indent(observation, "        | ", 30))),
                     _ => {}
                 }
             }
             EventKind::Watch { detail, name, .. } => {
                 let line = if detail.is_empty() { format!("watch {name}: still passing") } else { detail.lines().next().unwrap_or("").to_string() };
-                eprintln!("    {} {line}", p.cyan("◦"));
+                out!("    {} {line}", p.cyan("◦"));
             }
-            EventKind::Note { text, .. } => eprintln!("    {} {}", p.yellow("◦"), p.yellow(text)),
-            EventKind::Goal { state, text, detail } => eprintln!("    {} {}", p.cyan("◎"), goal_line(*state, text, detail)),
-            EventKind::Resumed { cut_off, .. } => eprintln!("    {} {}", p.cyan("↻"), p.dim(if *cut_off { "session restored after a restart; the run before was cut off" } else { "session restored after a restart" })),
-            EventKind::Effort { from, to, reason, .. } => eprintln!("    {} effort {from} → {to} ({reason})", p.yellow("◦")),
+            EventKind::Note { text, .. } => out!("    {} {}", p.yellow("◦"), p.yellow(text)),
+            EventKind::Goal { state, text, detail } => out!("    {} {}", p.cyan("◎"), goal_line(*state, text, detail)),
+            EventKind::Resumed { cut_off, .. } => out!("    {} {}", p.cyan("↻"), p.dim(if *cut_off { "session restored after a restart; the run before was cut off" } else { "session restored after a restart" })),
+            EventKind::Effort { from, to, reason, .. } => out!("    {} effort {from} → {to} ({reason})", p.yellow("◦")),
             EventKind::Settings { model, effort, autonomy, .. } => {
                 let changed: Vec<String> = [("model", model), ("effort", effort), ("autonomy", autonomy)].iter().filter_map(|(name, value)| value.as_ref().map(|value| format!("{name} {value}"))).collect();
-                eprintln!("    {} now {}", p.yellow("◦"), changed.join(", "));
+                out!("    {} now {}", p.yellow("◦"), changed.join(", "));
             }
-            EventKind::Decay { messages, dropped_tokens, reason, .. } => eprintln!("    {} trimmed {messages} old observations (~{} tokens): {reason}", p.yellow("◦"), k(*dropped_tokens)),
-            EventKind::Approval { tool, summary, reason, .. } => eprintln!("    {} approval needed for {tool} {summary} ({reason})", p.yellow("?")),
+            EventKind::Decay { messages, dropped_tokens, reason, .. } => out!("    {} trimmed {messages} old observations (~{} tokens): {reason}", p.yellow("◦"), k(*dropped_tokens)),
+            EventKind::Approval { tool, summary, reason, .. } => out!("    {} approval needed for {tool} {summary} ({reason})", p.yellow("?")),
             EventKind::Question { question, choices, .. } => {
-                eprintln!("    {} {question}", p.cyan("?"));
+                out!("    {} {question}", p.cyan("?"));
                 for (at, choice) in choices.iter().enumerate() {
                     let hint = if choice.hint.is_empty() { String::new() } else { format!(" {}", p.dim(&format!("({})", choice.hint))) };
-                    eprintln!("      {}. {}{hint}", at + 1, choice.label);
+                    out!("      {}. {}{hint}", at + 1, choice.label);
                 }
             }
-            EventKind::Error { message } => eprintln!("{} {message}", p.red("error:")),
+            EventKind::Error { message } => out!("{} {message}", p.red("error:")),
             EventKind::Finish { status, summary, verified, evidence } => {
                 let head = match status {
                     FinishStatus::Done if *verified => p.green("✔ done"),
@@ -318,9 +325,9 @@ impl Printer {
                     FinishStatus::Incomplete => p.yellow("■ incomplete"),
                     FinishStatus::Error => p.red("✗ failed"),
                 };
-                eprintln!("{head} {}", p.dim(&format!("({evidence})")));
+                out!("{head} {}", p.dim(&format!("({evidence})")));
                 if !summary.trim().is_empty() {
-                    eprintln!("{}", indent(summary.trim(), "  ", 40));
+                    out!("{}", indent(summary.trim(), "  ", 40));
                 }
             }
             _ => {}
