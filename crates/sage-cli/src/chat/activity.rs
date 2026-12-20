@@ -57,6 +57,42 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
     let Some((status, summary, verified, evidence)) = end(events) else {
         return lines;
     };
+    // The finish summary already explains interrupted runs. Putting a separate
+    // "Stopped"/"Failed" headline above it only repeats the status. Evidence is
+    // still available in /details and the saved log.
+    let diagnostic = events.iter().rev().find_map(|e| match &e.kind {
+        EventKind::Error { message } => Some(message.trim()),
+        _ => None,
+    });
+    let summary = if status == FinishStatus::Error && summary.is_empty() {
+        diagnostic.unwrap_or("")
+    } else {
+        summary
+    };
+    let stopped = match (status, summary) {
+        (FinishStatus::Stopped, "") => Some("Stopped by the user.".into()),
+        (FinishStatus::Stopped, reason) => Some(reason.to_string()),
+        (FinishStatus::Budget, "") => Some("Stopped: the run limit was reached.".into()),
+        (FinishStatus::Budget, reason) if reason.starts_with("Stopped:") => {
+            Some(reason.to_string())
+        }
+        (FinishStatus::Budget, reason) => Some(format!("Run limit reached: {reason}")),
+        (FinishStatus::Incomplete, "") => Some("The task is incomplete.".into()),
+        (FinishStatus::Incomplete, reason) => Some(format!("Incomplete: {reason}")),
+        (FinishStatus::Error, "") => Some("Stopped due to an error.".into()),
+        (FinishStatus::Error, reason) => Some(format!("Stopped due to an error: {reason}")),
+        _ => None,
+    };
+    if let Some(reason) = &stopped {
+        let reason = super::listing::inline(reason);
+        for row in markdown::literal(&reason, width) {
+            lines.push(if status == FinishStatus::Error {
+                p.red(&row)
+            } else {
+                p.yellow(&row)
+            });
+        }
+    }
     let warning = match status {
         FinishStatus::Done if !verified => Some("Unverified"),
         FinishStatus::Yielded
@@ -64,10 +100,6 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
         {
             Some("Unverified")
         }
-        FinishStatus::Stopped => Some("Stopped"),
-        FinishStatus::Budget => Some("Budget reached"),
-        FinishStatus::Incomplete => Some("Incomplete"),
-        FinishStatus::Error => Some("Failed"),
         _ => None,
     };
     if let Some(head) = warning {
@@ -77,11 +109,7 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
             format!("{head} · {}", compact_evidence(evidence))
         };
         for s in markdown::literal(&msg, width) {
-            lines.push(if status == FinishStatus::Error {
-                p.red(&s)
-            } else {
-                p.yellow(&s)
-            });
+            lines.push(p.yellow(&s));
         }
     }
     // A provider error can be followed by a Finish with exactly the same message.
@@ -129,9 +157,7 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
                     .map(|s| p.dim(s)),
             );
         }
-    } else if status == FinishStatus::Error {
-        lines.extend(markdown::literal(summary, width));
-    } else {
+    } else if stopped.is_none() {
         // Finish is the authoritative report, including for a plain Model reply.
         // Never echo that Model event as another answer or cap the answer at 40 lines.
         lines.extend(markdown::render(summary, width, p.on));
@@ -608,7 +634,7 @@ fn tool_card(events: &[Event], entry: &Tool, width: usize, paint: &Paint) -> (Ve
         let label = if waiting(events, i) {
             "Waiting for approval"
         } else {
-            "… Running"
+            "Running"
         };
         return (tool_frame(body, (label, 249), limit, paint), 0);
     };
@@ -918,6 +944,70 @@ mod tests {
                 kind: "test".into(),
                 text: text.into(),
             },
+        }
+    }
+
+    #[test]
+    fn interruptions_have_one_status_reason_in_the_appropriate_color() {
+        let p = Paint { on: true };
+        let scenarios = [
+            (
+                FinishStatus::Stopped,
+                "Stopped by the user.",
+                "Stopped by the user.",
+            ),
+            (
+                FinishStatus::Budget,
+                "Stopped: the time budget was reached.",
+                "Stopped: the time budget was reached.",
+            ),
+            (
+                FinishStatus::Incomplete,
+                "The model did not return a valid result.",
+                "Incomplete: The model did not return a valid result.",
+            ),
+            (
+                FinishStatus::Error,
+                "Connection refused.",
+                "Stopped due to an error: Connection refused.",
+            ),
+            (
+                FinishStatus::Error,
+                "",
+                "Stopped due to an error: Connection refused.",
+            ),
+        ];
+        for (status, summary, expected) in scenarios {
+            let mut events = Vec::new();
+            if status == FinishStatus::Error {
+                events.push(Event {
+                    seq: 1,
+                    ts: 1,
+                    kind: EventKind::Error {
+                        message: "Connection refused.".into(),
+                    },
+                });
+            }
+            events.push(Event {
+                seq: 2,
+                ts: 2,
+                kind: EventKind::Finish {
+                    status,
+                    summary: summary.into(),
+                    verified: true,
+                    evidence: "verified by `a different command`".into(),
+                },
+            });
+            let expected = if status == FinishStatus::Error {
+                p.red(expected)
+            } else {
+                p.yellow(expected)
+            };
+            assert_eq!(answer(&events, 80, &p), [expected]);
+            assert!(
+                markdown::clean(&inline_block(&events, 1, 1, 80, &p, false))
+                    .contains("verified by `a different command`")
+            );
         }
     }
 

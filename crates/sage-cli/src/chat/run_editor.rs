@@ -11,6 +11,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+// A Braille cell is tall and occupies one terminal column in every frame.
+const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const FRAME_MS: u64 = 120;
+
 #[derive(Clone)]
 pub(super) struct Controls {
     pub view: Shared,
@@ -31,7 +35,7 @@ pub(super) struct Running {
     pub note: Option<String>,
     pub warning: Option<String>,
     pub phase: &'static str,
-    pub seconds: u64,
+    elapsed: Duration,
 }
 
 impl Running {
@@ -43,8 +47,23 @@ impl Running {
             note: None,
             warning: None,
             phase: "Starting",
-            seconds: 0,
+            elapsed: Duration::ZERO,
         }
+    }
+
+    pub fn spinner(&self) -> Option<char> {
+        if self.stopping || self.approval.is_some() {
+            return None;
+        }
+        let frame = self.elapsed.as_millis() / u128::from(FRAME_MS);
+        Some(FRAMES[(frame % FRAMES.len() as u128) as usize])
+    }
+
+    fn tick(&mut self, elapsed: Duration) -> bool {
+        let old_frame = self.spinner();
+        let same_second = self.elapsed.as_secs() == elapsed.as_secs();
+        self.elapsed = elapsed;
+        self.spinner() != old_frame || (self.approval.is_none() && !same_second)
     }
 
     pub fn draw(
@@ -70,7 +89,8 @@ impl Running {
         } else {
             format!("{queued} queued")
         };
-        let mut label = format!("  …  {phase} · {}s", self.seconds);
+        let marker = self.spinner().unwrap_or('…');
+        let mut label = format!("  {marker}  {phase} · {}s", self.elapsed.as_secs());
         if queued > 0 {
             label.push_str(&format!(" · {queue}"));
         }
@@ -157,7 +177,7 @@ async fn follow(
         width: 0,
     };
     let started = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(Duration::from_millis(FRAME_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         while let Some(ev) = pending.pop_front() {
@@ -279,11 +299,11 @@ async fn follow(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Outcome::Closed,
             },
             _ = tick.tick() => {
-                let mut view = ui.view.lock().unwrap();
-                if let Some(run) = &mut view.running {
-                    run.seconds = started.elapsed().as_secs();
+                let repaint = ui.view.lock().unwrap().running.as_mut()
+                    .is_some_and(|run| run.tick(started.elapsed()));
+                if repaint {
+                    ui.changed();
                 }
-                ui.changed();
             }
         }
     }
@@ -341,6 +361,41 @@ impl FollowUps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spinner_ticks_in_single_cells_only_when_actively_running() {
+        use unicode_width::UnicodeWidthChar;
+        assert!(FRAMES.iter().all(|c| c.width() == Some(1)));
+        let mut run = Running::new();
+        assert_eq!(run.spinner(), Some(FRAMES[0]));
+        assert!(!run.tick(Duration::from_millis(FRAME_MS - 1)));
+        assert!(run.tick(Duration::from_millis(FRAME_MS)));
+        assert_eq!(run.spinner(), Some(FRAMES[1]));
+        assert!(run.tick(Duration::from_millis(FRAME_MS * FRAMES.len() as u64)));
+        assert_eq!(run.spinner(), Some(FRAMES[0]));
+
+        run.approval = Some(Approval::new(
+            1,
+            "write",
+            "fixture",
+            "fixture",
+            String::new(),
+        ));
+        assert_eq!(run.spinner(), None);
+        assert!(!run.tick(Duration::from_secs(3)));
+        assert!(
+            run.draw(48, 16, 0, false, &Paint { on: false })
+                .join(" ")
+                .contains("F5 allow")
+        );
+
+        run.approval = None;
+        run.stopping = true;
+        assert_eq!(run.spinner(), None);
+        assert!(!run.tick(Duration::from_millis(3300)));
+        assert!(run.tick(Duration::from_secs(4)));
+        assert!(run.draw(48, 16, 0, false, &Paint { on: false })[0].contains("…  Stopping · 4s"));
+    }
 
     #[test]
     fn steering_precedes_ordinary_followups_and_stop_holds_them_all() {
