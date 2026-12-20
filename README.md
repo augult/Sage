@@ -99,7 +99,9 @@ While Sage works, keep typing. **Enter** queues the draft for the next turn. **F
 current run and sends the draft as soon as the session is idle; it doesn't inject text into
 an in-flight model request. **Ctrl+C** stops the run and pauses the queue without clearing your
 draft, and **F7** resumes that queue once idle. Use **F5** to allow or **F6** to deny a displayed
-approval; typing and Enter never approve it. Jobs explicitly started in the background
+approval; typing and Enter never approve it. Commands start collapsed. **Ctrl+O** (or **F2**)
+shows the pending operation without approving it; **PgUp/PgDn** page through long requests.
+Afterward the decision stays in Activity, not in a second command transcript. Jobs explicitly started in the background
 keep their usual lifecycle; stopping the turn does not kill those jobs.
 `/help` lists the rest.
 
