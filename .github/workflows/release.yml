@@ -207,13 +207,12 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A patch release for Sage’s terminal chat, desktop app, and agent harness.
+          A patch release focused on terminal chat.
 
           ## Changes
-          - Terminal chat loads saved sessions and skills when their pickers open, and reuses rendered answers when paging through inline Activity.
-          - Desktop chat preserves draft attachments, typed text, and clipboard selection; avoids duplicate session starts and unnecessary idle transcript scans.
-          - Completed provider replies survive a late disconnect. Interrupted session logs replay their valid events, and invalid follow-ups leave stored sessions untouched.
-          - Workspace verification respects scan budgets and tracks staged renames and unusual paths correctly. Unattended local goal commands return without hanging.
+          - Tool approval prompts start collapsed. **Ctrl+O** or **F2** opens the full command, including multiline requests. **F5** allows and **F6** denies. Completed commands and their outcomes stay in Activity instead of being printed twice.
+          - The composer stays visible while Sage works. **Enter** queues a follow-up; **F3** stops the current turn and sends your draft once the session is idle.
+          - **Ctrl+C** stops the current turn and pauses the queue without clearing your draft. **F7** resumes a paused queue. Typing and Enter never authorize a tool request.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.

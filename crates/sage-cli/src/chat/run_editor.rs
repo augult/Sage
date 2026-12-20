@@ -1,3 +1,4 @@
+use super::approval::{Approval, operation};
 use super::{LiveReply, Paint, RepaintSignal, Shared, markdown, sent_rows, width};
 use crate::{Printer, goal_line};
 use reedline::ExternalOutput;
@@ -42,7 +43,7 @@ impl Controls {
 
 pub(super) struct Running {
     pub question: Option<String>,
-    pub approval: Option<u64>,
+    pub approval: Option<Approval>,
     pub stopping: bool,
     pub steering: bool,
     pub note: Option<String>,
@@ -104,14 +105,20 @@ impl Running {
             format!("{queued} queued")
         };
         let label = format!("  {phase} · {}s · {queue}", self.seconds);
-        let keys = if self.approval.is_some() && !self.stopping {
-            "  F5 allow · F6 deny · Enter queue · F3 steer"
-        } else {
-            "  Enter queue · F3 steer · Ctrl+C stop"
-        };
         let limit = columns.saturating_sub(1);
-        lines.push(paint.dim(markdown::clip(&label, limit)));
-        lines.push(paint.dim(markdown::clip(keys, limit)));
+        if let Some(approval) = self.approval.as_mut().filter(|_| !self.stopping) {
+            let available = rows.saturating_sub(lines.len() + 5);
+            lines.extend(approval.render(columns, available, paint));
+            if queued > 0 {
+                lines.push(paint.dim(&format!("  {queue}")));
+            }
+        } else {
+            lines.push(paint.dim(markdown::clip(&label, limit)));
+            lines.push(paint.dim(markdown::clip(
+                "  Enter queue · F3 steer · Ctrl+C stop",
+                limit,
+            )));
+        }
         if let Some(warning) = &self.warning {
             lines.push(paint.yellow(markdown::clip(warning, limit)));
         } else if let Some(note) = &self.note
@@ -220,7 +227,9 @@ async fn follow(
                     changed = true;
                 }
                 match &ev.kind {
-                    EventKind::ApprovalResolved { id, .. } if run.approval == Some(*id) => {
+                    EventKind::ApprovalResolved { id, .. }
+                        if run.approval.as_ref().is_some_and(|p| p.id == *id) =>
+                    {
                         run.approval = None;
                         changed = true;
                     }
@@ -254,33 +263,21 @@ async fn follow(
                 }
                 EventKind::Approval {
                     id,
+                    turn,
                     tool,
                     summary,
                     reason,
-                    ..
                 } => {
-                    // The full operation goes in the normal scrollback; approval
-                    // never relies on a clipped summary in the live composer.
-                    publish(
-                        ui,
-                        vec![
-                            format!(
-                                "  Approval needed: {} {}",
-                                markdown::clean(tool),
-                                markdown::clean(summary)
-                            ),
-                            format!("  {}", markdown::clean(reason)),
-                        ],
-                    );
+                    let body = operation(&events, *turn, tool, summary);
                     if let Some(run) = &mut ui.view.lock().unwrap().running {
-                        run.approval = Some(*id);
+                        run.warning = None;
+                        run.approval = Some(Approval::new(*id, tool, summary, reason, body));
                         changed = true;
                     }
                 }
-                EventKind::ApprovalResolved { allow, .. } => publish(
-                    ui,
-                    vec![format!("  {}", if *allow { "Approved" } else { "Denied" })],
-                ),
+                // The decision is already part of the Activity record. Do not print a
+                // second, permanent prompt or push the question out of the repaintable area.
+                EventKind::ApprovalResolved { .. } => {}
                 EventKind::Model { reasoning, .. } if verbose && !reasoning.trim().is_empty() => {
                     let cleaned = markdown::clean(reasoning.trim());
                     publish(ui, vec![crate::indent(&cleaned, "    ~ ", 14)]);

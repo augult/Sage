@@ -5,6 +5,7 @@
 //! a question the model asks is answered with the next message (a number picks a choice).
 
 mod activity;
+mod approval;
 mod markdown;
 mod run_editor;
 #[cfg(windows)]
@@ -1061,13 +1062,16 @@ impl EditMode for Keys {
         if let TermEvent::Key(key) = &event
             && key.modifiers.is_empty()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-            && self
-                .view
-                .lock()
-                .unwrap()
-                .live_reply
-                .as_ref()
-                .is_some_and(|reply| reply.open)
+            && {
+                let view = self.view.lock().unwrap();
+                view.running
+                    .as_ref()
+                    .and_then(|run| run.approval.as_ref())
+                    .map_or_else(
+                        || view.live_reply.as_ref().is_some_and(|reply| reply.open),
+                        |approval| approval.open,
+                    )
+            }
         {
             let command = if key.code == KeyCode::PageUp {
                 "activity-prev"
@@ -1632,7 +1636,10 @@ impl Chat {
                 "run a shell command yourself; the model does not see it",
             ),
             ("Tab", "complete a command, an argument or a path"),
-            ("Ctrl-O, F2", "open or close Activity for the latest reply"),
+            (
+                "Ctrl-O, F2",
+                "inspect a pending command or toggle the latest Activity",
+            ),
             ("PgUp, PgDn", "page through Activity while it is open"),
             ("Ctrl-R", "search earlier messages"),
             ("Alt-Enter, \\", "new line"),
@@ -2110,18 +2117,17 @@ impl Chat {
         match command {
             "run-keep" => self.run_notice("Ctrl+C stops the run and keeps your draft."),
             "run-allow" | "run-deny" => {
-                let pending = self
-                    .view
-                    .lock()
-                    .unwrap()
-                    .running
-                    .as_ref()
-                    .and_then(|run| (!run.stopping).then_some(run.approval).flatten());
+                let pending = self.view.lock().unwrap().running.as_ref().and_then(|run| {
+                    run.approval
+                        .as_ref()
+                        .filter(|_| !run.stopping)
+                        .map(|p| p.id)
+                });
                 if let Some(approval) = pending {
                     let result = self.h.approve(id, approval, command == "run-allow");
                     if result.is_ok() {
                         if let Some(run) = &mut self.view.lock().unwrap().running
-                            && run.approval == Some(approval)
+                            && run.approval.as_ref().is_some_and(|p| p.id == approval)
                         {
                             run.approval = None;
                         }
@@ -2213,7 +2219,18 @@ impl Chat {
         ) {
             return false;
         }
-        if let Some(reply) = &mut self.view.lock().unwrap().live_reply {
+        let mut view = self.view.lock().unwrap();
+        if let Some(p) = view.running.as_mut().and_then(|run| run.approval.as_mut()) {
+            match command {
+                "activity-toggle" => {
+                    p.open = !p.open;
+                    p.page = 0;
+                }
+                "activity-prev" if p.open => p.page = p.page.saturating_sub(1),
+                "activity-next" if p.open => p.page = p.page.saturating_add(1),
+                _ => {}
+            }
+        } else if let Some(reply) = &mut view.live_reply {
             match command {
                 "activity-toggle" if reply.open => reply.close(),
                 "activity-toggle" => reply.open = true,

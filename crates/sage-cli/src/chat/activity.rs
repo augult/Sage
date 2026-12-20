@@ -26,6 +26,9 @@ pub(super) fn replies(events: &[Event]) -> Vec<&[Event]> {
 #[derive(Default)]
 pub(super) struct Counts {
     calls: usize,
+    approved: usize,
+    denied: usize,
+    denied_this_step: bool,
     failed: usize,
     notices: usize,
     checks: usize,
@@ -34,10 +37,18 @@ pub(super) struct Counts {
 impl Counts {
     pub fn record(&mut self, kind: &EventKind) {
         match kind {
+            EventKind::ApprovalResolved { allow: true, .. } => self.approved += 1,
+            EventKind::ApprovalResolved { allow: false, .. } => {
+                self.denied += 1;
+                self.denied_this_step = true;
+            }
+            EventKind::StepStart { .. } => self.denied_this_step = false,
             EventKind::StepEnd { tool, status, .. } => {
                 // Skipped requests, decisions and a final report aren't tool executions.
                 if matches!(status, StepStatus::Skipped | StepStatus::Denied) {
-                    self.notices += 1;
+                    if *status != StepStatus::Denied || !self.denied_this_step {
+                        self.notices += 1;
+                    }
                 } else {
                     if tool != "ask" && tool != "finish" {
                         self.calls += 1;
@@ -63,6 +74,12 @@ impl Counts {
         let mut parts = Vec::new();
         if self.calls > 0 {
             parts.push(format!("Used {}", count(self.calls, "tool")));
+        }
+        if self.denied > 0 {
+            parts.push(format!("{} denied", self.denied));
+        }
+        if self.approved > 0 {
+            parts.push(format!("{} approved", self.approved));
         }
         if self.failed > 0 {
             parts.push(format!("{} failed", self.failed));
@@ -136,6 +153,20 @@ fn end(events: &[Event]) -> Option<(FinishStatus, &str, bool, &str)> {
     })
 }
 
+// Keep the verification state visible without leaking a long command out of
+// the collapsed Activity. The full evidence is still rendered by details().
+fn compact_evidence(evidence: &str) -> String {
+    if evidence.starts_with("not checked since `") && evidence.ends_with('`') {
+        "last command not checked".into()
+    } else if let Some(by) = evidence.strip_prefix("verified by `")
+        && let Some((_, caveat)) = by.rsplit_once('`')
+    {
+        format!("verified by command{caveat}")
+    } else {
+        evidence.into()
+    }
+}
+
 fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
     let mut lines = Vec::new();
     let Some((status, summary, verified, evidence)) = end(events) else {
@@ -158,7 +189,7 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
         let msg = if evidence.is_empty() || evidence == "no changes were made" {
             head.to_string()
         } else {
-            format!("{head} · {evidence}")
+            format!("{head} · {}", compact_evidence(evidence))
         };
         for s in markdown::literal(&msg, width) {
             lines.push(if status == FinishStatus::Error {
@@ -445,7 +476,8 @@ pub(super) fn details(events: &[Event], width: usize, p: &Paint, verbose: bool) 
             });
         }
     };
-    for ev in events {
+    let mut approval_shown = false;
+    for (index, ev) in events.iter().enumerate() {
         match &ev.kind {
             EventKind::Model {
                 turn,
@@ -489,6 +521,7 @@ pub(super) fn details(events: &[Event], width: usize, p: &Paint, verbose: bool) 
                 expect,
                 ..
             } => {
+                approval_shown = false;
                 pending = Some((*turn, *idx, summary, expect.as_deref()));
             }
             EventKind::StepEnd {
@@ -517,6 +550,7 @@ pub(super) fn details(events: &[Event], width: usize, p: &Paint, verbose: bool) 
                     StepStatus::Denied => ("  ⊘ ", "31"),
                     StepStatus::Running => ("  … ", "33"),
                 };
+                let description = if approval_shown { "" } else { description };
                 let expected = expected
                     .map(|s| format!("  ⟨expect {s}⟩"))
                     .unwrap_or_default();
@@ -582,8 +616,14 @@ pub(super) fn details(events: &[Event], width: usize, p: &Paint, verbose: bool) 
                 tool,
                 summary,
                 reason,
+                turn,
                 ..
-            } => push("  ? ", &format!("{tool} {summary} ({reason})"), "33"),
+            } => {
+                let operation = super::approval::operation(&events[..index], *turn, tool, summary);
+                push("  ? ", &format!("{tool} ({reason})"), "33");
+                push("    ", &operation, "");
+                approval_shown = true;
+            }
             EventKind::ApprovalResolved { allow, .. } => {
                 push("    ", if *allow { "Approved" } else { "Denied" }, "2")
             }
@@ -635,6 +675,22 @@ mod tests {
                 text: text.into(),
             },
         }
+    }
+
+    #[test]
+    fn collapsed_evidence_keeps_specific_warnings_and_caveats_without_reprinting_shell() {
+        assert_eq!(
+            compact_evidence("not checked since `long command`"),
+            "last command not checked"
+        );
+        assert_eq!(
+            compact_evidence("verified by `cmd` (partial view)"),
+            "verified by command (partial view)"
+        );
+        assert_eq!(
+            compact_evidence("watch test has no passing result"),
+            "watch test has no passing result"
+        );
     }
 
     #[test]
