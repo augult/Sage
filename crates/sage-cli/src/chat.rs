@@ -680,6 +680,12 @@ impl Prompt for Line {
         };
         Cow::Owned(format!("({failing}search {}) ", search.term))
     }
+    fn get_prompt_color(&self) -> Color {
+        // Reedline paints the whole viewport as its left prompt, even if it
+        // starts midway through an unstyled answer. Its green prompt default
+        // would leak into that text until the next styled row.
+        Color::Default
+    }
     fn get_indicator_color(&self) -> Color {
         Color::Fixed(ACCENT)
     }
@@ -815,6 +821,7 @@ fn live_enter_for(line: &str) -> ReedlineEvent {
 enum LiveInput {
     Chat,
     Read,
+    SetPermissions,
     Queue,
     Wait,
 }
@@ -838,6 +845,9 @@ fn live_input(draft: &str) -> LiveInput {
     }
     let body = &text[1..];
     let (name, arg) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    if matches!(name, "permissions" | "autonomy") && matches!(arg.trim(), "ask" | "auto") {
+        return LiveInput::SetPermissions;
+    }
     match (name, arg.trim().is_empty()) {
         (
             "help" | "?" | "commands" | "status" | "cost" | "stats" | "usage" | "tools"
@@ -850,8 +860,7 @@ fn live_input(draft: &str) -> LiveInput {
             true,
         ) => LiveInput::Read,
         (
-            "effort" | "mode" | "permissions" | "autonomy" | "provider" | "providers" | "model"
-            | "models" | "skills" | "skill",
+            "effort" | "mode" | "provider" | "providers" | "model" | "models" | "skills" | "skill",
             false,
         )
         | ("rename" | "progress" | "verbose", _) => LiveInput::Queue,
@@ -1908,12 +1917,15 @@ impl Chat {
                 let item = match input {
                     LiveInput::Chat => Queued::Message(text.to_owned()),
                     LiveInput::Queue => Queued::Command(text.to_owned()),
-                    LiveInput::Read => {
+                    LiveInput::Read | LiveInput::SetPermissions => {
                         editor.run_edit_commands(&[EditCommand::Clear]);
                         if let Some(run) = &mut self.view.lock().unwrap().running {
                             run.warning = None;
                         }
                         self.editor_command(text);
+                        if input == LiveInput::SetPermissions {
+                            self.refresh();
+                        }
                         return true;
                     }
                     LiveInput::Wait => {
@@ -2197,6 +2209,19 @@ impl Chat {
                 self.autonomy
             )),
             "auto" | "ask" => {
+                if self.active.is_some()
+                    && let Some(id) = &self.session
+                {
+                    use sage_core::script::Autonomy;
+                    let mode = if arg == "ask" {
+                        Autonomy::Ask
+                    } else {
+                        Autonomy::Auto
+                    };
+                    if let Err(problem) = self.h.set_live_autonomy(id, mode) {
+                        return self.fail(&problem);
+                    }
+                }
                 self.start.autonomy = Some(arg.into());
                 self.autonomy = arg.into();
                 if let Err(e) =
@@ -2779,7 +2804,10 @@ mod tests {
             ("/status", LiveInput::Read),
             ("/permissions ", LiveInput::Read),
             ("/model", LiveInput::Read),
-            ("/permissions ask", LiveInput::Queue),
+            ("/permissions ask", LiveInput::SetPermissions),
+            ("/permissions auto", LiveInput::SetPermissions),
+            ("/autonomy auto", LiveInput::SetPermissions),
+            ("/permissions auto now", LiveInput::Wait),
             ("/model foo", LiveInput::Queue),
             ("/new", LiveInput::Wait),
             ("/resume a", LiveInput::Wait),

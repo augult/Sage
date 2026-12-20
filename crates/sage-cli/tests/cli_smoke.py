@@ -23,7 +23,9 @@ class LocalModel(http.server.BaseHTTPRequestHandler):
     fail = threading.Event()
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = request["messages"]
+        user = max(i for i, message in enumerate(messages) if message["role"] == "user")
         if self.hold.is_set():
             self.entered.set()
             self.release.wait(timeout=20)
@@ -32,7 +34,22 @@ class LocalModel(http.server.BaseHTTPRequestHandler):
             self.send_response(400)
         else:
             message = {"role": "assistant", "content": "Which filename should I use?"}
-            body = json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}).encode()
+            reason = "stop"
+            if "live-approval-fixture" in str(messages[user]["content"]) and not any(
+                item["role"] == "tool" for item in messages[user + 1:]
+            ):
+                # The last command deliberately triggers the disk-write tripwire, but
+                # is just an echo even if the implementation under test is broken.
+                actions = [("write", {"path": "one.txt", "content": "one"}),
+                           ("write", {"path": "two.txt", "content": "two"}),
+                           ("shell", {"cmd": "echo mkfs-tripwire-fixture"})]
+                message = {"role": "assistant", "tool_calls": [
+                    {"id": f"fixture-{i}", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args)}}
+                    for i, (name, args) in enumerate(actions)
+                ]}
+                reason = "tool_calls"
+            body = json.dumps({"choices": [{"message": message, "finish_reason": reason}]}).encode()
             self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -164,11 +181,14 @@ def live_draft(binary, env, work, home, size):
             os.write(master, b"\r")
             pump_until(lambda: b"version" in screen[mark:])
             assert not LocalModel.release.is_set(), "status command waited for the model"
+            os.write(master, b"/permissions auto\r")
+            pump_until(lambda: (home / "cli-permissions.txt").exists())
+            assert (home / "cli-permissions.txt").read_text() == "auto"
             os.write(master, b"/permissions ask\r")
-            pump_until(lambda: b"1 queued" in screen[mark:])
-            assert not (home / "cli-permissions.txt").exists()
+            pump_until(lambda: (home / "cli-permissions.txt").read_text() == "ask")
+            assert not LocalModel.release.is_set(), "permission command waited for the model"
             os.write(master, b"queued PTY follow-up\r")
-            pump_until(lambda: b"2 queued" in screen)
+            pump_until(lambda: b"1 queued" in screen)
             os.write(master, b"unsubmitted draft")
             pump_until(lambda: b"unsubmitted draft" in screen)
             queued_users = [ev["text"] for ev in events() if ev["type"] == "user"]
@@ -196,7 +216,7 @@ def paused_command(binary, env, work, home, *, fail):
     """Stop/error holds commands until F7 and never moves the queue to another session."""
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    applied = home / "cli-permissions.txt"
+    applied = home / "cli-progress.txt"
     LocalModel.release.clear()
     LocalModel.entered.clear()
     LocalModel.hold.set()
@@ -222,7 +242,7 @@ def paused_command(binary, env, work, home, *, fail):
         until(b"\x1b[?2004h")
         os.write(master, b"Hold before queueing a command\r")
         until(b"Enter queue")
-        os.write(master, b"/permissions ask\r")
+        os.write(master, b"/progress off\r")
         until(b"1 queued")
         assert not applied.exists()
         os.write(master, b"saved draft")
@@ -245,8 +265,8 @@ def paused_command(binary, env, work, home, *, fail):
         os.write(master, b"/resume\r")
         until(b"F7 resume", after=offset)
         os.write(master, b"\x1b[18~")
-        until(b"Sage asks before every edit and command")
-        assert applied.read_text() == "ask"
+        until(b"Midway messages off")
+        assert applied.read_text() == "off"
     finally:
         LocalModel.fail.clear()
         LocalModel.release.set()
@@ -254,6 +274,61 @@ def paused_command(binary, env, work, home, *, fail):
         if proc.poll() is None:
             proc.terminate()
         proc.wait(timeout=5)
+        os.close(slave)
+        os.close(master)
+
+
+def live_approval(binary, env, work, home):
+    """The real composer changes policy without steering or blanket approval."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 95, 0, 0))
+    proc = subprocess.Popen(
+        [binary, "chat", "--ask", "--mode", "default", "live-approval-fixture"],
+        cwd=work, env={**env, "TERM": "dumb"}, stdin=slave, stdout=slave, stderr=slave,
+        start_new_session=True,
+    )
+    screen = bytearray()
+
+    def until(check):
+        deadline = time.monotonic() + 8
+        while not check() and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                screen.extend(os.read(master, 16384))
+        assert check(), screen[-2800:]
+
+    def events(kind):
+        return [
+            item
+            for path in home.glob("sessions/*/events.jsonl")
+            for line in path.read_text().splitlines(keepends=True)
+            if line.endswith("\n") and (item := json.loads(line))["type"] == kind
+        ]
+
+    try:
+        until(lambda: b"F5 allow" in screen)
+        os.write(master, b"\r")  # Ordinary Enter cannot approve.
+        os.write(master, b"\x1b[200~/permissions auto\nMore text\x1b[201~")
+        until(lambda: b"More text" in screen)
+        assert not (work / "one.txt").exists()
+        assert not (home / "cli-permissions.txt").exists()
+        os.write(master, b"\x01\x7f")  # Clear the multiline draft.
+        os.write(master, b"/permissions auto")
+        until(lambda: b"/permissions auto" in screen[-800:])
+        os.write(master, b"\r")
+        until(lambda: bool(events("approval") and "disk device" in events("approval")[-1]["reason"]))
+        assert (work / "one.txt").read_text() == "one"
+        assert (work / "two.txt").read_text() == "two"
+        assert (home / "cli-permissions.txt").read_text() == "auto"
+        assert [x["tool"] for x in events("approval")] == ["write", "shell"]
+        assert [x["allow"] for x in events("approval_resolved")] == [True]
+        assert [x["text"] for x in events("user")] == ["live-approval-fixture"]
+        os.write(master, b"\x1b[17~")  # F6: deny the guarded fixture.
+        until(lambda: bool(events("finish")))
+        assert [x["allow"] for x in events("approval_resolved")] == [True, False]
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
         os.close(slave)
         os.close(master)
 
@@ -319,7 +394,11 @@ def main():
                     paused_state.mkdir()
                     (paused_state / "config.json").write_bytes((state / "config.json").read_bytes())
                     paused_command(binary, {**env, "SAGE_HOME": str(paused_state)}, work, paused_state, fail=fail)
-                print("Verified CLI, multiline paste, plain-text copy, live slash completion, and session-bound follow-ups and commands.")
+                approval_state = root / "live-approval"
+                approval_state.mkdir()
+                (approval_state / "config.json").write_bytes((state / "config.json").read_bytes())
+                live_approval(binary, {**env, "SAGE_HOME": str(approval_state)}, work, approval_state)
+                print("Verified CLI, multiline paste, plain-text copy, live permission changes and approval safety, and session-bound follow-ups.")
         finally:
             server.shutdown()
 
