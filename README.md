@@ -81,7 +81,12 @@ $ sage
 | `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
 | `/permissions ask`, `/permissions auto` | Save the permission mode for all chat folders, including resumed chats. Use `--ask` to ask for this launch only. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
-| Ctrl+O / F2 | Open or close Activity for the latest reply. It appears before the answer while both fit, or above the prompt for a reply in scrollback. PgUp and PgDn page through Activity while it is open. |
+| Click a gray activity row | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
+| `/tools compact` | Start collapsed. Each result previews five output lines. Click Show more for the rest. |
+| `/tools full` | Open the lists and result cards automatically. Both modes also update earlier replies and are saved per Sage profile. Use /tools to see the current mode. |
+| `/thinking [reply]` | Show recorded thinking separately for the latest or a numbered reply. |
+| Wheel / PgUp / PgDn | Scroll the conversation. Ctrl+End jumps to the latest message. Hold Shift while dragging to select text in Windows Terminal. |
+| F2 | Toggle the last focused reply, or inspect a pending approval. Ctrl+O only inspects pending approvals. |
 | `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
 | `/copy [reply]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
@@ -95,7 +100,10 @@ Ctrl+A selects the whole draft; Backspace removes the selection. A bracketed ter
 keeps all text in the draft until you press Enter. In native Windows terminals, use **Alt+V**
 to paste directly into Sage: the terminal's own paste shortcut may send unmarked keystrokes
 instead. Multiline drafts are messages, not slash commands or shell commands.
-While Sage works, keep typing. **Enter** queues the draft for the next turn. **F3** stops the
+While Sage works, keep typing. **Enter** runs lookups like `/status` immediately, or queues
+a follow-up or settings command such as `/effort high` for after the reply. Shell commands,
+sign-in, and session-changing commands stay in the draft until you press Enter when idle.
+**F3** stops the
 current run and sends the draft as soon as the session is idle; it doesn't inject text into
 an in-flight model request. **Ctrl+C** stops the run and pauses the queue without clearing your
 draft, and **F7** resumes that queue once idle. Use **F5** to allow or **F6** to deny a displayed

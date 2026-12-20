@@ -20,19 +20,27 @@ class LocalModel(http.server.BaseHTTPRequestHandler):
     hold = threading.Event()
     entered = threading.Event()
     release = threading.Event()
+    fail = threading.Event()
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
         if self.hold.is_set():
             self.entered.set()
             self.release.wait(timeout=20)
-        message = {"role": "assistant", "content": "Which filename should I use?"}
-        body = json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}).encode()
-        self.send_response(200)
+        if self.fail.is_set():
+            body = b'{"error":{"message":"Deliberate offline failure."}}'
+            self.send_response(400)
+        else:
+            message = {"role": "assistant", "content": "Which filename should I use?"}
+            body = json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}).encode()
+            self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The stop test deliberately closes an in-flight HTTP request.
 
     def log_message(self, *args):
         pass
@@ -115,10 +123,10 @@ def multiline_draft(binary, env, work, home):
         os.close(master)
 
 
-def live_draft(binary, env, work, home):
+def live_draft(binary, env, work, home, size):
     """The editor remains live, but Enter does not overlap provider turns."""
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
     LocalModel.release.clear()
     LocalModel.entered.clear()
     LocalModel.hold.set()
@@ -148,14 +156,24 @@ def live_draft(binary, env, work, home):
             pump_until(lambda: b"\x1b[?2004h" in screen)
             os.write(master, b"Hold this PTY turn until a follow-up is queued\r")
             pump_until(lambda: b"Enter queue" in screen and LocalModel.entered.is_set())
+            os.write(master, b"/sta")
+            pump_until(lambda: b"/sta" in screen)
+            mark = len(screen)
+            os.write(master, b"\r")
+            pump_until(lambda: b"version" in screen[mark:])
+            assert not LocalModel.release.is_set(), "status command waited for the model"
+            os.write(master, b"/permissions ask\r")
+            pump_until(lambda: b"1 queued" in screen[mark:])
+            assert not (home / "cli-permissions.txt").exists()
             os.write(master, b"queued PTY follow-up\r")
-            pump_until(lambda: b"1 queued" in screen)
+            pump_until(lambda: b"2 queued" in screen)
             os.write(master, b"unsubmitted draft")
             pump_until(lambda: b"unsubmitted draft" in screen)
             queued_users = [ev["text"] for ev in events() if ev["type"] == "user"]
             assert queued_users == ["Hold this PTY turn until a follow-up is queued"], queued_users
             LocalModel.release.set()
             pump_until(lambda: sum(ev["type"] == "finish" for ev in events()) == 2)
+            assert (home / "cli-permissions.txt").read_text() == "ask"
             records = events()
             first, second = [ev for ev in records if ev["type"] == "user"]
             assert first["text"] == "Hold this PTY turn until a follow-up is queued"
@@ -168,6 +186,72 @@ def live_draft(binary, env, work, home):
                 proc.terminate()
             proc.wait(timeout=5)
     finally:
+        os.close(slave)
+        os.close(master)
+
+
+def paused_command(binary, env, work, home, *, fail):
+    """Stop/error holds commands until F7 and never moves the queue to another session."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    applied = home / "cli-permissions.txt"
+    LocalModel.release.clear()
+    LocalModel.entered.clear()
+    LocalModel.hold.set()
+    if fail:
+        LocalModel.fail.set()
+    proc = subprocess.Popen([binary, "chat", "--ask"], cwd=work, env={**env, "TERM": "xterm"},
+                            stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    screen = bytearray()
+
+    def until(text, after=0):
+        cutoff = time.monotonic() + 16
+        while text not in screen[after:] and time.monotonic() < cutoff:
+            if select.select([master], [], [], 0.05)[0]:
+                chunk = os.read(master, 16384)
+                before = max(0, len(screen) - 3)
+                previously = screen[before:].count(b"\x1b[6n")
+                screen.extend(chunk)
+                for _ in range(screen[before:].count(b"\x1b[6n") - previously):
+                    os.write(master, b"\x1b[24;1R")
+        assert text in screen[after:], (text, screen[-2600:])
+
+    try:
+        until(b"\x1b[?2004h")
+        os.write(master, b"Hold before queueing a command\r")
+        until(b"Enter queue")
+        os.write(master, b"/permissions ask\r")
+        until(b"1 queued")
+        assert not applied.exists()
+        os.write(master, b"saved draft")
+        until(b"saved draft")
+        if fail:
+            LocalModel.release.set()
+        else:
+            os.write(master, b"\x03")
+            until(b"1 queued (paused)")
+            LocalModel.release.set()
+        until(b"F7 resume")
+        assert not applied.exists()
+        # A session change must not replay the former session's commands.
+        os.write(master, b"\x01\x7f/new\r")
+        until(b"new session: your next message starts it")
+        os.write(master, b"\x1b[18~")
+        until(b"Resume the original session to continue its queue.")
+        assert not applied.exists()
+        offset = len(screen)
+        os.write(master, b"/resume\r")
+        until(b"F7 resume", after=offset)
+        os.write(master, b"\x1b[18~")
+        until(b"Sage asks before every edit and command")
+        assert applied.read_text() == "ask"
+    finally:
+        LocalModel.fail.clear()
+        LocalModel.release.set()
+        LocalModel.hold.clear()
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=5)
         os.close(slave)
         os.close(master)
 
@@ -223,11 +307,17 @@ def main():
                 draft_state.mkdir()
                 (draft_state / "config.json").write_bytes((state / "config.json").read_bytes())
                 multiline_draft(binary, {**env, "SAGE_HOME": str(draft_state)}, work, draft_state)
-                live_state = root / "live"
-                live_state.mkdir()
-                (live_state / "config.json").write_bytes((state / "config.json").read_bytes())
-                live_draft(binary, {**env, "SAGE_HOME": str(live_state)}, work, live_state)
-                print("Verified fresh and resumed chat, multiline paste, plain-text copy, and non-overlapping queued turns.")
+                for size in [(16, 48), (24, 80)]:
+                    live_state = root / f"live-{size[1]}"
+                    live_state.mkdir()
+                    (live_state / "config.json").write_bytes((state / "config.json").read_bytes())
+                    live_draft(binary, {**env, "SAGE_HOME": str(live_state)}, work, live_state, size)
+                for fail in (False, True):
+                    paused_state = root / f"paused-{fail}"
+                    paused_state.mkdir()
+                    (paused_state / "config.json").write_bytes((state / "config.json").read_bytes())
+                    paused_command(binary, {**env, "SAGE_HOME": str(paused_state)}, work, paused_state, fail=fail)
+                print("Verified CLI, multiline paste, plain-text copy, live slash completion, and session-bound follow-ups and commands.")
         finally:
             server.shutdown()
 
