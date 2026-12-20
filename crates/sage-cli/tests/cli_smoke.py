@@ -318,6 +318,8 @@ def live_approval(binary, env, work, home):
         until(lambda: bool(events("approval") and "disk device" in events("approval")[-1]["reason"]))
         assert (work / "one.txt").read_text() == "one"
         assert (work / "two.txt").read_text() == "two"
+        # The approval gate resumes on its own worker, before the editor may finish saving.
+        until(lambda: (home / "cli-permissions.txt").is_file())
         assert (home / "cli-permissions.txt").read_text() == "auto"
         assert [x["tool"] for x in events("approval")] == ["write", "shell"]
         assert [x["allow"] for x in events("approval_resolved")] == [True]
