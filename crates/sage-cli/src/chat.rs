@@ -99,6 +99,11 @@ const COMMANDS: &[Command] = &[
         about: "how hard the model thinks",
     },
     Command {
+        name: "update",
+        args: "[install <version>|cancel]",
+        about: "check for an official Sage update",
+    },
+    Command {
         name: "permissions",
         args: "[auto|ask]",
         about: "act freely, or ask before every change",
@@ -1213,6 +1218,7 @@ struct Chat {
     choices: Vec<String>,
     /// Ctrl-C pressed at an empty prompt: a second one quits.
     quitting: bool,
+    updater: crate::update::Updater,
 }
 
 /// Keep the interactive preference in Sage's data directory, outside the project.
@@ -1484,6 +1490,16 @@ impl Chat {
             // Not in the menu or /help: a developer option (docs/DESIGN.md, "Developer commands").
             "mode" => self.mode(arg),
             "permissions" | "autonomy" => self.permissions(arg),
+            "update" => {
+                if self.active.is_some() || self.follow_ups.len() != 0 {
+                    self.fail("Finish the current run and queued messages before updating.");
+                } else {
+                    match self.updater.run(arg) {
+                        Ok(message) => self.note(&message),
+                        Err(problem) => self.fail(&format!("Update not applied: {problem}")),
+                    }
+                }
+            }
             "skills" | "skill" => self.skills(arg),
             "goal" => {
                 self.message(text, false);
@@ -2696,6 +2712,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         .is_none_or(|s| s.trim() != "off"),
         choices: Vec::new(),
         quitting: false,
+        updater: crate::update::Updater::default(),
     };
     if let Some(id) = &resume {
         chat.resume(id);
@@ -2716,7 +2733,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         };
         chat.message(&first, false);
     }
-    loop {
+    let normal_exit = loop {
         chat.refresh();
         screen.home();
         let prompt = Line(view.clone(), color);
@@ -2756,18 +2773,18 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             Ok(Signal::CtrlC(typed)) => {
                 if typed.trim().is_empty() {
                     if chat.quitting {
-                        break;
+                        break true;
                     }
                     chat.quitting = true;
                     chat.note("Ctrl-C again (or Ctrl-D) quits");
                 }
                 continue;
             }
-            Ok(Signal::CtrlD) => break,
+            Ok(Signal::CtrlD) => break true,
             Ok(_) => continue,
             Err(e) => {
                 eprintln!("error: {e}");
-                break;
+                break false;
             }
         };
         chat.quitting = false;
@@ -2775,9 +2792,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             continue;
         }
         if let Flow::Quit = chat.line(&text) {
-            break;
+            break true;
         }
-    }
+    };
     if let Some(active) = &chat.active {
         if let Some(id) = &chat.session {
             let _ = chat.h.stop(id);
@@ -2785,6 +2802,13 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         active.abort();
     }
     drop(screen);
+    if normal_exit && chat.active.is_none() && chat.follow_ups.len() == 0 {
+        match chat.updater.on_normal_exit() {
+            Ok(Some(note)) => eprintln!("{note}"),
+            Ok(None) => {}
+            Err(problem) => eprintln!("Update not applied: {problem}"),
+        }
+    }
     if let Some(meta) = chat.meta() {
         eprintln!(
             "  session {} is kept: sage --resume {} continues it",
@@ -2809,6 +2833,9 @@ mod tests {
             ("/autonomy auto", LiveInput::SetPermissions),
             ("/permissions auto now", LiveInput::Wait),
             ("/model foo", LiveInput::Queue),
+            ("/update", LiveInput::Wait),
+            ("/update install v0.4.8", LiveInput::Wait),
+            ("/update install v0.4.8\nextra", LiveInput::Chat),
             ("/new", LiveInput::Wait),
             ("/resume a", LiveInput::Wait),
             ("/connect private-key", LiveInput::Wait),

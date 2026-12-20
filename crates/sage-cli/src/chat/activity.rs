@@ -315,7 +315,7 @@ impl Reply {
         };
         if !self.tools.is_empty() || self.thinking {
             let label = if self.live {
-                format!("{} · live", count(self.tools.len(), "tool"))
+                format!("…  {} · live", count(self.tools.len(), "tool"))
             } else {
                 let duration = self
                     .events
@@ -324,7 +324,14 @@ impl Reply {
                     .map(|(a, b)| fmt_duration(b.ts.saturating_sub(a.ts)))
                     .unwrap_or_default();
                 if self.tools.is_empty() {
-                    format!("◇  Thinking · {duration}")
+                    let complete = end(&self.events).is_some_and(|(status, ..)| {
+                        matches!(status, FinishStatus::Done | FinishStatus::Yielded)
+                    });
+                    if complete {
+                        format!("✓  Thought for {duration}")
+                    } else {
+                        format!("Thinking · {duration}")
+                    }
                 } else {
                     format!("Used {} · {duration}", count(self.tools.len(), "tool"))
                 }
