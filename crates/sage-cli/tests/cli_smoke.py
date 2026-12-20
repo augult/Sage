@@ -74,6 +74,8 @@ def multiline_draft(binary, env, work, home):
     """Send actual bracketed-paste bytes, not a series of typed Enter keys."""
     master, slave = pty.openpty()
     try:
+        # A newly allocated PTY may not have a window size yet.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
         proc = subprocess.Popen([binary, "chat", "--ask"], cwd=work, env={**env, "TERM": "dumb"},
                                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         try:

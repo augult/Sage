@@ -246,8 +246,16 @@ fn tilde(path: &Path) -> String {
     }
 }
 
+// A PTY can report zero before its host has set a window size.
+fn terminal_dimensions() -> (u16, u16) {
+    terminal::size()
+        .ok()
+        .filter(|&(w, h)| w != 0 && h != 0)
+        .unwrap_or((80, 24))
+}
+
 fn width() -> usize {
-    terminal::size().map_or(80, |(w, _)| w as usize).max(20)
+    usize::from(terminal_dimensions().0).max(20)
 }
 
 /// `~/x`, relative or absolute: a path as typed, against `cwd`.
@@ -621,7 +629,7 @@ struct Line(Shared, bool);
 impl Prompt for Line {
     fn render_prompt_left(&self) -> Cow<'_, str> {
         let mut view = self.0.lock().unwrap();
-        let (w, h) = terminal::size().unwrap_or((80, 24));
+        let (w, h) = terminal_dimensions();
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
         let (queued, paused) = (view.queued, view.queue_paused);
