@@ -2734,6 +2734,76 @@ async fn streaming_endpoint(bodies: Vec<String>) -> (String, Arc<std::sync::atom
 }
 
 #[tokio::test]
+async fn chopped_tool_arguments_do_not_poison_followup_requests() {
+    use crate::provider::openai::{Dialect, OpenAiProvider};
+    let chopped = r#"{"question":"What should I do with “aaa” —"#;
+    let valid = r#"{"path":"n.txt"}"#;
+    for keep_prefix in [false, true] {
+        let mut calls = Vec::new();
+        if keep_prefix {
+            calls.push(json!({"index":0,"id":"read","function":{"name":"read","arguments":valid}}));
+        }
+        calls.push(
+            json!({"index":calls.len(),"id":"bad","function":{"name":"ask","arguments":chopped}}),
+        );
+        let reply = json!({
+            "choices":[{"delta":{"tool_calls":calls},"finish_reason":"length"}],
+            "usage":{"prompt_tokens":2965,"completion_tokens":83}
+        });
+        let ask = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"good","function":{"name":"ask","arguments":r#"{"question":"What would you like to do?"}"#}}
+        ]},"finish_reason":"tool_calls"}]});
+        let sse = |v| format!("data: {v}\n\ndata: [DONE]\n\n");
+        let (url, served) = streaming_endpoint(vec![sse(reply), sse(ask)]).await;
+        let provider = OpenAiProvider::new(&url, "", "m", Dialect::OpenAi).unwrap();
+        let mut cfg = AgentConfig::new("m");
+        cfg.interactive = true;
+        let mut r = rig("agent-chopped-tool-arguments", cfg, vec![]);
+        r.agent.provider = Arc::new(Provider::OpenAi(provider));
+        let cancel = CancellationToken::new();
+
+        let out = r.agent.run("aaa".into(), &cancel).await;
+        assert_eq!(out.status, FinishStatus::Incomplete);
+        assert!(out.summary.contains("larger context window or reply limit"));
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!((r.agent.stats.requests, r.agent.stats.retries), (1, 0));
+        assert_eq!(r.agent.stats.output_tokens, 83);
+        assert_eq!(r.agent.stats.steps, u32::from(keep_prefix));
+        assert!(events(&r).iter().any(|e| matches!(
+            e, EventKind::Model { calls, finish, .. }
+                if finish == "length" && calls.last().is_some_and(|c| c.arguments == chopped)
+        )));
+        assert!(
+            !events(&r)
+                .iter()
+                .any(|e| matches!(e, EventKind::Question { .. } | EventKind::Retry { .. }))
+        );
+        let history = r.agent.provider.wire_messages(&r.agent.ctx.messages);
+        let history: Vec<serde_json::Value> = serde_json::from_str(&history).unwrap();
+        let calls: Vec<_> = history
+            .iter()
+            .filter_map(|m| m["tool_calls"].as_array())
+            .flatten()
+            .collect();
+        let results: Vec<_> = history.iter().filter(|m| m["role"] == "tool").collect();
+        let expected = usize::from(keep_prefix);
+        assert_eq!((calls.len(), results.len()), (expected, expected));
+        if keep_prefix {
+            assert_eq!(calls[0]["function"]["arguments"], valid);
+            assert_eq!(calls[0]["id"], results[0]["tool_call_id"]);
+            assert!(results[0]["content"].as_str().unwrap().contains("alpha"));
+        }
+
+        let out = r.agent.run("Try again".into(), &cancel).await;
+        assert_eq!(
+            (out.status, out.summary.as_str()),
+            (FinishStatus::Yielded, "What would you like to do?")
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
 async fn streamed_tool_arguments_and_real_retries_count_even_on_terminal_failure() {
     use crate::provider::openai::{Dialect, OpenAiProvider};
     let fragment = json!({"choices":[{"delta":{"tool_calls":[{

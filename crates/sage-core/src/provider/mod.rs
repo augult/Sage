@@ -198,6 +198,13 @@ pub enum ProviderError {
 impl ProviderError {
     pub fn retryable(&self) -> bool {
         match self {
+            // llama.cpp returns a 500 for invalid tool arguments in the chat history. Sending
+            // the same history again cannot fix this request.
+            ProviderError::Http {
+                status: 500,
+                message,
+                ..
+            } if message.starts_with("Failed to parse tool call arguments as JSON:") => false,
             ProviderError::Http { status, .. } => {
                 matches!(status, 408 | 409 | 425 | 429 | 500..=599)
             }

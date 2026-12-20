@@ -1136,8 +1136,21 @@ mod tests {
         }
     }
 
-    /// A local endpoint that answers the first `failures` requests with a rate limit, then a reply.
     async fn rate_limited_endpoint(failures: usize) -> String {
+        failing_endpoint(
+            failures,
+            "429 Too Many Requests",
+            r#"{"error":{"message":"rate limited"}}"#,
+        )
+        .await
+    }
+
+    /// A local endpoint that fails the first `failures` requests, then replies normally.
+    async fn failing_endpoint(
+        failures: usize,
+        status: &'static str,
+        error: &'static str,
+    ) -> String {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1146,11 +1159,7 @@ mod tests {
             while let Ok((mut socket, _)) = listener.accept().await {
                 whole_request(&mut socket).await;
                 let (status, extra, body) = if served < failures {
-                    (
-                        "429 Too Many Requests",
-                        "retry-after: 1\r\n",
-                        r#"{"error":{"message":"rate limited"}}"#,
-                    )
+                    (status, "retry-after: 1\r\n", error)
                 } else {
                     (
                         "200 OK",
@@ -1168,6 +1177,53 @@ mod tests {
             }
         });
         format!("http://{address}/v1")
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_argument_http_500_is_not_retried_but_other_500s_are() {
+        for (error, transient) in [
+            (
+                r#"{"error":{"message":"Failed to parse tool call arguments as JSON: missing closing quote"}}"#,
+                false,
+            ),
+            (
+                r#"{"error":{"message":"provider temporarily unavailable"}}"#,
+                true,
+            ),
+        ] {
+            let url = failing_endpoint(1, "500 Internal Server Error", error).await;
+            let mut p = OpenAiProvider::new(&url, "k", "m", Dialect::OpenAi).unwrap();
+            p.max_retries = 1;
+            let mut attempts = 0;
+            let mut retries = 0;
+            let answer = p
+                .chat(
+                    ChatRequest {
+                        messages: &[Message::user("aaa")],
+                        tools: &json!([]),
+                        effort: Effort::Low,
+                        max_tokens: 83,
+                        reasoning_cap: 0,
+                    },
+                    &mut |delta| match delta {
+                        Delta::Attempt => attempts += 1,
+                        Delta::Retry { .. } => retries += 1,
+                        _ => (),
+                    },
+                    &CancellationToken::new(),
+                )
+                .await;
+            if transient {
+                assert_eq!(answer.unwrap().content, "done");
+                assert_eq!((attempts, retries), (2, 1));
+            } else {
+                assert!(matches!(
+                    answer,
+                    Err(ProviderError::Http { status: 500, .. })
+                ));
+                assert_eq!((attempts, retries), (1, 0));
+            }
+        }
     }
 
     #[test]

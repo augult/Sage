@@ -1,6 +1,7 @@
 //! The same layout pass produces both the visible transcript and its click targets.
 //! Rows in terminal scrollback cannot receive input, so keep the viewport in Sage.
 use super::activity::{Action, ToolView};
+use super::listing::Listing;
 use super::{ACCENT, Paint, activity, markdown, sent_rows};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use sage_core::events::Event;
@@ -9,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 enum Content {
     Message(String),
     Output(String),
+    ListRow(Listing),
     Reply(activity::Reply),
 }
 
@@ -32,6 +34,7 @@ impl Block {
                 .iter()
                 .map(|line| format!("  › {line}"))
                 .collect(),
+            Content::ListRow(row) => row.rows(columns, paint),
             Content::Reply(reply) => reply.rows(columns, paint, &mut self.buttons),
             Content::Output(text) => {
                 let mut rows = vec![];
@@ -92,6 +95,10 @@ impl Timeline {
 
     pub fn output(&mut self, text: String) {
         self.push(Content::Output(text));
+    }
+
+    pub fn list_row(&mut self, row: Listing) {
+        self.push(Content::ListRow(row));
     }
 
     pub fn message(&mut self, text: &str) {
@@ -236,6 +243,7 @@ impl Timeline {
         columns: usize,
         room: usize,
         paint: &Paint,
+        spinner: Option<char>,
     ) -> String {
         self.height = room;
         self.targets.clear();
@@ -306,6 +314,14 @@ impl Timeline {
                     };
                     let hot = self.hover.is_some_and(|pos| target.contains(pos));
                     let color = if hot { "38;5;231" } else { "38;5;246" };
+                    // Reuse the status spinner in the live tool summary. Only
+                    // change the painted glyph, not the cached tool layout.
+                    let frame =
+                        spinner.filter(|_| self.live == Some(block) && action == Action::Toggle);
+                    let animated = frame
+                        .zip(row.strip_prefix("  …"))
+                        .map(|(frame, label)| format!("  {frame}{label}"));
+                    let row = animated.as_deref().unwrap_or(row);
                     if let Some(label) = row.strip_prefix("  │") {
                         painted.push_str(&paint.wrap("38;5;239", "  │"));
                         painted.push_str(&paint.wrap(color, label));
@@ -509,7 +525,7 @@ mod tests {
         ]
     }
     fn view(t: &mut Timeline, cols: usize, rows: usize) -> String {
-        t.render(&[], cols, rows, &Paint { on: true })
+        t.render(&[], cols, rows, &Paint { on: true }, None)
     }
 
     fn step(idx: u32, result: Option<sage_core::tools::StepStatus>) -> Event {
@@ -546,6 +562,26 @@ mod tests {
     }
 
     #[test]
+    fn repaint_only_swaps_the_live_summary_glyph() {
+        let mut t = Timeline::default();
+        t.reply(reply("previous"));
+        t.record(step(0, None));
+        let p = Paint { on: false };
+        let thinking = t.render(&[], 48, 20, &p, Some('⠋'));
+        let targets = t.targets.clone();
+        let spinning = t.render(&[], 48, 20, &p, Some('⠙'));
+        assert!(thinking.contains("⠋  1 tool · live"));
+        assert_eq!(spinning, thinking.replace('⠋', "⠙"));
+        assert!(t.targets == targets);
+        assert!(spinning.contains("✓  Thought for"));
+        assert!(t.render(&[], 48, 20, &p, None).contains("…  1 tool · live"));
+        t.record(step(0, Some(sage_core::tools::StepStatus::Ok)));
+        t.finish_live();
+        let done = t.render(&[], 48, 20, &p, Some('⠋'));
+        assert!(done.contains("Used 1 tool") && !done.contains('⠋'));
+    }
+
+    #[test]
     fn tools_update_in_place_even_with_other_output_and_reused_call_ids() {
         use sage_core::tools::StepStatus;
         let mut t = Timeline::default();
@@ -564,7 +600,7 @@ mod tests {
         assert!(!opened.contains("›_") && opened.contains("│"));
         assert!(t.mouse(hit(click, t.targets[1].row)));
         let card = view(&mut t, 82, 50);
-        assert!(card.contains("… Running") && !card.contains("No output"));
+        assert!(markdown::clean(&card).contains("Running │") && !card.contains("No output"));
         t.output("status lookup".into());
         t.record(step(0, Some(StepStatus::Ok)));
         t.record(step(1, None));
@@ -600,7 +636,7 @@ mod tests {
         let mut t = Timeline::default();
         t.set_mode(ToolView::Full);
         t.record(step(0, None));
-        assert!(view(&mut t, 72, 32).contains("… Running"));
+        assert!(markdown::clean(&view(&mut t, 72, 32)).contains("Running │"));
         assert!(t.mouse(hit(
             MouseEventKind::Down(MouseButton::Left),
             t.targets[0].row

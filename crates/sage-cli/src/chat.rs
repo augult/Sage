@@ -6,6 +6,7 @@
 
 mod activity;
 mod approval;
+mod listing;
 mod markdown;
 mod run_editor;
 mod timeline;
@@ -638,6 +639,7 @@ impl Prompt for Line {
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
         let (queued, paused) = (view.queued, view.queue_paused);
+        let spinner = view.running.as_ref().and_then(Running::spinner);
         // Keep the entire input, status line and any open completion menu
         // inside the viewport. The highlighter sees the actual draft first.
         let input: usize = view
@@ -656,9 +658,13 @@ impl Prompt for Line {
             run.draw(columns, room, queued, paused, &paint)
         });
         let banner = timeline::banner(env!("CARGO_PKG_VERSION"), &view.footer, columns, &paint);
-        let mut block =
-            view.timeline
-                .render(&banner, columns, room.saturating_sub(phase.len()), &paint);
+        let mut block = view.timeline.render(
+            &banner,
+            columns,
+            room.saturating_sub(phase.len()),
+            &paint,
+            spinner,
+        );
         for line in phase {
             block.push_str(&line);
             block.push_str("\r\n");
@@ -1258,16 +1264,29 @@ impl Chat {
         self.view.lock().unwrap().timeline.output(text);
     }
 
+    fn field(&self, label: String, value: &str, column: usize, dim: bool) {
+        self.view
+            .lock()
+            .unwrap()
+            .timeline
+            .list_row(listing::Listing::Field {
+                label,
+                value: value.to_owned(),
+                column,
+                dim,
+            });
+    }
+
     fn note(&self, text: &str) {
-        self.output(format!("  {}", self.paint.dim(text)));
+        self.field(String::new(), text, 2, true);
     }
 
     fn ok(&self, text: &str) {
-        self.output(format!("  {} {text}", self.accent("✓")));
+        self.field(self.accent("✓"), text, 4, false);
     }
 
     fn fail(&self, text: &str) {
-        self.output(format!("  {} {text}", self.paint.red("✗")));
+        self.field(self.paint.red("✗"), text, 4, false);
     }
 
     fn accent(&self, text: &str) -> String {
@@ -1376,11 +1395,7 @@ impl Chat {
         self.output(String::new());
         for c in COMMANDS {
             let name = format!("/{} {}", c.name, c.args);
-            self.output(format!(
-                "  {:<30} {}",
-                self.accent(&format!("{name:<30}")),
-                self.paint.dim(c.about)
-            ));
+            self.field(self.accent(name.trim_end()), c.about, 33, true);
         }
         self.output(String::new());
         for (key, about) in [
@@ -1421,11 +1436,7 @@ impl Chat {
             ("Ctrl-C", "stop a run; twice at an empty prompt quits"),
             ("Ctrl-D", "quit"),
         ] {
-            self.output(format!(
-                "  {}  {}",
-                self.accent(&format!("{key:<29}")),
-                self.paint.dim(about)
-            ));
+            self.field(self.accent(key), about, 33, true);
         }
         self.output(String::new());
     }
@@ -1439,7 +1450,7 @@ impl Chat {
             if (text.starts_with('!') || (text.starts_with('/') && !text.starts_with("//")))
                 && !names_a_key(text)
             {
-                self.output(format!("  › {}", markdown::clean(text)));
+                self.field("›".into(), text, 4, false);
             }
             if let Some(command) = text.strip_prefix('!') {
                 self.shell(command.trim());
@@ -1466,6 +1477,7 @@ impl Chat {
                 self.pending = Changes::default();
                 self.choices.clear();
                 self.ok("new session: your next message starts it");
+                self.output(String::new());
             }
             "clear" => {
                 self.view.lock().unwrap().timeline.clear();
@@ -1620,25 +1632,19 @@ impl Chat {
             return;
         }
         for m in all.iter().take(15) {
-            let here = if Some(&m.id) == self.session.as_ref() {
-                self.accent("●")
-            } else {
-                " ".into()
-            };
-            let closed = m
-                .why_closed
-                .as_deref()
-                .map(|why| format!(" [read-only: {why}]"))
-                .unwrap_or_default();
-            self.output(format!(
-                "  {here} {}  {:<10} {:>3} turns  {}  {}{}",
-                self.accent(&m.id),
-                state_word(m),
-                m.stats.turns,
-                self.paint.dim(&one_line(&m.model, 24)),
-                one_line(&m.title, 48),
-                self.paint.dim(&closed),
-            ));
+            self.view
+                .lock()
+                .unwrap()
+                .timeline
+                .list_row(listing::Listing::Session {
+                    id: listing::inline(&m.id),
+                    current: Some(&m.id) == self.session.as_ref(),
+                    status: state_word(m),
+                    turns: m.stats.turns,
+                    model: listing::inline(&m.model),
+                    title: listing::inline(&m.title),
+                    closed: m.why_closed.as_deref().map(listing::inline),
+                });
         }
         if all.len() > 15 {
             self.note(&format!("… and {} older", all.len() - 15));
@@ -1703,7 +1709,7 @@ impl Chat {
             }) {
                 self.choices = labels;
             }
-            // Recreate only complete requests. Local greetings have no events.
+            // Recreate only complete requests.
             let mut view = self.view.lock().unwrap();
             for reply in replies {
                 if let Some(text) = reply.iter().find_map(|e| match &e.kind {
@@ -1787,7 +1793,7 @@ impl Chat {
     }
 
     fn editor_command(&mut self, text: &str) {
-        self.output(format!("  › {}", markdown::clean(text)));
+        self.field("›".into(), text, 4, false);
         let flow = self.command(text);
         debug_assert!(matches!(flow, Flow::Go));
         self.terminal_ui.changed();
@@ -2003,11 +2009,12 @@ impl Chat {
                 } else {
                     self.paint.dim("no key ")
                 };
-                self.output(format!(
-                    "  {:<12} {key}  {}",
-                    p.id,
-                    self.paint.dim(&format!("{} · {}", p.name, p.key_env))
-                ));
+                self.field(
+                    format!("{:<12} {key}", listing::inline(&p.id)),
+                    &format!("{} · {}", p.name, p.key_env),
+                    24,
+                    true,
+                );
             }
             self.note("/connect <provider> stores a key · /connect <base-url> <model> adds an OpenAI-compatible endpoint (Ollama, vLLM, LM Studio)");
             return;
@@ -2117,14 +2124,12 @@ impl Chat {
                 } else {
                     self.paint.dim("no key ")
                 };
-                self.output(format!(
-                    "  {mark} {:<12} {key}  {}",
-                    p.id,
-                    self.paint.dim(&one_line(
-                        &format!("{} · {}", p.name, p.models.join(", ")),
-                        70
-                    ))
-                ));
+                self.field(
+                    format!("{mark} {:<12} {key}", listing::inline(&p.id)),
+                    &one_line(&format!("{} · {}", p.name, p.models.join(", ")), 70),
+                    26,
+                    true,
+                );
             }
             self.note("/provider <id> switches · /connect <id> adds a key");
             return;
@@ -2163,14 +2168,10 @@ impl Chat {
                 } else {
                     " ".into()
                 };
-                self.output(format!("  {mark} {m}"));
+                self.field(mark, m, 4, false);
             }
             if current.as_ref().is_some_and(|c| !models.contains(c)) {
-                self.output(format!(
-                    "  {} {}",
-                    self.accent("●"),
-                    current.unwrap_or_default()
-                ));
+                self.field(self.accent("●"), &current.unwrap_or_default(), 4, false);
             }
             self.note(&format!(
                 "/model <name> switches; any model {provider} serves will do"
@@ -2351,12 +2352,7 @@ impl Chat {
     fn status(&self) {
         let state = self.h.state();
         let (provider, model) = self.target();
-        let row = |name: &str, value: String| {
-            self.output(format!(
-                "  {}  {value}",
-                self.paint.dim(&format!("{name:<11}"))
-            ))
-        };
+        let row = |name: &str, value: String| self.field(self.paint.dim(name), &value, 15, false);
         row("folder", tilde(&self.cwd));
         row(
             "model",
@@ -2465,15 +2461,6 @@ impl Chat {
     /// Starts a run, leaving Reedline as the sole reader for the whole turn.
     fn message(&mut self, typed: &str, queued: bool) -> bool {
         self.view.lock().unwrap().timeline.message(typed);
-        if !queued
-            && self.choices.is_empty()
-            && self.start.goal.is_none()
-            && self.start.skills.is_empty()
-            && greeting(typed)
-        {
-            self.output("    Hello! What would you like to work on?\n".into());
-            return true;
-        }
         let mut text = typed.to_string();
         if let Ok(n) = text.trim().parse::<usize>()
             && (1..=self.choices.len()).contains(&n)
@@ -2537,28 +2524,6 @@ impl Chat {
         )));
         true
     }
-}
-
-fn greeting(text: &str) -> bool {
-    let words = text
-        .trim()
-        .trim_end_matches(['!', '.', '?', ' ', '👋'])
-        .to_ascii_lowercase();
-    matches!(
-        words.as_str(),
-        "hello"
-            | "hi"
-            | "hey"
-            | "hello there"
-            | "hi there"
-            | "hey there"
-            | "good morning"
-            | "good afternoon"
-            | "good evening"
-            | "howdy"
-            | "yo"
-            | "hej"
-    ) || text.trim() == "👋"
 }
 
 /// The commands that begin as `typed` does, by its first two characters: what an unknown command
@@ -3209,22 +3174,6 @@ mod tests {
         assert!(close_commands("日本語で説明して").is_empty());
         assert!(close_commands("é").is_empty());
         assert_eq!(close_commands("").len(), COMMANDS.len());
-    }
-
-    #[test]
-    fn greetings_do_not_swallow_tasks() {
-        for line in ["Hello!", "HI there 👋", "hey...", "Hej!"] {
-            assert!(greeting(line));
-        }
-        for line in [
-            "Hello! Read the docs",
-            "Hi @note.txt",
-            "hello.rs",
-            "hello world",
-            "",
-        ] {
-            assert!(!greeting(line));
-        }
     }
 
     #[test]

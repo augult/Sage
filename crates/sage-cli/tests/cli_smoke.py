@@ -63,10 +63,10 @@ class LocalModel(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def chat(binary, args, env, work, home, previous_turn):
+def chat(binary, args, env, work, home, previous_turn, message="Which file?"):
     master, slave = pty.openpty()
     try:
-        proc = subprocess.Popen([binary, "chat", *args, "Which file?"], cwd=work, env=env,
+        proc = subprocess.Popen([binary, "chat", *args, message], cwd=work, env=env,
                                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         try:
             deadline = time.monotonic() + 25
@@ -382,6 +382,21 @@ def main():
                 _, fresh = chat(binary, ["--max-turns", "1", "--time-budget", "15"],
                                 {**env, "SAGE_HOME": str(fresh_state)}, work, fresh_state, 0)
                 assert (fresh["max_turns"], fresh["time_budget_secs"]) == (1, 15)
+                greeting_state = root / "greetings"
+                greeting_state.mkdir()
+                (greeting_state / "config.json").write_bytes((state / "config.json").read_bytes())
+                greeting_env = {**env, "SAGE_HOME": str(greeting_state)}
+                session, previous = chat(binary, ["--ask"], greeting_env, work,
+                                         greeting_state, 0, "Hi")
+                for greeting in ("Hey", "Hello"):
+                    same, previous = chat(binary, ["--resume", session], greeting_env, work,
+                                          greeting_state, previous["turn"], greeting)
+                    assert same == session
+                events = [json.loads(line) for line in
+                          (greeting_state / "sessions" / session / "events.jsonl").read_text().splitlines()]
+                assert [e["text"] for e in events if e["type"] == "user"] == ["Hi", "Hey", "Hello"]
+                assert sum(e["type"] == "model" for e in events) == 3
+
                 draft_state = root / "draft"
                 draft_state.mkdir()
                 (draft_state / "config.json").write_bytes((state / "config.json").read_bytes())

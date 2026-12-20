@@ -1074,14 +1074,12 @@ impl Agent {
                     evidence: self.evidence_text(),
                 };
             }
-            let mut raw_calls = resp.calls.clone();
+            let mut raw_calls = resp.calls;
             let mut repairs = 0u32;
             if raw_calls.is_empty() {
                 raw_calls = repair::calls_in_text(&resp.content);
                 repairs += raw_calls.len() as u32;
             }
-            let (mut calls, fixed) = repair::parse_calls(&raw_calls);
-            repairs += fixed;
             // A call the reply did not get to the end of may be half a command or half a file: never
             // run it. Either the output limit cut it, or the stream ended without a word and left
             // arguments that only parse once closed.
@@ -1090,7 +1088,27 @@ impl Agent {
                     && raw_calls
                         .last()
                         .is_some_and(|c| repair::cut_off(&c.arguments)));
-            if cut && let Some(last) = calls.last_mut() {
+            // Some providers parse the argument JSON again when reading the history. An error
+            // observation paired with broken JSON still leaves them unable to read the next request.
+            // Keep the original calls in the model event, but drop the malformed pairs entirely.
+            let mut replay_calls = raw_calls.clone();
+            if cut {
+                replay_calls
+                    .retain(|c| serde_json::from_str::<serde_json::Value>(&c.arguments).is_ok());
+            }
+            let cut_message = (replay_calls.len() != raw_calls.len()).then_some(
+                if resp.finish == "length" {
+                    "The model hit its reply limit before completing a tool request. Try a larger context window or reply limit."
+                } else {
+                    "The model stream ended before completing a tool request. Try again."
+                },
+            );
+            let (mut calls, fixed) = repair::parse_calls(&replay_calls);
+            repairs += fixed;
+            if cut
+                && replay_calls.last() == raw_calls.last()
+                && let Some(last) = calls.last_mut()
+            {
                 let why = if resp.finish == "length" {
                     "hit the output limit"
                 } else {
@@ -1136,11 +1154,16 @@ impl Agent {
                 verdict,
             });
 
+            if let Some(message) = cut_message
+                && calls.is_empty()
+            {
+                break self.incomplete_tool_request(message);
+            }
             self.ctx.push(Message {
                 role: Role::Assistant,
                 content: resp.content.clone(),
                 reasoning: (!resp.reasoning.is_empty()).then(|| resp.reasoning.clone()),
-                tool_calls: raw_calls,
+                tool_calls: replay_calls,
                 tool_call_id: None,
             });
             // The reply is paid for: a run that dies while its calls run keeps it.
@@ -1374,6 +1397,9 @@ impl Agent {
                     }
                 }
             }
+            if let Some(message) = cut_message {
+                break self.incomplete_tool_request(message);
+            }
             if let (EffortPolicy::Ratchet(_), true) = (self.cfg.effort, self.surprise_streak >= 3)
                 && let Some(next) = self.effort.next()
             {
@@ -1402,6 +1428,15 @@ impl Agent {
             evidence: outcome.evidence.clone(),
         });
         outcome
+    }
+
+    fn incomplete_tool_request(&self, message: &str) -> Outcome {
+        Outcome {
+            status: FinishStatus::Incomplete,
+            summary: message.into(),
+            verified: self.verified(),
+            evidence: self.evidence_text(),
+        }
     }
 
     /// Where a run is about to end normally (`finish` accepted, or an answer in prose): the checks
