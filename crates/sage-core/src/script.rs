@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,14 +28,53 @@ pub enum Autonomy {
     Ask,
 }
 
-/// Pending approval requests, answered from the UI.
+impl Autonomy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LivePermission {
+    mode: Option<Autonomy>,
+    used_auto: bool,
+}
+
+/// Pending approval requests and the live permission choice, both owned by the UI.
 #[derive(Default)]
 pub struct Approvals {
     next: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    permission: watch::Sender<LivePermission>,
 }
 
 impl Approvals {
+    pub(crate) fn set_autonomy(&self, mode: Autonomy) -> bool {
+        self.permission.send_if_modified(|choice| {
+            if choice.mode == Some(mode) {
+                return false;
+            }
+            choice.mode = Some(mode);
+            choice.used_auto |= mode == Autonomy::Auto;
+            true
+        })
+    }
+
+    pub(crate) fn reset_autonomy(&self) {
+        self.permission.send_replace(LivePermission::default());
+    }
+
+    pub(crate) fn autonomy(&self, configured: Autonomy) -> Autonomy {
+        self.permission.borrow().mode.unwrap_or(configured)
+    }
+
+    pub(crate) fn used_auto(&self) -> bool {
+        self.permission.borrow().used_auto
+    }
+
     pub fn request(&self) -> (u64, oneshot::Receiver<bool>) {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
@@ -774,20 +813,19 @@ impl Runner<'_> {
         regressed
     }
 
-    /// Asks for approval where the step needs it. Returns what the model is told if it was refused.
-    async fn refusal(&mut self, call: &Call, tool: Tool) -> Option<StepOutput> {
+    fn protected_refusal(
+        &self,
+        call: &Call,
+        tool: Tool,
+        cmd: Option<&str>,
+        input: Option<&str>,
+    ) -> Option<&'static str> {
         // Whatever the autonomy: what a tool prints goes to the provider with the next request.
         // A path is judged by the file it reaches (`./`, `..` and links included); a command by
         // what it says, which is a tripwire for the usual spellings and no more. `search` of a
         // folder that holds the file skips the file itself (`tools::search`).
         // A watch runs its command now and again after every change: it is held to what a shell
         // command is held to. One that only takes a watch away runs nothing.
-        let cmd = match tool {
-            Tool::Shell => str_arg(&call.args, "cmd"),
-            Tool::Watch if !bool_arg(&call.args, "off") => str_arg(&call.args, "cmd"),
-            _ => None,
-        };
-        let input = str_arg(&call.args, "stdin").filter(|_| tool == Tool::Shell);
         let keys = match tool {
             Tool::Shell | Tool::Watch => {
                 cmd.is_some_and(shell_reaches_keys) || input.is_some_and(shell_reaches_keys)
@@ -799,13 +837,9 @@ impl Runner<'_> {
             _ => false,
         };
         if keys {
-            let text = "[denied] refused: that is the harness's own configuration, which holds API keys. Nothing in it bears on the task.".to_string();
-            return Some(StepOutput {
-                status: StepStatus::Denied,
-                stub: text.clone(),
-                observation: text,
-                ..Default::default()
-            });
+            return Some(
+                "[denied] refused: that is the harness's own configuration, which holds API keys. Nothing in it bears on the task.",
+            );
         }
         if matches!(tool, Tool::Edit | Tool::Write)
             && let Some(path) = str_arg(&call.args, "path")
@@ -813,28 +847,42 @@ impl Runner<'_> {
             let target = self.sess.ws.resolve(path);
             let real = crate::util::canonical(&target).unwrap_or(target);
             if real.starts_with(&self.sess.dir) && !self.sess.ws.root.starts_with(&self.sess.dir) {
-                let text = "[denied] refused: that file belongs to the harness's own session record; do not edit it.".to_string();
-                return Some(StepOutput {
-                    status: StepStatus::Denied,
-                    stub: text.clone(),
-                    observation: text,
-                    ..Default::default()
-                });
+                return Some(
+                    "[denied] refused: that file belongs to the harness's own session record; do not edit it.",
+                );
             }
         }
-        let danger = cmd
-            .and_then(tools::shell::danger)
-            .or_else(|| input.and_then(tools::shell::danger));
-        let runs = tool.is_act() || cmd.is_some();
-        if !runs || (self.autonomy == Autonomy::Auto && danger.is_none()) {
-            return None;
-        }
+        None
+    }
+
+    /// Asks for approval where the step needs it. Returns what the model is told if it was refused.
+    async fn refusal(&mut self, call: &Call, tool: Tool) -> Option<StepOutput> {
+        let cmd = match tool {
+            Tool::Shell => str_arg(&call.args, "cmd"),
+            Tool::Watch if !bool_arg(&call.args, "off") => str_arg(&call.args, "cmd"),
+            _ => None,
+        };
+        let input = str_arg(&call.args, "stdin").filter(|_| tool == Tool::Shell);
         let denied = |text: String| StepOutput {
             status: StepStatus::Denied,
             stub: text.clone(),
             observation: text,
             ..Default::default()
         };
+        if let Some(reason) = self.protected_refusal(call, tool, cmd, input) {
+            return Some(denied(reason.into()));
+        }
+        let danger = cmd
+            .and_then(tools::shell::danger)
+            .or_else(|| input.and_then(tools::shell::danger));
+        let runs = tool.is_act() || cmd.is_some();
+        let needs_approval = |picked: LivePermission| {
+            runs && (picked.mode.unwrap_or(self.autonomy) == Autonomy::Ask || danger.is_some())
+        };
+        let mut permission = self.approvals.permission.subscribe();
+        if !needs_approval(*permission.borrow_and_update()) {
+            return None;
+        }
         if !self.interactive {
             let reason = danger.map_or_else(
                 || "this step requires approval".to_string(),
@@ -873,6 +921,14 @@ impl Runner<'_> {
                 Ok(true) => None,
                 Ok(false) => Some("[denied] the user declined this step. Do not retry it; continue another way or ask what they want."),
                 Err(_) => Some("[denied] the approval was no longer available."),
+            },
+            // Only a request whose ordinary policy now permits it can be released. The
+            // same rule that admits subsequent steps still holds dangerous commands.
+            changed = permission.wait_for(|mode| !needs_approval(*mode)) => {
+                match changed {
+                    Ok(_) => self.protected_refusal(call, tool, cmd, input),
+                    Err(_) => Some("[denied] the approval was no longer available."),
+                }
             },
         };
         // A timeout or stop can finish the receiver without the UI responding. Remove the

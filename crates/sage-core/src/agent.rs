@@ -358,7 +358,7 @@ impl Agent {
         }
         if let Some(next) = change.autonomy.filter(|next| *next != self.cfg.autonomy) {
             self.cfg.autonomy = next;
-            autonomy = Some(if next == Autonomy::Ask { "ask" } else { "auto" }.to_string());
+            autonomy = Some(self.approvals.autonomy(next).as_str().to_string());
         }
         if provider.is_some() || effort.is_some() || autonomy.is_some() {
             self.announce.push(EventKind::Settings {
@@ -734,15 +734,21 @@ impl Agent {
         }
         // A test command the task names is run before the model has spent anything on it. Only
         // where commands run unasked anyway.
-        let preflight = if features.bootstrap && self.cfg.autonomy == Autonomy::Auto {
-            self.settle_baseline(cancel).await;
-            let started = Instant::now();
-            let report = watches::preflight(&mut self.sess, task, cancel).await;
-            self.stats.tool_ms += started.elapsed().as_millis() as u64;
-            report
-        } else {
-            None
-        };
+        let preflight =
+            if features.bootstrap && self.approvals.autonomy(self.cfg.autonomy) == Autonomy::Auto {
+                self.settle_baseline(cancel).await;
+                // The user may have switched to Ask while preparing the baseline.
+                if self.approvals.autonomy(self.cfg.autonomy) == Autonomy::Auto {
+                    let started = Instant::now();
+                    let report = watches::preflight(&mut self.sess, task, cancel).await;
+                    self.stats.tool_ms += started.elapsed().as_millis() as u64;
+                    report
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         if let Some(r) = preflight {
             self.sink.emit(EventKind::Watch {
                 turn: self.turn,
@@ -1434,7 +1440,10 @@ impl Agent {
     fn contract_check(&mut self, outcome: &mut Outcome, landing: bool) -> Option<String> {
         let ev = &self.sess.evidence;
         let check_due = ev.epoch > ev.message_epoch || outcome.status == FinishStatus::Done;
-        if self.contract.is_empty() || !check_due || self.cfg.autonomy != Autonomy::Auto {
+        if self.contract.is_empty()
+            || !check_due
+            || (self.cfg.autonomy != Autonomy::Auto && !self.approvals.used_auto())
+        {
             return None;
         }
         let violations = self.contract.violations(&self.sess.ws.root);
@@ -1708,12 +1717,7 @@ impl Agent {
             in_run,
             setup: setup.clone(),
             model: self.cfg.model.clone(),
-            autonomy: if self.cfg.autonomy == Autonomy::Ask {
-                "ask"
-            } else {
-                "auto"
-            }
-            .to_string(),
+            autonomy: self.approvals.autonomy(self.cfg.autonomy).as_str().into(),
             interactive: self.cfg.interactive,
             max_turns: self.cfg.max_turns,
             max_requests: self.cfg.max_requests,

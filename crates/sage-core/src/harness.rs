@@ -1291,6 +1291,12 @@ impl Harness {
             if let Some(effort) = retune.effort {
                 meta.effort = effort.label();
             }
+            if retune.autonomy.is_some() {
+                // A new explicit preference supersedes the last run's override. Do this before
+                // admitting the message so a later live choice wins even if the worker has not
+                // yet applied this message's settings.
+                live.approvals.reset_autonomy();
+            }
             // Mark it running now so a second message cannot slip in before the worker picks this one up.
             *live.cancel.lock().unwrap() = CancellationToken::new();
             meta.status = SessionStatus::Running;
@@ -1451,6 +1457,24 @@ impl Harness {
             return Err(format!("no session {id}"));
         }
         Ok((dir, lock))
+    }
+
+    /// Apply a deliberate front-end permission choice to an existing session without
+    /// sending a model message or granting any particular tool approval.
+    pub fn set_live_autonomy(&self, id: &str, mode: Autonomy) -> Result<(), String> {
+        let live = self.live(id)?;
+        if live.closed.is_cancelled() {
+            return Err("the session is closing".into());
+        }
+        if live.approvals.set_autonomy(mode) {
+            live.emit(EventKind::Settings {
+                provider: None,
+                model: None,
+                effort: None,
+                autonomy: Some(mode.as_str().into()),
+            });
+        }
+        Ok(())
     }
 
     pub fn approve(&self, id: &str, approval: u64, allow: bool) -> Result<(), String> {

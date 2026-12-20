@@ -79,7 +79,7 @@ $ sage
 |---|---|
 | `/connect <provider>` | Store an API key. `/connect <url> <model>` adds any OpenAI-compatible endpoint, such as Ollama or LM Studio. |
 | `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
-| `/permissions ask`, `/permissions auto` | Save the permission mode for all chat folders, including resumed chats. Use `--ask` to ask for this launch only. |
+| `/permissions ask`, `/permissions auto` | Change the permission mode immediately, even during a reply, and save it for all chat folders. Auto continues ordinary waiting steps; steps that require approval in Auto still wait. Use `--ask` to ask for this launch only. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
 | Click a gray activity row | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
 | `/tools compact` | Start collapsed. Each result previews five output lines. Click Show more for the rest. |
@@ -100,8 +100,8 @@ Ctrl+A selects the whole draft; Backspace removes the selection. A bracketed ter
 keeps all text in the draft until you press Enter. In native Windows terminals, use **Alt+V**
 to paste directly into Sage: the terminal's own paste shortcut may send unmarked keystrokes
 instead. Multiline drafts are messages, not slash commands or shell commands.
-While Sage works, keep typing. **Enter** runs lookups like `/status` immediately, or queues
-a follow-up or settings command such as `/effort high` for after the reply. Shell commands,
+While Sage works, keep typing. **Enter** applies `/permissions ask` or `/permissions auto` and runs
+lookups like `/status` immediately. It queues follow-ups and settings such as `/effort high` for after the reply. Shell commands,
 sign-in, and session-changing commands stay in the draft until you press Enter when idle.
 **F3** stops the
 current run and sends the draft as soon as the session is idle; it doesn't inject text into
