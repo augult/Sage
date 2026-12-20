@@ -1,38 +1,21 @@
 use super::approval::{Approval, operation};
-use super::{LiveReply, Paint, RepaintSignal, Shared, markdown, sent_rows, width};
+use super::{Paint, Shared, markdown};
 use crate::{Printer, goal_line};
-use reedline::ExternalOutput;
-use sage_core::events::{Channel, Event, EventKind, FinishStatus, GoalState};
+use reedline::RepaintSignal;
+use sage_core::events::{Channel, EventKind, FinishStatus, GoalState};
 use sage_core::harness::Harness;
 use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-
-/// Output committed above the input by Reedline, never by the event follower.
-#[derive(Clone, Default)]
-pub(super) struct Transcript(Arc<Mutex<Vec<String>>>);
-
-impl Transcript {
-    pub fn push(&self, text: String) {
-        self.0.lock().unwrap().push(text);
-    }
-}
-
-impl ExternalOutput for Transcript {
-    fn drain(&mut self) -> std::io::Result<Vec<String>> {
-        Ok(std::mem::take(&mut *self.0.lock().unwrap()))
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Controls {
     pub view: Shared,
     pub repaint: RepaintSignal,
     pub done: Arc<AtomicBool>,
-    pub transcript: Transcript,
 }
 
 impl Controls {
@@ -42,7 +25,6 @@ impl Controls {
 }
 
 pub(super) struct Running {
-    pub question: Option<String>,
     pub approval: Option<Approval>,
     pub stopping: bool,
     pub steering: bool,
@@ -50,13 +32,11 @@ pub(super) struct Running {
     pub warning: Option<String>,
     pub phase: &'static str,
     pub seconds: u64,
-    pub last_paint: Option<(usize, usize, String)>,
 }
 
 impl Running {
-    pub fn new(question: Option<String>) -> Self {
+    pub fn new() -> Self {
         Self {
-            question,
             approval: None,
             stopping: false,
             steering: false,
@@ -64,7 +44,6 @@ impl Running {
             warning: None,
             phase: "Starting",
             seconds: 0,
-            last_paint: None,
         }
     }
 
@@ -74,22 +53,9 @@ impl Running {
         rows: usize,
         queued: usize,
         paused: bool,
-        repaint: &RepaintSignal,
         paint: &Paint,
-    ) -> (String, bool) {
-        if let Some((w, h, painted)) = &self.last_paint
-            && (*w, *h) != (columns, rows)
-        {
-            // Recover the editor's resize anchor using the old printed geometry.
-            let prefix = LiveReply::viewport_rows(painted.lines(), columns);
-            self.last_paint = None;
-            repaint.request_repaint();
-            return ("\r\n".repeat(prefix.min(rows.saturating_sub(2))), true);
-        }
-        let mut lines = self
-            .question
-            .as_deref()
-            .map_or_else(Vec::new, |text| sent_rows(text, columns));
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
         let phase = if self.steering {
             "Stopping to steer"
         } else if self.stopping {
@@ -104,10 +70,13 @@ impl Running {
         } else {
             format!("{queued} queued")
         };
-        let label = format!("  {phase} · {}s · {queue}", self.seconds);
+        let mut label = format!("    {phase} · {}s", self.seconds);
+        if queued > 0 {
+            label.push_str(&format!(" · {queue}"));
+        }
         let limit = columns.saturating_sub(1);
         if let Some(approval) = self.approval.as_mut().filter(|_| !self.stopping) {
-            let available = rows.saturating_sub(lines.len() + 5);
+            let available = rows.saturating_sub(usize::from(queued > 0) + usize::from(rows >= 14));
             lines.extend(approval.render(columns, available, paint));
             if queued > 0 {
                 lines.push(paint.dim(&format!("  {queue}")));
@@ -115,28 +84,29 @@ impl Running {
         } else {
             lines.push(paint.dim(markdown::clip(&label, limit)));
             lines.push(paint.dim(markdown::clip(
-                "  Enter queue · F3 steer · Ctrl+C stop",
+                "    Enter queue · F3 steer · Ctrl+C stop",
                 limit,
             )));
         }
         if let Some(warning) = &self.warning {
             lines.push(paint.yellow(markdown::clip(warning, limit)));
         } else if let Some(note) = &self.note
-            && rows >= 20
+            && rows >= 15
             && self.approval.is_none()
         {
             lines.push(paint.dim(markdown::clip(note, limit)));
         }
-        let painted = lines.join("\r\n") + "\r\n";
-        self.last_paint = Some((columns, rows, painted.clone()));
-        (painted, false)
+        if rows >= 14 {
+            lines.push(String::new());
+        }
+        lines
     }
 }
 
 /// The run is not eligible for a follow-up until the harness has persisted idle
 /// and emitted Finish (or a synchronous local goal result).
 pub(super) enum Outcome {
-    Finished(Vec<Event>, FinishStatus),
+    Finished(FinishStatus),
     Goal(String),
     Closed,
 }
@@ -145,19 +115,11 @@ fn publish(ui: &Controls, lines: Vec<String>) {
     if lines.is_empty() {
         return;
     }
-    let question = ui
-        .view
-        .lock()
-        .unwrap()
-        .running
-        .as_mut()
-        .and_then(|run| run.question.take());
-    if let Some(question) = question {
-        ui.transcript.push(sent_rows(&question, width()).join("\n"));
-    }
+    let mut view = ui.view.lock().unwrap();
     for line in lines {
-        ui.transcript.push(line);
+        view.timeline.output(line);
     }
+    ui.changed();
 }
 
 pub(super) async fn watch(
@@ -187,7 +149,6 @@ async fn follow(
         return Outcome::Closed;
     };
     let mut pending = VecDeque::from(backlog);
-    let mut events = Vec::new();
     let mut last = after;
     let mut printer = Printer {
         paint: Paint { on: color },
@@ -251,8 +212,8 @@ async fn follow(
             match &ev.kind {
                 EventKind::Finish { status, .. } => {
                     let status = *status;
-                    events.push(ev);
-                    return Outcome::Finished(events, status);
+                    ui.view.lock().unwrap().timeline.record(ev);
+                    return Outcome::Finished(status);
                 }
                 EventKind::Goal {
                     state: state @ (GoalState::Shown | GoalState::Cleared),
@@ -268,8 +229,9 @@ async fn follow(
                     summary,
                     reason,
                 } => {
-                    let body = operation(&events, *turn, tool, summary);
-                    if let Some(run) = &mut ui.view.lock().unwrap().running {
+                    let mut view = ui.view.lock().unwrap();
+                    let body = operation(view.timeline.live_events(), *turn, tool, summary);
+                    if let Some(run) = &mut view.running {
                         run.warning = None;
                         run.approval = Some(Approval::new(*id, tool, summary, reason, body));
                         changed = true;
@@ -299,11 +261,11 @@ async fn follow(
                 }
                 _ => {}
             }
+            if !ev.kind.transient() {
+                changed |= ui.view.lock().unwrap().timeline.record(ev);
+            }
             if changed {
                 ui.changed();
-            }
-            if !ev.kind.transient() {
-                events.push(ev);
             }
         }
         tokio::select! {
@@ -327,9 +289,15 @@ async fn follow(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Queued {
+    Message(String),
+    Command(String),
+}
+
 #[derive(Default)]
 pub(super) struct FollowUps {
-    items: VecDeque<(String, bool)>,
+    items: VecDeque<(Queued, bool)>,
     pub session: Option<String>,
     pub paused: bool,
 }
@@ -339,11 +307,11 @@ impl FollowUps {
         self.items.len()
     }
 
-    pub fn push(&mut self, text: String, steer: bool) {
+    pub fn push(&mut self, item: Queued, steer: bool) {
         if steer {
-            self.items.push_front((text, true));
+            self.items.push_front((item, true));
         } else {
-            self.items.push_back((text, false));
+            self.items.push_back((item, false));
         }
     }
 
@@ -353,7 +321,7 @@ impl FollowUps {
             .is_some_and(|(_, steer)| *steer || !self.paused)
     }
 
-    pub fn pop(&mut self) -> Option<String> {
+    pub fn pop(&mut self) -> Option<Queued> {
         self.ready().then(|| self.items.pop_front().unwrap().0)
     }
 
@@ -364,9 +332,9 @@ impl FollowUps {
         }
     }
 
-    pub fn restore(&mut self, text: String) {
+    pub fn restore(&mut self, item: Queued) {
         self.hold();
-        self.items.push_front((text, false));
+        self.items.push_front((item, false));
     }
 }
 
@@ -380,18 +348,20 @@ mod tests {
             paused: true,
             ..Default::default()
         };
-        q.push("first".into(), false);
-        q.push("second".into(), false);
-        q.push("steer".into(), true);
-        assert_eq!(q.pop().as_deref(), Some("steer"));
+        q.push(Queued::Message("first".into()), false);
+        q.push(Queued::Command("/effort high".into()), false);
+        q.push(Queued::Message("second".into()), false);
+        q.push(Queued::Message("steer".into()), true);
+        assert_eq!(q.pop(), Some(Queued::Message("steer".into())));
         assert!(!q.ready());
-        q.push("steer2".into(), true);
+        q.push(Queued::Message("steer2".into()), true);
         q.hold();
-        assert_eq!(q.len(), 3);
+        assert_eq!(q.len(), 4);
         assert_eq!(q.pop(), None);
         q.paused = false;
-        assert_eq!(q.pop().as_deref(), Some("steer2"));
-        assert_eq!(q.pop().as_deref(), Some("first"));
-        assert_eq!(q.pop().as_deref(), Some("second"));
+        assert_eq!(q.pop(), Some(Queued::Message("steer2".into())));
+        assert_eq!(q.pop(), Some(Queued::Message("first".into())));
+        assert_eq!(q.pop(), Some(Queued::Command("/effort high".into())));
+        assert_eq!(q.pop(), Some(Queued::Message("second".into())));
     }
 }

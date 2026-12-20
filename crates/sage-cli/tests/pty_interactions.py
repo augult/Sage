@@ -45,7 +45,7 @@ class LocalModel(http.server.BaseHTTPRequestHandler):
             }]}
             reason = "tool_calls"
         else:
-            message = {"role": "assistant", "content": "OFFLINE-REPLY"}
+            message = {"role": "assistant", "content": "OFFLINE-REPLY", "reasoning_content": "Local fixture reasoning."}
             reason = "stop"
         body = json.dumps({"choices": [{"message": message, "finish_reason": reason}]}).encode()
         self.send_response(200)
@@ -147,11 +147,11 @@ def main():
                     chat.send("review\u2003@missing".encode())
                     chat.wait_for("missing", after=old)
                     old = len(chat.output)
-                    chat.send(b"\x0f")
-                    chat.wait_for("Ctrl+O to close", after=old)
+                    chat.send(b"\x1bOQ")
+                    chat.wait_for("▴", after=old)
                     old = len(chat.output)
-                    chat.send(b"\x0f")
-                    chat.wait_for("Ctrl+O to open", after=old)
+                    chat.send(b"\x1bOQ")
+                    chat.wait_for("▾", after=old)
                     chat.wait_for("missing", after=old)
                 (root / "attachment" / "project notes.txt").write_text("sage-fixture-3b36 file contents")
                 with Terminal(binary, root / "attachment", port,

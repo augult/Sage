@@ -94,6 +94,9 @@ def main():
                         save('pending')
                         chat.send(b'\r'); chat.settle() # Enter must never approve.
                         assert not (root/'.approval-marker').exists() and 'Ctrl+O inspect' in chat.text()
+                        chat.send(b'/sta'); chat.until('/sta')
+                        chat.send(b'\r'); chat.until('version'); chat.settle()
+                        assert not (root/'.approval-marker').exists() and 'Ctrl+O inspect' in chat.text()
                         chat.send(b'draft'); chat.until('draft')
                         chat.send(b'\x0f'); chat.until('Ctrl+O close'); chat.until('-NoProfile')
                         save('inspected')

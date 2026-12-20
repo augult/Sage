@@ -152,7 +152,7 @@ impl Approval {
 }
 
 // Fixed columns, not word wrapping: spaces and indentation in the command are data.
-fn fixed_rows(text: &str, width: usize) -> Vec<String> {
+pub(super) fn fixed_rows(text: &str, width: usize) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut rows = vec![];
     for line in text.split('\n') {
