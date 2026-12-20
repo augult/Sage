@@ -330,29 +330,73 @@ pub(super) fn banner(
     columns: usize,
     paint: &Paint,
 ) -> Vec<String> {
-    let width = columns.saturating_sub(6).max(1);
     let muted = |s: &str| paint.wrap("38;5;249", s);
     let accent = |s: &str| paint.wrap(&format!("1;38;5;{ACCENT}"), s);
+    let edge = |s: &str| paint.wrap(&format!("38;5;{ACCENT}"), s);
+    let inline = |index| {
+        let value: &String = footer.get(index)?;
+        let value = markdown::clean(value);
+        let value = value
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>();
+        (!value.trim().is_empty()).then_some(value)
+    };
+    let title = format!("Sage {version}");
+    let fields = [("model  ", inline(0)), ("folder ", inline(3))];
     let mut rows = vec![String::new()];
-    let name = format!("Sage {version}");
-    let model = footer.first().map_or("", String::as_str);
-    let model_space = width.saturating_sub(name.width() + 4);
-    let mut title = format!("  {} {}", accent("◆"), accent(markdown::clip(&name, width)));
-    if model.width() <= model_space {
-        title.push_str(&format!("    {}", muted(model)));
-        rows.push(title);
+    // Two cells of margin, two borders, two padding cells and one free cell
+    // at the right edge. Cap the box so it stays compact on large terminals.
+    let max_inside = columns.saturating_sub(7).min(71);
+    if max_inside >= 13 {
+        let inside = fields
+            .iter()
+            .filter_map(|(label, value)| Some(label.width() + value.as_ref()?.width()))
+            .max()
+            .unwrap_or_default()
+            .max(title.width())
+            .min(max_inside);
+        let horizontal = "─".repeat(inside + 2);
+        rows.push(format!("  {}", edge(&format!("╭{horizontal}╮"))));
+        let mut row = |plain: &str, styled: String| {
+            let pad = " ".repeat(inside.saturating_sub(plain.width()));
+            rows.push(format!("  {} {styled}{pad} {}", edge("│"), edge("│")));
+        };
+        let title = markdown::clip(&title, inside);
+        row(title, accent(title));
+        for (label, value) in fields {
+            let Some(value) = value else { continue };
+            let value_width = inside.saturating_sub(label.width());
+            let lines = markdown::literal(&value, value_width);
+            for (i, line) in lines.iter().take(2).enumerate() {
+                let text = if i == 1 && lines.len() > 2 {
+                    format!("{}…", markdown::clip(line, value_width - 1))
+                } else {
+                    line.clone()
+                };
+                let prefix = if i == 0 { label } else { "       " };
+                row(
+                    &format!("{prefix}{text}"),
+                    format!("{}{text}", muted(prefix)),
+                );
+            }
+        }
+        rows.push(format!("  {}", edge(&format!("╰{horizontal}╯"))));
     } else {
-        rows.push(title);
-        rows.extend(
-            markdown::literal(model, width)
-                .iter()
-                .map(|s| format!("    {}", muted(s))),
-        );
-    }
-    if let Some(folder) = footer.get(3) {
-        rows.push(format!("    {}", muted(markdown::clip(folder, width))));
+        // Keep the text readable even if there is no room for side borders.
+        let width = columns.saturating_sub(3);
+        rows.push(format!("  {}", accent(markdown::clip(&title, width))));
+        for (label, value) in fields {
+            if let Some(value) = value {
+                rows.push(format!(
+                    "  {}",
+                    muted(markdown::clip(&format!("{label}{value}"), width))
+                ));
+            }
+        }
     }
     rows.push(String::new());
+    let width = columns.saturating_sub(6);
     let mut help = String::from("    ");
     let mut used = 0;
     for (key, action) in [
@@ -384,6 +428,48 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use sage_core::events::{EventKind, FinishStatus};
+
+    #[test]
+    fn header_is_compact_and_the_rounded_borders_align_after_wrapping() {
+        let footer = [
+            "muse-glimmer-1.5-30b-iq2m-dflash via muse-3060-local".into(),
+            "effort max".into(),
+            "permissions ask".into(),
+            "~/workspace/日本語/very-long-workspace-folder".into(),
+        ];
+        for columns in [21, 33, 48, 100, 220] {
+            for color in [false, true] {
+                let screen: Vec<_> = banner("0.4.7", &footer, columns, &Paint { on: color })
+                    .iter()
+                    .map(|line| markdown::clean(line))
+                    .collect();
+                assert!(
+                    screen.iter().all(|line| line.width() < columns),
+                    "{screen:?}"
+                );
+                let top = &screen[1];
+                assert!(top.starts_with("  ╭") && top.ends_with('╮'));
+                let bottom = screen.iter().position(|line| line.ends_with('╯')).unwrap();
+                assert!(bottom <= 7 && top.width() <= 77, "{screen:?}");
+                for line in &screen[2..bottom] {
+                    assert!(
+                        line.starts_with("  │ ") && line.ends_with(" │"),
+                        "{screen:?}"
+                    );
+                    assert_eq!(line.width(), top.width());
+                }
+                assert_eq!(top.width(), screen[bottom].width());
+                let content = screen[2..bottom].join("\n");
+                assert!(content.contains("Sage 0.4.7"));
+                assert!(content.contains("model"));
+                assert!(content.contains("folder"));
+                assert!(!content.contains('◆'));
+                if columns == 100 {
+                    assert!(content.contains(&footer[0]) && content.contains(&footer[3]));
+                }
+            }
+        }
+    }
 
     fn hit(kind: MouseEventKind, row: usize) -> MouseEvent {
         MouseEvent {

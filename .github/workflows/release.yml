@@ -207,12 +207,13 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A patch release focused on terminal chat.
+          A patch release focused on the terminal experience.
 
           ## Changes
-          - Tool approval prompts start collapsed. **Ctrl+O** or **F2** opens the full command, including multiline requests. **F5** allows and **F6** denies. Completed commands and their outcomes stay in Activity instead of being printed twice.
-          - The composer stays visible while Sage works. **Enter** queues a follow-up; **F3** stops the current turn and sends your draft once the session is idle.
-          - **Ctrl+C** stops the current turn and pauses the queue without clearing your draft. **F7** resumes a paused queue. Typing and Enter never authorize a tool request.
+          - Use `/update` to check GitHub for a newer official release. Supported portable Windows CLI installs can stage the exact version you confirm, apply it on normal exit, and keep a rollback copy. Other installs get official download instructions.
+          - Click an Activity row to see that reply's thinking or tool details. The header has its rounded frame back. Live thinking and completed thinking have distinct markers, and scrolled answers keep their normal color.
+          - `/permissions ask` and `/permissions auto` now apply during a reply. Switching to Auto continues ordinary pending steps; protected steps still require approval.
+          - Simple questions get direct answers by default. When an unclear request could change the answer, Sage asks a short clarifying question instead of guessing.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.

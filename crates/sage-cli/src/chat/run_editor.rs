@@ -70,7 +70,7 @@ impl Running {
         } else {
             format!("{queued} queued")
         };
-        let mut label = format!("    {phase} · {}s", self.seconds);
+        let mut label = format!("  …  {phase} · {}s", self.seconds);
         if queued > 0 {
             label.push_str(&format!(" · {queue}"));
         }

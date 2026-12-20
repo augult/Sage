@@ -2,6 +2,7 @@
 
 mod bench;
 mod chat;
+mod update;
 
 use sage_core::events::{CacheVerdict, Event, EventKind, FinishStatus, GoalState, Stats};
 use sage_core::harness::{Changes, Harness, SessionStatus, StartRequest};
@@ -673,6 +674,18 @@ fn replay(h: &Harness, id: &str, verbose: bool) -> ExitCode {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if let [flag, pid, plan_hash] = args.as_slice()
+        && flag == "--apply-sage-update"
+    {
+        return match update::helper(pid, plan_hash) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Update not applied: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let h = Harness::new();
     let fail = |msg: String| {
         eprintln!("error: {msg}");

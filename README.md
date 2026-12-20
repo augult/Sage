@@ -79,6 +79,7 @@ $ sage
 |---|---|
 | `/connect <provider>` | Store an API key. `/connect <url> <model>` adds any OpenAI-compatible endpoint, such as Ollama or LM Studio. |
 | `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
+| `/update` | Check the latest stable official release. On recognized Windows portable CLI installs, `/update install v<version>` verifies and stages the exact release, and `/update cancel` discards it. Quit Sage normally to apply a staged update. Other installs use the official download page. |
 | `/permissions ask`, `/permissions auto` | Change the permission mode immediately, even during a reply, and save it for all chat folders. Auto continues ordinary waiting steps; steps that require approval in Auto still wait. Use `--ask` to ask for this launch only. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
 | Click a gray activity row | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
