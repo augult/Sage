@@ -87,11 +87,11 @@ $ sage
 | `/tools full` | Open the lists and result cards automatically. Both modes also update earlier replies and are saved per Sage profile. Use /tools to see the current mode. |
 | `/thinking [reply]` | Show recorded thinking separately for the latest or a numbered reply. |
 | Wheel / PgUp / PgDn | Scroll the conversation. Ctrl+End jumps to the latest message. Hold Shift while dragging to select text in Windows Terminal. |
-| F2 | Toggle the last focused reply, or inspect a pending approval. Ctrl+O only inspects pending approvals. |
+| F2 / Shift+F2 | Open or close the focused disclosure / focus the next visible one. With a pending approval, F2 or Ctrl+O inspects but never approves. |
 | `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
 | `/copy [reply]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
-| `/sessions`, `/resume <id>` | Go back to earlier work. Sessions survive restarts; `sage -c` continues the last one in a folder. |
+| `/sessions`, `/resume <id>` | Browse by workspace in the interactive terminal: / searches titles and folders, Tab switches panes, Enter resumes, Esc goes back. Sessions survive restarts; `sage -c` continues the last one in a folder. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
 | `/init`, `/diff`, `/cost`, `/status` | Write an `AGENTS.md`; see what changed, what it cost and what is set. |
 
@@ -112,7 +112,7 @@ approval; typing and Enter never approve it. Commands start collapsed. **Ctrl+O*
 shows the pending operation without approving it; **PgUp/PgDn** page through long requests.
 Afterward the decision stays in Activity, not in a second command transcript. Jobs explicitly started in the background
 keep their usual lifecycle; stopping the turn does not kill those jobs.
-`/help` lists the rest.
+`/help` shows three common commands. Click its header or press F2 to switch between quick and full help. Local commands such as `/cd` keep their result with the command; model and shell output remain separate. Completed reasoning appears as one “Thought for…” heading, with the tool list inside it when available.
 
 > [!WARNING]
 > Sage edits files and runs shell commands without asking, unless you set `/permissions ask` (or

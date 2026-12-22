@@ -1,4 +1,4 @@
-//! One independently expandable disclosure per request, from the first live tool through the final answer.
+//! Separate live activity and nested details once a reply has finished.
 use super::{ACCENT, Paint, markdown};
 use crate::{goal_line, k, pct};
 use sage_core::events::{CacheVerdict, Event, EventKind, FinishStatus};
@@ -80,6 +80,16 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
         (FinishStatus::Incomplete, "") => Some("The task is incomplete.".into()),
         (FinishStatus::Incomplete, reason) => Some(format!("Incomplete: {reason}")),
         (FinishStatus::Error, "") => Some("Stopped due to an error.".into()),
+        (FinishStatus::Error, reason)
+            if reason
+                .strip_prefix("provider returned HTTP 400: This ")
+                .and_then(|message| message.split_once("K Muse window is full ("))
+                .is_some_and(|(size, _)| {
+                    !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())
+                }) =>
+        {
+            Some("Context window full. Use a larger window or start a new chat.".into())
+        }
         (FinishStatus::Error, reason) => Some(format!("Stopped due to an error: {reason}")),
         _ => None,
     };
@@ -170,7 +180,9 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
-    Toggle,
+    Thought,
+    Tools,
+    CommandDetails,
     Tool(usize),
     Output(usize),
 }
@@ -207,20 +219,22 @@ struct Tool {
 
 pub(super) struct Reply {
     events: Vec<Event>,
-    open: bool,
+    tools_open: bool,
     tools: Vec<Tool>,
     live: bool,
-    thinking: bool,
+    thought_open: bool,
+    thought_ms: Option<u64>,
 }
 
 impl Reply {
     pub fn live(mode: ToolView) -> Self {
         Self {
             events: vec![],
-            open: mode == ToolView::Full,
+            tools_open: mode == ToolView::Full,
             tools: vec![],
             live: true,
-            thinking: false,
+            thought_open: false,
+            thought_ms: None,
         }
     }
 
@@ -230,7 +244,7 @@ impl Reply {
         for i in 0..reply.events.len() {
             reply.apply(i, mode);
         }
-        reply.complete();
+        reply.complete(mode);
         reply
     }
 
@@ -247,6 +261,13 @@ impl Reply {
     // changes when a step finishes, so an open card stays open.
     fn apply(&mut self, index: usize, mode: ToolView) -> bool {
         match &self.events[index].kind {
+            EventKind::Model { reasoning, ms, .. } if !reasoning.trim().is_empty() => {
+                // Model calls report their own elapsed time. Do not count
+                // time spent executing tools or waiting for approval as thought.
+                self.thought_ms = Some(self.thought_ms.unwrap_or_default().saturating_add(*ms));
+                // Saved thought is only a disclosure once the run ends.
+                return false;
+            }
             EventKind::StepStart { tool, .. } | EventKind::StepEnd { tool, .. }
                 if matches!(tool.as_str(), "ask" | "finish") =>
             {
@@ -281,42 +302,67 @@ impl Reply {
         true
     }
 
-    pub fn complete(&mut self) {
+    pub fn complete(&mut self, mode: ToolView) {
         self.live = false;
         self.tools
             .retain(|t| matches!(self.events[t.index].kind, EventKind::StepEnd { .. }));
-        if self.tools.is_empty() {
-            self.open = false;
-            self.thinking = self.events.iter().any(|e| {
-                matches!(&e.kind, EventKind::Model { reasoning, .. } if !reasoning.trim().is_empty())
-            });
+        // Compact is one collapsed heading. Full is an explicit request to
+        // see tools, so reveal their parent when the live list was open.
+        if mode == ToolView::Full && self.tools_open && !self.tools.is_empty() && self.nests_tools()
+        {
+            self.thought_open = true;
         }
+    }
+
+    fn nests_tools(&self) -> bool {
+        !self.live && self.thought_ms.is_some()
     }
 
     pub fn set_mode(&mut self, mode: ToolView) {
-        if !self.live && self.tools.is_empty() {
-            return;
+        self.tools_open = mode == ToolView::Full;
+        if self.tools_open && !self.tools.is_empty() && self.nests_tools() {
+            self.thought_open = true;
         }
-        self.open = mode == ToolView::Full;
         for tool in &mut self.tools {
-            tool.expanded = self.open;
-            tool.show_all = self.open;
+            tool.expanded = self.tools_open;
+            tool.show_all = self.tools_open;
         }
     }
 
-    pub fn activate(&mut self, action: Action) {
+    pub fn has_heading(&self, action: Action) -> bool {
         match action {
-            Action::Toggle => self.open = !self.open,
-            Action::Output(index) => {
-                if let Some(tool) = self.tools.get_mut(index) {
+            Action::Thought => self.nests_tools(),
+            Action::Tools => !self.tools.is_empty() && (!self.nests_tools() || self.thought_open),
+            _ => false,
+        }
+    }
+
+    pub fn default_heading(&self) -> Option<Action> {
+        [Action::Thought, Action::Tools]
+            .into_iter()
+            .find(|&action| self.has_heading(action))
+    }
+
+    pub fn activate(&mut self, action: Action) {
+        let tools_visible = self.has_heading(Action::Tools);
+        match action {
+            Action::CommandDetails => (),
+            Action::Thought if self.has_heading(Action::Thought) => {
+                // Keep the child fold and every card state when hiding them.
+                self.thought_open = !self.thought_open;
+            }
+            Action::Tools if tools_visible => self.tools_open = !self.tools_open,
+            Action::Output(index) if tools_visible && self.tools_open => {
+                if let Some(tool) = self.tools.get_mut(index).filter(|t| t.expanded) {
                     tool.show_all = !tool.show_all;
                 }
             }
-            Action::Tool(index) => {
+            Action::Tool(index) if tools_visible && self.tools_open => {
                 if let Some(tool) = self.tools.get_mut(index) {
                     tool.expanded = !tool.expanded;
                 }
             }
+            _ => {}
         }
     }
 
@@ -328,8 +374,15 @@ impl Reply {
     ) -> Vec<String> {
         let width = columns.saturating_sub(6).clamp(2, 88);
         let mut rows = vec![];
+        let nested = self.nests_tools();
         let mut button = |rows: &mut Vec<String>, kind: Action, title: String, expanded: bool| {
-            let arrow = if expanded { "▴" } else { "▾" };
+            let arrow = if std::env::var_os("SAGE_CODICONS").is_some_and(|value| value == "1") {
+                if expanded { "\u{eab7}" } else { "\u{eab4}" }
+            } else if expanded {
+                "\u{2227}"
+            } else {
+                "\u{2228}"
+            };
             let room = columns.saturating_sub(6).min(92);
             let title = if title.width() > room {
                 format!("{}…", markdown::clip(&title, room.saturating_sub(1)))
@@ -337,40 +390,47 @@ impl Reply {
                 title
             };
             buttons.push((rows.len(), kind));
-            rows.push(format!("{title}  {arrow}"));
-        };
-        if !self.tools.is_empty() || self.thinking {
-            let label = if self.live {
-                format!("…  {} · live", count(self.tools.len(), "tool"))
+            if kind == Action::Thought || (kind == Action::Tools && !nested) {
+                rows.push(format!("  {arrow}  {}", title.trim_start()));
             } else {
-                let duration = self
-                    .events
-                    .first()
-                    .zip(self.events.last())
-                    .map(|(a, b)| fmt_duration(b.ts.saturating_sub(a.ts)))
-                    .unwrap_or_default();
-                if self.tools.is_empty() {
-                    let complete = end(&self.events).is_some_and(|(status, ..)| {
-                        matches!(status, FinishStatus::Done | FinishStatus::Yielded)
-                    });
-                    if complete {
-                        format!("✓  Thought for {duration}")
-                    } else {
-                        format!("Thinking · {duration}")
-                    }
-                } else {
-                    format!("Used {} · {duration}", count(self.tools.len(), "tool"))
-                }
-            };
-            button(&mut rows, Action::Toggle, format!("  {label}"), self.open);
-            if self.open {
+                rows.push(format!("{title}  {arrow}"));
+            }
+        };
+        if !self.live
+            && let Some(ms) = self.thought_ms
+        {
+            button(
+                &mut rows,
+                Action::Thought,
+                format!("Thought for {}", fmt_duration(ms)),
+                self.thought_open,
+            );
+            if self.thought_open {
                 rows.push(String::new());
-                if self.tools.is_empty() {
-                    let rule = paint.wrap("38;5;239", "│");
-                    for line in thinking_rows(&self.events, width) {
-                        rows.push(format!("  {rule} {line}"));
-                    }
+                let rule = FrameInk::new(paint).guide("│");
+                for line in thinking_rows(&self.events, width) {
+                    rows.push(format!("  {rule} {line}"));
                 }
+                rows.push(String::new());
+            }
+        }
+        if self.has_heading(Action::Tools) {
+            let count = count(self.tools.len(), "tool");
+            let label = if self.live {
+                format!("{count} · live")
+            } else {
+                format!("Used {count}")
+            };
+            let label = if nested {
+                format!("  {guide} {label}", guide = '\u{2502}')
+            } else {
+                label
+            };
+            // Use the existing child guide and trailing chevron so the native
+            // renderer and click target match the rest of the activity tree.
+            button(&mut rows, Action::Tools, label, self.tools_open);
+            if self.tools_open {
+                rows.push(String::new());
                 for (i, tool) in self.tools.iter().enumerate() {
                     let title = tool_title(&self.events, tool.index);
                     button(
@@ -406,6 +466,9 @@ impl Reply {
         if self.live {
             return rows;
         }
+        if !rows.is_empty() && rows.last().is_some_and(|last| !last.is_empty()) {
+            rows.push(String::new());
+        }
         rows.extend(
             answer(&self.events, width, paint)
                 .into_iter()
@@ -418,6 +481,21 @@ impl Reply {
     }
 }
 
+pub(super) struct FrameInk<'a>(&'a Paint);
+impl<'a> FrameInk<'a> {
+    pub fn new(paint: &'a Paint) -> Self {
+        Self(paint)
+    }
+    pub fn guide(&self, text: &str) -> String {
+        self.0.wrap("38;5;239", text)
+    }
+    fn border(&self, text: &str) -> String {
+        self.0.wrap("38;5;240", text)
+    }
+    fn divider(&self, text: &str) -> String {
+        self.guide(text)
+    }
+}
 pub(super) fn thinking_rows(events: &[Event], width: usize) -> Vec<String> {
     let mut rows = vec![];
     for e in events {
@@ -558,11 +636,12 @@ fn tool_frame(
     let padding = " ".repeat(inner.saturating_sub(label.width()));
     body.push(Text(format!("{padding}{label}"), color));
 
-    let border = |s: &str| paint.wrap("38;5;240", s);
-    let rail = paint.wrap("38;5;239", "  │  ");
+    let ink = FrameInk::new(paint);
+    let border = |s: &str| ink.border(s);
+    let rail = ink.guide("  │  ");
     let edge = border("│");
     let horiz = "─".repeat(inner + 2);
-    let divider = paint.wrap("38;5;239", &"─".repeat(inner));
+    let divider = ink.divider(&"─".repeat(inner));
     let mut rows = Vec::with_capacity(body.len() + 2);
     rows.push(format!("{rail}{}", border(&format!("╭{horiz}╮"))));
     for row in body {
@@ -968,6 +1047,11 @@ mod tests {
             ),
             (
                 FinishStatus::Error,
+                "provider returned HTTP 400: This 3K Muse window is full (3,084 prompt tokens, including Sage instructions and tools). Start a new chat, shorten your message, or reopen the shortcut with a larger window.",
+                "Context window full. Use a larger window or start a new chat.",
+            ),
+            (
+                FinishStatus::Error,
                 "Connection refused.",
                 "Stopped due to an error: Connection refused.",
             ),
@@ -984,7 +1068,12 @@ mod tests {
                     seq: 1,
                     ts: 1,
                     kind: EventKind::Error {
-                        message: "Connection refused.".into(),
+                        message: if summary.is_empty() {
+                            "Connection refused."
+                        } else {
+                            summary
+                        }
+                        .into(),
                     },
                 });
             }
@@ -1174,7 +1263,7 @@ mod tests {
                     .join("\n")
             };
             assert!(render(&r).contains("Used 2 tools") && !render(&r).contains("Ran"));
-            r.activate(Action::Toggle);
+            r.activate(Action::Tools);
             let list = render(&r);
             assert_eq!(list.matches("Ran ").count(), 2);
             assert!(

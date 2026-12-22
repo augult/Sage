@@ -6,9 +6,13 @@
 
 mod activity;
 mod approval;
+mod command_chip;
+mod hint_keys;
 mod listing;
 mod markdown;
+mod palette;
 mod run_editor;
+mod session_picker;
 mod timeline;
 #[cfg(windows)]
 mod windows_clipboard;
@@ -639,7 +643,6 @@ impl Prompt for Line {
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
         let (queued, paused) = (view.queued, view.queue_paused);
-        let spinner = view.running.as_ref().and_then(Running::spinner);
         // Keep the entire input, status line and any open completion menu
         // inside the viewport. The highlighter sees the actual draft first.
         let input: usize = view
@@ -654,19 +657,29 @@ impl Prompt for Line {
         };
         let border = rows >= 20 && menu == 0;
         let room = rows.saturating_sub(input + 3 + menu + usize::from(border));
-        let phase = view.running.as_mut().map_or_else(Vec::new, |run| {
-            run.draw(columns, room, queued, paused, &paint)
-        });
+        let gap = border
+            && menu == 0
+            && room > 5
+            && view.running.is_none()
+            && (view.timeline.composer_chip_gap() || view.timeline.composer_gap());
+        let run = view
+            .running
+            .as_mut()
+            .map(|run| run.draw(columns, room, queued, paused, &paint))
+            .unwrap_or_default();
         let banner = timeline::banner(env!("CARGO_PKG_VERSION"), &view.footer, columns, &paint);
         let mut block = view.timeline.render(
             &banner,
             columns,
-            room.saturating_sub(phase.len()),
+            room.saturating_sub(run.below.len() + usize::from(gap)),
             &paint,
-            spinner,
+            run.phase.as_deref(),
         );
-        for line in phase {
+        for line in run.below {
             block.push_str(&line);
+            block.push_str("\r\n");
+        }
+        if gap {
             block.push_str("\r\n");
         }
         if border {
@@ -724,12 +737,29 @@ impl StatusLine for Footer {
                 let hint = format!("  {}  {}", cmd.args, cmd.about);
                 return Paint { on: self.color }.dim(markdown::clip(&hint, columns - 1));
             }
-            let hint = markdown::clip("  ↑ ↓ browse    Enter select    Esc dismiss", columns - 1);
-            return Paint { on: self.color }.dim(hint);
+            return hint_keys::fit(
+                &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
+                columns - 1,
+                self.color && _ansi,
+            );
         }
         let available = columns - 5;
         let view = self.view.lock().unwrap();
         let distance = view.timeline.remaining();
+        let p = Paint { on: self.color };
+        let rule = p.wrap("38;5;239", &"─".repeat(columns - 1));
+        if view
+            .running
+            .as_ref()
+            .is_some_and(|r| r.approval.is_none() && !r.stopping)
+        {
+            let hints = hint_keys::fit(
+                &[("Enter", "queue"), ("F3", "steer"), ("Ctrl+C", "stop")],
+                available,
+                self.color && _ansi,
+            );
+            return format!("{rule}\n    {hints}");
+        }
         let info = if view.running.is_none() && view.queued > 0 {
             format!("{} queued (paused) · F7 resume", view.queued)
         } else if distance > 0 {
@@ -737,8 +767,24 @@ impl StatusLine for Footer {
         } else {
             footer_text(&view.footer, &view.cwd, available)
         };
-        let p = Paint { on: self.color };
-        let rule = p.wrap("38;5;239", &"─".repeat(columns - 1));
+        if let Some(keys) = hint_keys::marked(
+            &info,
+            &[hint_keys::Key::CtrlEnd],
+            available,
+            self.color && _ansi,
+            "38;5;246",
+        )
+        .or_else(|| {
+            hint_keys::marked(
+                &info,
+                &[hint_keys::Key::F7],
+                available,
+                self.color && _ansi,
+                "38;5;246",
+            )
+        }) {
+            return format!("{rule}\n    {keys}");
+        }
         format!(
             "{rule}\n    {}",
             p.wrap("38;5;246", markdown::clip(&info, available))
@@ -917,6 +963,15 @@ impl EditMode for Keys {
             let mut view = self.view.lock().unwrap();
             return if view.timeline.mouse(mouse) {
                 ReedlineEvent::Repaint
+            } else if mouse.modifiers.is_empty()
+                && (view.draft.starts_with('/') || view.draft.contains('@'))
+                && mouse.kind == term::MouseEventKind::Down(term::MouseButton::Left)
+            {
+                ReedlineEvent::Mouse {
+                    column: mouse.column,
+                    row: mouse.row,
+                    button: reedline::MouseButton::Left,
+                }
             } else {
                 ReedlineEvent::None
             };
@@ -968,6 +1023,13 @@ impl EditMode for Keys {
         }
         if let TermEvent::Key(key) = &event {
             let mut view = self.view.lock().unwrap();
+            if key.code == KeyCode::F(2)
+                && key.modifiers == KeyModifiers::SHIFT
+                && view.running.as_ref().is_none_or(|r| r.approval.is_none())
+            {
+                view.timeline.next_control();
+                return ReedlineEvent::Repaint;
+            }
             if key.code == KeyCode::End && key.modifiers == KeyModifiers::CONTROL {
                 view.timeline.follow();
                 return ReedlineEvent::Repaint;
@@ -1103,15 +1165,15 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .with_padding(2)
         .with_name(MENU)
         .with_marker("  › ")
-        .with_text_style(Style::new())
-        .with_selected_text_style(Style::new().fg(Color::Fixed(16)).on(Color::Fixed(ACCENT)))
+        .with_text_style(Style::new().fg(Color::Fixed(ACCENT)))
+        .with_selected_text_style(Style::new().fg(Color::Fixed(151)).on(Color::Fixed(236)))
         .with_description_text_style(Style::new().dimmed())
         .with_match_text_style(Style::new().bold())
         .with_selected_match_text_style(
             Style::new()
                 .bold()
-                .fg(Color::Fixed(16))
-                .on(Color::Fixed(ACCENT)),
+                .fg(Color::Fixed(151))
+                .on(Color::Fixed(236)),
         );
     if let Some(dir) = history.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -1132,12 +1194,15 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         Err(_) => Box::new(FileBackedHistory::new(1000).expect("an in-memory history")),
     };
     Reedline::create()
+        .with_mouse_click(reedline::MouseClickMode::Enabled)
         .with_edit_mode(Box::new(Keys {
             inner: Emacs::new(keys),
             view: view.clone(),
         }))
         .with_completer(Box::new(Complete { view: view.clone() }))
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+            palette::Palette::new(menu),
+        )))
         .with_history(history)
         .with_history_exclusion_prefix(Some(" ".into()))
         .with_validator(Box::new(Continues))
@@ -1277,16 +1342,47 @@ impl Chat {
             });
     }
 
+    fn add_chip_result(
+        &self,
+        label: &str,
+        value: &str,
+        kind: command_chip::Kind,
+        gap: bool,
+    ) -> bool {
+        self.view
+            .lock()
+            .unwrap()
+            .timeline
+            .command_result(label, value, kind, gap)
+    }
+
     fn note(&self, text: &str) {
-        self.field(String::new(), text, 2, true);
+        if !self.add_chip_result("", text, command_chip::Kind::Normal, false) {
+            self.field(String::new(), text, 2, true);
+        }
     }
 
     fn ok(&self, text: &str) {
+        if self.add_chip_result("", text, command_chip::Kind::Success, false) {
+            return;
+        }
         self.field(self.accent("✓"), text, 4, false);
     }
 
     fn fail(&self, text: &str) {
-        self.field(self.paint.red("✗"), text, 4, false);
+        if self.add_chip_result("", text, command_chip::Kind::Error, true) {
+            return;
+        }
+        self.view
+            .lock()
+            .unwrap()
+            .timeline
+            .composer_notice(listing::Listing::Field {
+                label: self.paint.red("✗"),
+                value: text.to_owned(),
+                column: 4,
+                dim: false,
+            });
     }
 
     fn accent(&self, text: &str) -> String {
@@ -1392,12 +1488,31 @@ impl Chat {
     }
 
     fn help(&self) {
-        self.output(String::new());
-        for c in COMMANDS {
-            let name = format!("/{} {}", c.name, c.args);
-            self.field(self.accent(name.trim_end()), c.about, 33, true);
+        let add = |name: &str, description: &str| {
+            if !self.add_chip_result(name, description, command_chip::Kind::Help, false) {
+                self.field(self.accent(name), description, 33, true);
+            }
+        };
+        let interactive = self.color;
+        let pinned = ["sessions", "effort", "cd"];
+        if interactive {
+            for name in pinned {
+                if let Some(c) = COMMANDS.iter().find(|c| c.name == name) {
+                    add(format!("/{} {}", c.name, c.args).trim_end(), c.about);
+                }
+            }
+        } else {
+            self.output(String::new());
         }
-        self.output(String::new());
+        for c in COMMANDS
+            .iter()
+            .filter(|c| !interactive || !pinned.contains(&c.name))
+        {
+            add(format!("/{} {}", c.name, c.args).trim_end(), c.about);
+        }
+        if !interactive {
+            self.output(String::new());
+        }
         for (key, about) in [
             ("@path", "attach a file to the message (Tab completes)"),
             (
@@ -1420,6 +1535,10 @@ impl Chat {
                 "F2",
                 "toggle the focused reply or inspect a pending command",
             ),
+            (
+                "Shift-F2",
+                "focus the next visible disclosure; F2 opens or closes it",
+            ),
             ("Ctrl-O", "inspect a pending command"),
             ("Ctrl-R", "search earlier messages"),
             ("Alt-Enter, \\", "new line"),
@@ -1436,9 +1555,30 @@ impl Chat {
             ("Ctrl-C", "stop a run; twice at an empty prompt quits"),
             ("Ctrl-D", "quit"),
         ] {
-            self.field(self.accent(key), about, 33, true);
+            add(key, about);
         }
-        self.output(String::new());
+        if !interactive {
+            self.output(String::new());
+        }
+    }
+
+    fn begin_command_echo(&self, text: &str) {
+        if names_a_key(text) || live_input(text) == LiveInput::SetPermissions {
+            return;
+        }
+        if self.color {
+            let name = text
+                .strip_prefix('/')
+                .and_then(|line| line.split_whitespace().next());
+            let help = matches!(name, Some("help" | "?" | "commands"));
+            self.view.lock().unwrap().timeline.begin_command(text, help);
+        } else {
+            self.field("›".into(), text, 4, false);
+        }
+    }
+
+    fn end_command_echo(&self) {
+        self.view.lock().unwrap().timeline.end_command();
     }
 
     /// Runs one line: a command, a shell command, or a message.
@@ -1447,17 +1587,22 @@ impl Chat {
         let text = text.trim();
         // A pasted multiline draft is data, never a slash or shell command.
         if !multiline {
-            if (text.starts_with('!') || (text.starts_with('/') && !text.starts_with("//")))
-                && !names_a_key(text)
-            {
-                self.field("›".into(), text, 4, false);
-            }
             if let Some(command) = text.strip_prefix('!') {
+                self.begin_command_echo(text);
+                // Only an empty-command usage notice goes in the same chip.
+                // Live process output and exit notices keep their old styling.
+                if !command.trim().is_empty() {
+                    self.end_command_echo();
+                }
                 self.shell(command.trim());
+                self.end_command_echo();
                 return Flow::Go;
             }
             if text.starts_with('/') && !text.starts_with("//") {
-                return self.command(text);
+                self.begin_command_echo(text);
+                let result = self.command(text);
+                self.end_command_echo();
+                return result;
             }
         }
         self.message(text, false);
@@ -1625,12 +1770,31 @@ impl Chat {
         }
     }
 
-    fn sessions(&self) {
+    fn sessions(&mut self) {
         let all = self.h.list();
         if all.is_empty() {
             self.note("no sessions yet");
             return;
         }
+        if self.color
+            && self.active.is_none()
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal()
+        {
+            match session_picker::pick(&all, self.session.as_deref(), self.color) {
+                Ok(Some(id)) => self.resume(&id),
+                Ok(None) => {}
+                Err(error) => {
+                    self.fail(&format!("Could not open session picker: {error}"));
+                    self.session_listing(&all);
+                }
+            }
+        } else {
+            self.session_listing(&all);
+        }
+    }
+
+    fn session_listing(&self, all: &[SessionMeta]) {
         for m in all.iter().take(15) {
             self.view
                 .lock()
@@ -1793,8 +1957,9 @@ impl Chat {
     }
 
     fn editor_command(&mut self, text: &str) {
-        self.field("›".into(), text, 4, false);
+        self.begin_command_echo(text);
         let flow = self.command(text);
+        self.end_command_echo();
         debug_assert!(matches!(flow, Flow::Go));
         self.terminal_ui.changed();
     }
@@ -2184,6 +2349,9 @@ impl Chat {
 
     fn effort(&mut self, arg: &str) {
         if arg.is_empty() {
+            if self.add_chip_result("", &self.effort_label(), command_chip::Kind::Effort, false) {
+                return;
+            }
             return self.note(&format!(
                 "effort {} · /effort auto (recommended: it rises by itself when the task needs it), low, high or max",
                 self.effort_label()
@@ -2199,7 +2367,9 @@ impl Chat {
             self.pending.effort = Some(value.into());
         }
         let _ = self.h.set_defaults(None, None, Some(value.into()));
-        self.ok(&format!("effort {arg}"));
+        if !self.add_chip_result("", arg, command_chip::Kind::Effort, false) {
+            self.ok(&format!("effort {arg}"));
+        }
     }
 
     fn mode(&mut self, arg: &str) {
@@ -2303,7 +2473,11 @@ impl Chat {
                 if self.session.take().is_some() {
                     self.pending = Changes::default();
                     self.choices.clear();
-                    self.view.lock().unwrap().timeline.clear();
+                    self.view
+                        .lock()
+                        .unwrap()
+                        .timeline
+                        .clear_preserving_command();
                     self.note("your next message starts a new session there");
                 }
                 self.ok(&format!("folder {}", tilde(&self.cwd)));

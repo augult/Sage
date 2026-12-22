@@ -1,6 +1,7 @@
 //! The same layout pass produces both the visible transcript and its click targets.
 //! Rows in terminal scrollback cannot receive input, so keep the viewport in Sage.
 use super::activity::{Action, ToolView};
+use super::command_chip::{Chip, Kind, ResultLine};
 use super::listing::Listing;
 use super::{ACCENT, Paint, activity, markdown, sent_rows};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -11,6 +12,8 @@ enum Content {
     Message(String),
     Output(String),
     ListRow(Listing),
+    ComposerNotice(Listing),
+    Command(Chip),
     Reply(activity::Reply),
 }
 
@@ -34,8 +37,9 @@ impl Block {
                 .iter()
                 .map(|line| format!("  › {line}"))
                 .collect(),
-            Content::ListRow(row) => row.rows(columns, paint),
+            Content::ListRow(row) | Content::ComposerNotice(row) => row.rows(columns, paint),
             Content::Reply(reply) => reply.rows(columns, paint, &mut self.buttons),
+            Content::Command(chip) => chip.layout(columns, paint, &mut self.buttons),
             Content::Output(text) => {
                 let mut rows = vec![];
                 for line in text.split('\n') {
@@ -55,6 +59,7 @@ impl Block {
 #[derive(Clone, Copy, PartialEq)]
 struct Target {
     row: usize,
+    begin: usize,
     end: usize,
     block: usize,
     action: Action,
@@ -62,7 +67,7 @@ struct Target {
 
 impl Target {
     fn contains(&self, pos: (usize, usize)) -> bool {
-        self.row == pos.0 && pos.1 < self.end
+        self.row == pos.0 && (self.begin..self.end).contains(&pos.1)
     }
 }
 
@@ -71,6 +76,7 @@ pub(super) struct Timeline {
     blocks: Vec<Block>,
     // Other commands may print below a running reply.
     live: Option<usize>,
+    command: Option<usize>,
     pub mode: ToolView,
     // None follows new output. While reading, keep the same first row.
     top: Option<usize>,
@@ -79,7 +85,8 @@ pub(super) struct Timeline {
     height: usize,
     targets: Vec<Target>,
     hover: Option<(usize, usize)>,
-    focus: Option<usize>,
+    focus: Option<(usize, Option<Action>)>,
+    keyboard: Option<(usize, Action)>,
     reveal: Option<(usize, Action)>,
 }
 
@@ -101,8 +108,89 @@ impl Timeline {
         self.push(Content::ListRow(row));
     }
 
+    /// Only actual user dispatch opens an attribution scope. Model replies,
+    /// process output, approvals and other asynchronous events never join it.
+    pub fn begin_command(&mut self, title: &str, help: bool) {
+        if matches!(
+            self.blocks.last().map(|b| &b.content),
+            Some(Content::Command(_))
+        ) {
+            self.output(String::new());
+        }
+        let id = self.blocks.len();
+        self.push(Content::Command(Chip::new(title, help)));
+        self.command = Some(id);
+        if help {
+            self.focus = Some((id, Some(Action::CommandDetails)));
+        }
+    }
+
+    pub fn end_command(&mut self) {
+        self.command = None;
+    }
+
+    pub fn command_result(&mut self, label: &str, text: &str, kind: Kind, gap: bool) -> bool {
+        let Some(block) = self.command.and_then(|id| self.blocks.get_mut(id)) else {
+            return false;
+        };
+        let Content::Command(chip) = &mut block.content else {
+            return false;
+        };
+        chip.result.push(ResultLine {
+            label: label.to_owned(),
+            text: text.to_owned(),
+            kind,
+        });
+        chip.gap |= gap;
+        block.width = 0;
+        true
+    }
+
+    pub fn composer_notice(&mut self, row: Listing) {
+        self.push(Content::ComposerNotice(row));
+    }
+
+    /// The composer can add breathing room at the bottom, not in scrollback.
+    /// The gap is only drawn when this notice is the last transcript block.
+    pub fn composer_gap(&self) -> bool {
+        self.top.is_none()
+            && self.reveal.is_none()
+            && self
+                .blocks
+                .last()
+                .is_some_and(|block| match &block.content {
+                    Content::ComposerNotice(_) => true,
+                    Content::Command(chip) => chip.gap,
+                    _ => false,
+                })
+    }
+
+    pub fn composer_chip_gap(&self) -> bool {
+        let last = self.blocks.len().saturating_sub(1);
+        let returning_to_last = self.reveal == Some((last, Action::CommandDetails));
+        (self.top.is_none() || returning_to_last)
+            && self
+                .blocks
+                .last()
+                .is_some_and(|block| matches!(&block.content, Content::Command(chip) if !chip.gap))
+    }
+
     pub fn message(&mut self, text: &str) {
         self.follow();
+        if self
+            .blocks
+            .last()
+            .is_some_and(|block| match &block.content {
+                Content::Output(output) => output
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| !markdown::clean(line).trim().is_empty()),
+                Content::ListRow(_) | Content::ComposerNotice(_) | Content::Command(_) => true,
+                _ => false,
+            })
+        {
+            self.output(String::new());
+        }
         self.push(Content::Message(text.to_owned()));
         self.output(String::new());
     }
@@ -125,8 +213,20 @@ impl Timeline {
         };
     }
 
+    pub fn clear_preserving_command(&mut self) {
+        let block = self
+            .command
+            .take()
+            .and_then(|id| (id < self.blocks.len()).then(|| self.blocks.remove(id)));
+        self.clear();
+        if let Some(block) = block {
+            self.command = Some(0);
+            self.blocks.push(block);
+        }
+    }
+
     pub fn reply(&mut self, events: Vec<Event>) {
-        self.focus = Some(self.blocks.len());
+        self.focus = Some((self.blocks.len(), None));
         self.push(Content::Reply(activity::Reply::new(events, self.mode)));
     }
 
@@ -152,7 +252,7 @@ impl Timeline {
             return false;
         }
         block.width = 0;
-        self.focus = Some(id);
+        self.focus_reply(id);
         // An approval may have removed the tool under the pointer.
         self.targets.retain(|t| t.block != id);
         true
@@ -166,14 +266,22 @@ impl Timeline {
         let Content::Reply(reply) = &mut block.content else {
             unreachable!()
         };
-        reply.complete();
+        reply.complete(self.mode);
         block.width = 0;
-        self.focus = Some(id);
         self.targets.retain(|t| t.block != id);
+        let keep_heading = self.focus.filter(|(block, _)| *block == id);
+        self.focus = keep_heading.or(Some((id, None)));
         reply.events()
     }
 
+    fn focus_reply(&mut self, id: usize) {
+        if self.focus.is_none_or(|(block, _)| block != id) {
+            self.focus = Some((id, None));
+        }
+    }
+
     pub fn follow(&mut self) {
+        self.keyboard = None;
         self.top = None;
         self.reveal = None;
     }
@@ -199,10 +307,21 @@ impl Timeline {
 
     fn activate(&mut self, id: usize, action: Action) {
         let block = &mut self.blocks[id];
-        if let Content::Reply(reply) = &mut block.content {
+        if let Content::Command(chip) = &mut block.content {
+            if chip.help && action == Action::CommandDetails {
+                chip.expanded = !chip.expanded;
+                block.width = 0;
+                self.focus = Some((id, Some(action)));
+                self.reveal = Some((id, action));
+            }
+        } else if let Content::Reply(reply) = &mut block.content {
             reply.activate(action);
             block.width = 0;
-            self.focus = Some(id);
+            let heading = match action {
+                Action::Thought => Action::Thought,
+                _ => Action::Tools,
+            };
+            self.focus = Some((id, Some(heading)));
             self.reveal = match action {
                 Action::Output(i) => Some((id, Action::Tool(i))),
                 _ => Some((id, action)),
@@ -210,9 +329,45 @@ impl Timeline {
         }
     }
 
+    /// Traverse only currently visible disclosures without borrowing Tab or the draft cursor.
+    pub fn next_control(&mut self) {
+        if self.targets.is_empty() {
+            self.keyboard = None;
+            return;
+        }
+        let current = self
+            .keyboard
+            .or_else(|| self.focus.and_then(|(id, action)| action.map(|a| (id, a))));
+        let i = current
+            .and_then(|key| self.targets.iter().position(|t| (t.block, t.action) == key))
+            .map_or(0, |i| (i + 1) % self.targets.len());
+        let next = self.targets[i];
+        self.keyboard = Some((next.block, next.action));
+    }
+
     pub fn toggle_focused(&mut self) {
-        if let Some(id) = self.focus {
-            self.activate(id, Action::Toggle);
+        if let Some((id, action)) = self.keyboard {
+            if self
+                .targets
+                .iter()
+                .any(|t| t.block == id && t.action == action)
+            {
+                self.activate(id, action);
+                return;
+            }
+            self.keyboard = None;
+        }
+        if let Some((id, Some(Action::CommandDetails))) = self.focus {
+            self.activate(id, Action::CommandDetails);
+            return;
+        }
+        if let Some((id, heading)) = self.focus
+            && let Content::Reply(reply) = &self.blocks[id].content
+            && let Some(action) = heading
+                .filter(|&action| reply.has_heading(action))
+                .or_else(|| reply.default_heading())
+        {
+            self.activate(id, action);
         }
     }
 
@@ -227,6 +382,7 @@ impl Timeline {
         let hit = self.hover.and_then(|pos| self.at(pos));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if hit.is_some() => {
+                self.keyboard = None;
                 let target = hit.unwrap();
                 self.activate(target.block, target.action);
             }
@@ -243,15 +399,23 @@ impl Timeline {
         columns: usize,
         room: usize,
         paint: &Paint,
-        spinner: Option<char>,
+        active_phase: Option<&str>,
     ) -> String {
         self.height = room;
         self.targets.clear();
         let mut total = banner.len();
+        // Keep the live phase in the same position as its own tool group,
+        // even if other command output has appeared below the running reply.
+        let phase_block = active_phase.map(|_| self.live.unwrap_or(self.blocks.len()));
+        let mut phase_range = None;
         let reveal = self.reveal.take();
         let mut anchor = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             block.layout(columns, paint);
+            if phase_block == Some(i) {
+                phase_range = Some(total..total + 1 + block.rows.len());
+                total += 1;
+            }
             if let Some((id, action)) = reveal
                 && i == id
                 && let Some((at, _)) = block.buttons.iter().find(|(_, a)| *a == action)
@@ -265,14 +429,21 @@ impl Timeline {
                     .unwrap_or(block.rows.len());
                 // Keep the summary still when the rest of the list fits below
                 // the pointer. Reveal at least the top of a long result.
-                let show = if action == Action::Toggle {
-                    block.rows.len().min(9)
+                // A section heading reveals the beginning of its own section,
+                // never a different disclosure farther down the same reply.
+                let limit = if matches!(action, Action::Thought | Action::Tools) {
+                    9
                 } else {
-                    (next - at + 1).min(18)
+                    18
                 };
+                let show = (next - at + 1).min(limit);
                 anchor = Some((total + at, show));
             }
             total += block.rows.len();
+        }
+        if phase_block == Some(self.blocks.len()) {
+            phase_range = Some(total..total + 1);
+            total += 1;
         }
         self.max_start = total.saturating_sub(room);
         let mut start = self.top.unwrap_or(self.max_start).min(self.max_start);
@@ -286,18 +457,48 @@ impl Timeline {
         self.start = start;
         self.top = (start < self.max_start).then_some(start);
         let mut painted = String::new();
+        let frame_ink = activity::FrameInk::new(paint);
         let mut offset = 0;
-        for (i, rows) in std::iter::once((None, banner)).chain(
-            self.blocks
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (Some(i), b.rows.as_slice())),
-        ) {
-            if offset >= start + room {
+        // Pin the phase only while the viewport begins inside its own live
+        // details. Scrolling back to an older reply doesn't move that reply.
+        let pinned = phase_range
+            .as_ref()
+            .is_some_and(|range| room >= 2 && start > range.start && start < range.end);
+        if pinned {
+            painted.push_str(active_phase.unwrap_or_default());
+            painted.push('\n');
+        }
+        // Replace the first clipped detail row rather than increasing the
+        // viewport height or shifting any of the click coordinates.
+        // Do not replace the only tool heading in a short live viewport.
+        let keep_summary = pinned
+            && phase_range
+                .as_ref()
+                .is_some_and(|range| start == range.start + 1);
+        let clip = start + usize::from(pinned && !keep_summary);
+        let end = start + room - usize::from(keep_summary);
+        // None uses a normal row slice; a separate one-row block owns the
+        // borrowed phase only for this paint, without invalidating layout.
+        let phase_rows = active_phase.map(str::to_owned).map(|row| [row]);
+        for (i, rows) in
+            std::iter::once((None, banner)).chain((0..=self.blocks.len()).flat_map(|i| {
+                let phase = phase_rows.as_ref().filter(|_| phase_block == Some(i));
+                let rows = self
+                    .blocks
+                    .get(i)
+                    .map(|block| (Some(i), block.rows.as_slice()));
+                phase
+                    .map(|row| (None, row.as_slice()))
+                    .into_iter()
+                    .chain(rows)
+            }))
+        {
+            if offset >= end {
                 break;
             }
-            let first = start.saturating_sub(offset).min(rows.len());
-            let end = (start + room - offset).min(rows.len());
+            let first = clip.saturating_sub(offset).min(rows.len());
+            let end = (end - offset).min(rows.len());
+
             for (relative, row) in rows[first..end].iter().enumerate() {
                 let index = first + relative;
                 if let Some(block) = i
@@ -306,24 +507,28 @@ impl Timeline {
                         .iter()
                         .find(|(line, _)| *line == index)
                 {
+                    let plain = markdown::clean(row);
                     let target = Target {
-                        row: offset + index - start,
-                        end: row.width() + 2,
+                        row: offset + index - start + usize::from(keep_summary),
+                        begin: plain.len() - plain.trim_start_matches(' ').len(),
+                        end: plain.trim_end().width(),
                         block,
                         action,
                     };
-                    let hot = self.hover.is_some_and(|pos| target.contains(pos));
+                    let key_focus = self.keyboard == Some((block, action));
+                    let hot = key_focus || self.hover.is_some_and(|pos| target.contains(pos));
                     let color = if hot { "38;5;231" } else { "38;5;246" };
-                    // Reuse the status spinner in the live tool summary. Only
-                    // change the painted glyph, not the cached tool layout.
-                    let frame =
-                        spinner.filter(|_| self.live == Some(block) && action == Action::Toggle);
-                    let animated = frame
-                        .zip(row.strip_prefix("  …"))
-                        .map(|(frame, label)| format!("  {frame}{label}"));
-                    let row = animated.as_deref().unwrap_or(row);
-                    if let Some(label) = row.strip_prefix("  │") {
-                        painted.push_str(&paint.wrap("38;5;239", "  │"));
+                    if action == Action::CommandDetails {
+                        // The chip already owns its background and text styles.
+                        if key_focus && paint.on {
+                            painted.push_str("\x1b[4m");
+                        }
+                        painted.push_str(row);
+                        if key_focus && paint.on {
+                            painted.push_str("\x1b[24m");
+                        }
+                    } else if let Some(label) = row.strip_prefix("  │") {
+                        painted.push_str(&frame_ink.guide("  │"));
                         painted.push_str(&paint.wrap(color, label));
                     } else {
                         painted.push_str(&paint.wrap(color, row));
@@ -562,23 +767,116 @@ mod tests {
     }
 
     #[test]
-    fn repaint_only_swaps_the_live_summary_glyph() {
+    fn composer_notice_gap_only_applies_while_following_a_final_notice() {
+        let notice = || Listing::Field {
+            label: "x".into(),
+            value: "usage: !<command>".into(),
+            column: 4,
+            dim: false,
+        };
+        let mut t = Timeline::default();
+        for _ in 0..15 {
+            t.message("Earlier message");
+        }
+        t.composer_notice(notice());
+        assert!(t.composer_gap());
+        let shown = view(&mut t, 60, 10);
+        assert!(shown.lines().last().unwrap().ends_with("usage: !<command>"));
+        t.scroll(false, 3);
+        assert!(!t.composer_gap());
+        t.follow();
+        assert!(t.composer_gap());
+        t.output("A later local result".into());
+        assert!(!t.composer_gap());
+        t.composer_notice(notice());
+        t.output(String::new());
+        assert!(!t.composer_gap());
+        t.composer_notice(notice());
+        t.message("Next message");
+        assert!(!t.composer_gap());
+        let shown = view(&mut t, 64, 30);
+        assert!(shown.lines().last().unwrap().trim().is_empty());
+    }
+
+    #[test]
+    fn one_live_phase_stays_above_tools_without_displacing_click_targets() {
         let mut t = Timeline::default();
         t.reply(reply("previous"));
         t.record(step(0, None));
         let p = Paint { on: false };
-        let thinking = t.render(&[], 48, 20, &p, Some('⠋'));
+        let thinking = t.render(&[], 48, 20, &p, Some("  ⠋  Thinking · 1s"));
         let targets = t.targets.clone();
-        let spinning = t.render(&[], 48, 20, &p, Some('⠙'));
-        assert!(thinking.contains("⠋  1 tool · live"));
+        let spinning = t.render(&[], 48, 20, &p, Some("  ⠙  Thinking · 1s"));
+        assert!(thinking.find("Thinking").unwrap() < thinking.find("1 tool · live").unwrap());
         assert_eq!(spinning, thinking.replace('⠋', "⠙"));
         assert!(t.targets == targets);
-        assert!(spinning.contains("✓  Thought for"));
-        assert!(t.render(&[], 48, 20, &p, None).contains("…  1 tool · live"));
+        assert!(spinning.contains("Thought for"));
+        assert!(t.render(&[], 48, 20, &p, None).contains("1 tool · live"));
+        let narrow = t.render(&[], 23, 2, &p, Some("  ⠋  Thinking · 1s"));
+        assert!(narrow.find("Thinking").unwrap() < narrow.find("1 tool").unwrap());
+        assert_eq!(t.targets[0].row, 1);
         t.record(step(0, Some(sage_core::tools::StepStatus::Ok)));
         t.finish_live();
-        let done = t.render(&[], 48, 20, &p, Some('⠋'));
-        assert!(done.contains("Used 1 tool") && !done.contains('⠋'));
+        let done = t.render(&[], 48, 20, &p, None);
+        assert!(done.contains("Used 1 tool") && !done.contains("Thinking"));
+    }
+
+    #[test]
+    fn a_finished_reply_nests_tools_and_preserves_every_fold_at_small_widths() {
+        for columns in [24, 48, 96] {
+            let mut t = Timeline::default();
+            let mut mixed = reply("first");
+            mixed.insert(1, step(0, None));
+            mixed.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
+            let last = mixed.last_mut().unwrap();
+            last.ts += 15_000; // Tool time must not become thinking time.
+            t.reply(mixed);
+            t.reply(reply("other"));
+            let closed = view(&mut t, columns, 24);
+            assert!(closed.contains("Thought for 1.4s") && !closed.contains("Used 1 tool"));
+            assert!(!closed.contains("details") && !closed.contains("cmd-0"));
+            assert!(!t.targets.iter().any(|x| x.action == Action::Tools));
+            let click = MouseEventKind::Down(MouseButton::Left);
+            let first_header = |t: &Timeline, action| {
+                t.targets
+                    .iter()
+                    .find(|x| x.block == 0 && x.action == action)
+                    .unwrap()
+                    .row
+            };
+            t.mouse(hit(click, first_header(&t, Action::Thought)));
+            let thought = view(&mut t, columns, 24);
+            assert!(thought.contains("details first") && !thought.contains("details other"));
+            assert!(thought.contains("Used 1 tool") && !thought.contains("cmd-0"));
+            let child = thought
+                .lines()
+                .nth(first_header(&t, Action::Tools))
+                .unwrap();
+            assert!(markdown::clean(child).starts_with("  \u{2502} Used 1 tool"));
+            t.mouse(hit(click, first_header(&t, Action::Tools)));
+            let both = view(&mut t, columns, 24);
+            assert!(both.contains("details first") && both.contains("cmd-0"));
+            // F2 on a focused child toggles the child, not its parent.
+            t.toggle_focused();
+            assert!(!view(&mut t, columns, 24).contains("cmd-0"));
+            t.mouse(hit(click, first_header(&t, Action::Tools)));
+            let _ = view(&mut t, columns, 24);
+            t.mouse(hit(click, first_header(&t, Action::Tool(0))));
+            assert!(view(&mut t, columns, 24).contains("result-0"));
+            t.mouse(hit(click, first_header(&t, Action::Thought)));
+            let closed = view(&mut t, columns, 24);
+            assert!(!closed.contains("details") && !closed.contains("Used 1 tool"));
+            assert!(!closed.contains("result-0"));
+            assert!(
+                !t.targets
+                    .iter()
+                    .any(|x| matches!(x.action, Action::Tools | Action::Tool(_)))
+            );
+            t.toggle_focused();
+            let reopened = view(&mut t, columns, 24);
+            assert!(reopened.contains("details first") && reopened.contains("Used 1 tool"));
+            assert!(reopened.contains("result-0") && !reopened.contains("details other"));
+        }
     }
 
     #[test]
@@ -612,11 +910,22 @@ mod tests {
         t.record(step(1, Some(StepStatus::Surprise)));
         t.record(events.remove(0));
         let history = t.finish_live().to_vec();
+        let collapsed = view(&mut t, 82, 50);
+        assert!(collapsed.contains("answer done") && collapsed.contains("Thought for"));
+        assert!(!collapsed.contains("Used 2 tools") && !collapsed.contains("result-0"));
+        // Live focus was on a tool. After completion F2 finds its visible
+        // parent first; opening it restores the card opened while live.
+        t.toggle_focused();
         let finished = view(&mut t, 82, 50);
         assert_eq!(finished.matches("Used 2 tools").count(), 1);
         assert!(finished.contains("answer done") && finished.contains("result-0"));
         assert!(!finished.contains("result-1") && !finished.contains("· live"));
-        assert!(t.mouse(hit(click, t.targets[2].row)));
+        let card = t
+            .targets
+            .iter()
+            .find(|target| target.action == Action::Tool(1))
+            .unwrap();
+        assert!(t.mouse(hit(click, card.row)));
         let both = view(&mut t, 82, 50);
         assert!(both.contains("result-1") && both.contains("Surprise"));
         let mut replay = Timeline::default();
@@ -628,6 +937,33 @@ mod tests {
             markdown::clean(&view(&mut replay, 82, 50)),
             markdown::clean(&both)
         );
+    }
+
+    #[test]
+    fn no_thought_completed_and_error_replies_keep_tools_as_a_root() {
+        for status in [FinishStatus::Done, FinishStatus::Error] {
+            let mut t = Timeline::default();
+            let mut mixed = reply("fixture");
+            if let EventKind::Model { reasoning, .. } = &mut mixed[0].kind {
+                *reasoning = "   ".into();
+            }
+            if let EventKind::Finish { status: s, .. } = &mut mixed[1].kind {
+                *s = status;
+            }
+            mixed.insert(1, step(0, None));
+            mixed.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
+            t.reply(mixed);
+            let closed = view(&mut t, 48, 24);
+            assert!(closed.contains("Used 1 tool") && !closed.contains("Thought for"));
+            assert_eq!(t.targets[0].action, Action::Tools);
+            t.toggle_focused();
+            let opened = view(&mut t, 48, 24);
+            assert!(opened.contains("cmd-0") && !opened.contains("Thought for"));
+            assert_eq!(
+                opened.contains("Stopped due to an error"),
+                status == FinishStatus::Error
+            );
+        }
     }
 
     #[test]
@@ -695,6 +1031,22 @@ mod tests {
         assert_eq!(second.matches("answer apple").count(), 1);
     }
 
+    #[test]
+    fn keyboard_can_open_an_older_reply_without_closing_another() {
+        let mut t = Timeline::default();
+        for name in ["apple", "pear"] {
+            t.message(name);
+            t.reply(reply(name));
+        }
+        view(&mut t, 90, 35);
+        t.next_control();
+        t.toggle_focused();
+        assert!(view(&mut t, 90, 35).contains("details apple"));
+        t.next_control();
+        t.toggle_focused();
+        let both = view(&mut t, 90, 35);
+        assert!(both.contains("details pear") && both.contains("details apple"));
+    }
     #[test]
     fn scrolling_and_reflow_regenerate_targets_for_visible_rows_only() {
         let mut t = Timeline::default();

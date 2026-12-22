@@ -1,5 +1,5 @@
 //! Compact, reversible disclosure for approval requests. Only the harness can decide them.
-use super::{Paint, markdown};
+use super::{Paint, hint_keys, markdown};
 use sage_core::{
     events::{Event, EventKind},
     provider::ToolCall,
@@ -142,11 +142,18 @@ impl Approval {
                 lines.push(p.dim(&format!("    {}/{} · PgUp/PgDn", self.page + 1, pages)));
             }
         }
-        lines.extend(
-            markdown::literal(controls, inner)
-                .iter()
-                .map(|s| p.dim(&format!("  {s}"))),
-        );
+        use hint_keys::Key;
+        if let Some(hints) =
+            hint_keys::marked(controls, &[Key::CtrlO, Key::F5, Key::F6], inner, p.on, "2")
+        {
+            lines.push(format!("  {hints}"));
+        } else {
+            lines.extend(
+                markdown::literal(controls, inner)
+                    .iter()
+                    .map(|s| p.dim(&format!("  {s}"))),
+            );
+        }
         lines
     }
 }

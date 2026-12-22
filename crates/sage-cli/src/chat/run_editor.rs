@@ -28,6 +28,12 @@ impl Controls {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RunRows {
+    pub phase: Option<String>,
+    pub below: Vec<String>,
+}
+
 pub(super) struct Running {
     pub approval: Option<Approval>,
     pub stopping: bool,
@@ -59,7 +65,7 @@ impl Running {
         Some(FRAMES[(frame % FRAMES.len() as u128) as usize])
     }
 
-    fn tick(&mut self, elapsed: Duration) -> bool {
+    pub(super) fn tick(&mut self, elapsed: Duration) -> bool {
         let old_frame = self.spinner();
         let same_second = self.elapsed.as_secs() == elapsed.as_secs();
         self.elapsed = elapsed;
@@ -73,8 +79,9 @@ impl Running {
         queued: usize,
         paused: bool,
         paint: &Paint,
-    ) -> Vec<String> {
-        let mut lines = Vec::new();
+    ) -> RunRows {
+        let mut display = RunRows::default();
+        let lines = &mut display.below;
         let phase = if self.steering {
             "Stopping to steer"
         } else if self.stopping {
@@ -102,11 +109,7 @@ impl Running {
                 lines.push(paint.dim(&format!("  {queue}")));
             }
         } else {
-            lines.push(paint.dim(markdown::clip(&label, limit)));
-            lines.push(paint.dim(markdown::clip(
-                "    Enter queue · F3 steer · Ctrl+C stop",
-                limit,
-            )));
+            display.phase = Some(paint.dim(markdown::clip(&label, limit)));
         }
         if let Some(warning) = &self.warning {
             lines.push(paint.yellow(markdown::clip(warning, limit)));
@@ -119,7 +122,7 @@ impl Running {
         if rows >= 14 {
             lines.push(String::new());
         }
-        lines
+        display
     }
 }
 
@@ -385,6 +388,7 @@ mod tests {
         assert!(!run.tick(Duration::from_secs(3)));
         assert!(
             run.draw(48, 16, 0, false, &Paint { on: false })
+                .below
                 .join(" ")
                 .contains("F5 allow")
         );
@@ -394,7 +398,12 @@ mod tests {
         assert_eq!(run.spinner(), None);
         assert!(!run.tick(Duration::from_millis(3300)));
         assert!(run.tick(Duration::from_secs(4)));
-        assert!(run.draw(48, 16, 0, false, &Paint { on: false })[0].contains("…  Stopping · 4s"));
+        assert!(
+            run.draw(48, 16, 0, false, &Paint { on: false })
+                .phase
+                .unwrap()
+                .contains("…  Stopping · 4s")
+        );
     }
 
     #[test]
