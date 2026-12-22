@@ -416,7 +416,7 @@ struct Layout {
     body: usize,
     slots: usize,
     footer: Option<usize>,
-    boxed: bool,
+    margin: bool,
     rules: bool,
 }
 impl Layout {
@@ -428,11 +428,11 @@ impl Layout {
         let height = (entries.saturating_add(6).clamp(7, 18)).min(max_h);
         let x = cols.saturating_sub(width) / 2;
         let y = rows.saturating_sub(height) / 2;
-        let boxed = width >= 15 && height >= 6;
-        let rules = boxed && width >= 24 && height >= 10;
-        let header = y + usize::from(boxed);
+        let margin = width >= 15 && height >= 6;
+        let rules = margin && width >= 24 && height >= 10;
+        let header = y + usize::from(margin);
         let body = header + 1 + usize::from(rules);
-        let footer = (height >= 3).then(|| y + height - 1 - usize::from(boxed));
+        let footer = (height >= 3).then(|| y + height - 1 - usize::from(margin));
         let end = footer.map_or(y + height, |f| f.saturating_sub(usize::from(rules)));
         Self {
             x,
@@ -443,12 +443,12 @@ impl Layout {
             body,
             slots: end.saturating_sub(body),
             footer,
-            boxed,
+            margin,
             rules,
         }
     }
     fn inside(self) -> usize {
-        self.width.saturating_sub(usize::from(self.boxed) * 2)
+        self.width.saturating_sub(usize::from(self.margin) * 2)
     }
 }
 fn padded(s: &str, width: usize) -> String {
@@ -471,8 +471,8 @@ fn sgr(style: &str, text: &str) -> String {
     format!("\x1b[{style}m{text}\x1b[0m")
 }
 fn inside(l: Layout, text: String) -> String {
-    if l.boxed {
-        format!("{}{text}{}", sgr(EDGE, "│"), sgr(EDGE, "│"))
+    if l.margin {
+        format!("{}{text}{}", sgr(BG, " "), sgr(BG, " "))
     } else {
         text
     }
@@ -480,15 +480,12 @@ fn inside(l: Layout, text: String) -> String {
 
 fn card(p: &mut Picker<'_>, l: Layout) -> Vec<String> {
     let w = l.inside();
+    // The full first and last rows stay filled; there is no outline.
     let mut out = vec![sgr(BG, &" ".repeat(l.width)); l.height];
     if l.width == 0 || l.height == 0 {
         return out;
     }
     let inset = (w >= 6).then_some(2).unwrap_or(0);
-    if l.boxed {
-        out[0] = sgr(EDGE, &format!("╭{}╮", "─".repeat(w)));
-        out[l.height - 1] = sgr(EDGE, &format!("╰{}╯", "─".repeat(w)));
-    }
     let content = w.saturating_sub(inset * 2);
     let title = markdown::clip("Sessions", content);
     let header = if w >= 25 && (p.search_open || !p.query.is_empty()) {
@@ -847,6 +844,27 @@ mod tests {
         assert!(p.resume_id().is_none());
         assert_eq!(p.matches.len(), 1);
     }
+    #[test]
+    fn square_card_uses_fill_without_a_perimeter_outline() {
+        let all: Vec<_> = (0..10)
+            .map(|i| item(i, i as u64, "Sample", r"C:\fixture"))
+            .collect();
+        let mut p = Picker::new(&all, None, today());
+        for size in [(83, 37), (42, 19)] {
+            let l = Layout::new(size, p.rows.len());
+            let rows = card(&mut p, l);
+            let fill = sgr(BG, &" ".repeat(l.width));
+            assert_eq!(rows.first(), Some(&fill));
+            assert_eq!(rows.last(), Some(&fill));
+            let pad = sgr(BG, " ");
+            for row in &rows[1..rows.len() - 1] {
+                assert!(row.starts_with(&pad) && row.ends_with(&pad));
+            }
+            assert!(rows.iter().all(|row| !row.contains(['╭', '╮', '╰', '╯'])));
+            assert!(rows.iter().any(|row| row.contains("Today")));
+        }
+    }
+
     #[test]
     fn any_viewport_fits_and_only_changed_rows_repaint() {
         let all: Vec<_> = (0..31)
