@@ -83,7 +83,15 @@ def main():
                     assert 'start a' in grid[row+1] and any('browse' in r for r in grid[row+2:]), grid
                     w.key('Left');w.has('commands and keys')
                     w.key('Down');w.has('start a new session')
-                    w.send('ses');w.has('list recent sessions')
+                    # A batch of characters can arrive as paste on ConPTY. Wait for the
+                    # actual composer, then explicitly open the filtered menu (Tab).
+                    # The quick-help transcript also contains this description, so require
+                    # the command-strip footer on the adjacent row before pressing Enter.
+                    w.send('ses');w.wait(lambda g:any(r.strip() in ('> /ses', '\u203a /ses') for r in g),'filtered composer')
+                    w.send('\t')
+                    w.wait(lambda g:any('/sessions' in g[i] and 'list recent sessions' in g[i+1]
+                        and any('Enter' in r and 'Esc' in r for r in g[i+2:i+4])
+                        for i in range(len(g)-2)), 'filtered command strip')
                     w.send('\r');w.has('no sessions yet')
                     w.send('/');w.has('←→');w.key('Esc')
                     w.wait(lambda g:not any('←→' in r for r in g) and any(r.strip() in ('> /', '\u203a /') for r in g), 'dismiss keeps draft')
