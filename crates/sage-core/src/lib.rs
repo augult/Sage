@@ -25,6 +25,7 @@ pub mod provider;
 pub mod repair;
 pub mod resume;
 pub mod script;
+mod session_title;
 pub mod skills;
 pub mod state;
 pub mod text;

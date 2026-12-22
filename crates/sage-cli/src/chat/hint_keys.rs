@@ -8,9 +8,6 @@ pub(super) enum Key {
     CtrlO,
     F5,
     F6,
-    Browse,
-    Enter,
-    Esc,
 }
 impl Key {
     fn text(self) -> &'static str {
@@ -20,9 +17,6 @@ impl Key {
             Self::CtrlO => "Ctrl+O",
             Self::F5 => "F5",
             Self::F6 => "F6",
-            Self::Browse => "↑↓",
-            Self::Enter => "Enter",
-            Self::Esc => "Esc",
         }
     }
 }

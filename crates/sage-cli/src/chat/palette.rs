@@ -24,6 +24,9 @@ impl Palette {
     }
     fn visible(&self, n: usize) -> (usize, usize) {
         let n = n.min(usize::from(MENU_ROWS)).min(self.get_values().len());
+        if n == 0 {
+            return (0, 0);
+        }
         (self.selected.saturating_add(1).saturating_sub(n), n)
     }
 }
@@ -390,6 +393,14 @@ mod tests {
         })
         .collect()
     }
+    #[test]
+    fn no_completions_draws_nothing() {
+        let palette = Palette::new(IdeMenu::default(), Arc::new(AtomicBool::new(false)));
+        assert_eq!(palette.menu_string(5, true), "");
+        assert_eq!(palette.menu_string(1, false), "");
+        assert_eq!(palette.selection_at(4, 0, 42, 5), None);
+    }
+
     #[test]
     fn strip_is_for_command_names_only() {
         for d in ["/", "/se", "/sessions"] {

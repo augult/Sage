@@ -94,7 +94,7 @@ def main():
                     assert not any('Used 1 tool' in r for r in w.grid()),w.grid()
                     w.key('F2');w.has('Used 1 tool');w.key('F2')
                     w.wait(lambda g:not any('Used 1 tool' in r for r in g),'collapsed thought')
-                    w.key('Clear');w.cmd('/sessions');w.has('saved');w.key('Esc');w.has('FIXTURE-ANSWER')
+                    w.key('Clear');w.cmd('/sessions');w.has('Today');w.key('Esc');w.has('FIXTURE-ANSWER')
                     if cols==104:
                         out=box/'approved.txt'
                         for action,key in [('deny','\x1b[17~'),('allow','\x1b[15~')]:

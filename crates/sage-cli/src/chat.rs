@@ -639,10 +639,9 @@ struct ActivityData {
 
 struct Line(Shared, bool);
 
-impl Prompt for Line {
-    fn render_prompt_left(&self) -> Cow<'_, str> {
+impl Line {
+    fn render_at(&self, (w, h): (u16, u16)) -> String {
         let mut view = self.0.lock().unwrap();
-        let (w, h) = terminal_dimensions();
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
         let (queued, paused) = (view.queued, view.queue_paused);
@@ -689,7 +688,12 @@ impl Prompt for Line {
             block.push_str(&paint.wrap("38;5;239", &"─".repeat(columns.saturating_sub(1))));
             block.push_str("\r\n");
         }
-        Cow::Owned(block)
+        block
+    }
+}
+impl Prompt for Line {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Owned(self.render_at(terminal_dimensions()))
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
         Cow::Borrowed("")
@@ -1617,6 +1621,9 @@ impl Chat {
                 self.end_command_echo();
                 return Flow::Go;
             }
+            if is_session_picker_command(text) {
+                return self.command(text);
+            }
             if text.starts_with('/') && !text.starts_with("//") {
                 self.begin_command_echo(text);
                 let result = self.command(text);
@@ -1800,7 +1807,9 @@ impl Chat {
             && std::io::stdin().is_terminal()
             && std::io::stderr().is_terminal()
         {
-            match session_picker::pick(&all, self.session.as_deref(), self.color) {
+            // Render the same idle chat behind the modal, without the submitted draft.
+            self.refresh();
+            match session_picker::pick(&all, self.session.as_deref(), &self.view) {
                 Ok(Some(id)) => self.resume(&id),
                 Ok(None) => {}
                 Err(error) => {
@@ -2684,6 +2693,7 @@ impl Chat {
                 task: text,
                 autonomy: Some(self.autonomy.clone()),
                 interactive: true,
+                auto_title: true,
                 files,
                 ..self.start.clone()
             };
@@ -2717,6 +2727,14 @@ impl Chat {
         )));
         true
     }
+}
+
+fn is_session_picker_command(text: &str) -> bool {
+    !text.contains('\n')
+        && matches!(
+            text.split_whitespace().next(),
+            Some("/sessions" | "/history")
+        )
 }
 
 /// The commands that begin as `typed` does, by its first two characters: what an unknown command
@@ -2919,7 +2937,6 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
                 other => break other,
             }
         };
-        view.lock().unwrap().timeline.follow();
         let text = match read {
             Ok(Signal::Success(text)) => {
                 if names_a_key(&text) {
@@ -2948,6 +2965,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         chat.quitting = false;
         if text.trim().is_empty() {
             continue;
+        }
+        if !is_session_picker_command(&text) {
+            view.lock().unwrap().timeline.follow();
         }
         if let Flow::Quit = chat.line(&text) {
             break true;

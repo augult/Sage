@@ -47,6 +47,9 @@ pub enum SessionStatus {
 pub struct SessionMeta {
     pub id: String,
     pub title: String,
+    /// New CLI sessions that have only received greetings do not have a final title yet.
+    #[serde(default, skip_serializing_if = "title_is_final")]
+    pub title_pending: bool,
     pub cwd: String,
     pub provider: String,
     pub model: String,
@@ -73,10 +76,17 @@ pub struct SessionMeta {
     pub why_closed: Option<String>,
 }
 
+fn title_is_final(pending: &bool) -> bool {
+    !pending
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct StartRequest {
     pub cwd: String,
     pub task: String,
+    /// The interactive CLI opts into local titles; existing frontends keep their old defaults.
+    #[serde(skip)]
+    pub auto_title: bool,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -1053,6 +1063,18 @@ impl Harness {
         };
         let files = attachable(&req.files)?;
         let opening = opening_of(&req)?;
+        let title_source = match goal::parse_command(&req.task) {
+            Some(goal::Command::Set(ref condition)) => condition.to_owned(),
+            _ if req.task.trim().is_empty() => req.goal.clone().unwrap_or_default(),
+            _ => req.task.clone(),
+        };
+        let title = req
+            .auto_title
+            .then(|| crate::session_title::suggest(&title_source));
+        let title_pending = title == Some(None);
+        let title = title.map_or(opening.title, |title| {
+            title.unwrap_or_else(|| crate::session_title::UNTITLED.into())
+        });
 
         let id = session_id();
         let dir = self.inner.data_dir.join("sessions").join(&id);
@@ -1078,7 +1100,8 @@ impl Harness {
         let now = now_ms();
         let meta = SessionMeta {
             id: id.clone(),
-            title: opening.title.clone(),
+            title,
+            title_pending,
             cwd: cwd.clone(),
             provider: provider_id.to_string(),
             model: model.to_string(),
@@ -1297,6 +1320,17 @@ impl Harness {
                 // yet applied this message's settings.
                 live.approvals.reset_autonomy();
             }
+            if meta.title_pending && meta.title == crate::session_title::UNTITLED {
+                let source = match &command {
+                    Some(goal::Command::Set(condition)) => Some(condition.as_str()),
+                    Some(_) => None,
+                    None => Some(text),
+                };
+                if let Some(title) = source.and_then(crate::session_title::suggest) {
+                    meta.title = title;
+                    meta.title_pending = false;
+                }
+            }
             // Mark it running now so a second message cannot slip in before the worker picks this one up.
             *live.cancel.lock().unwrap() = CancellationToken::new();
             meta.status = SessionStatus::Running;
@@ -1403,6 +1437,7 @@ impl Harness {
             }
             let mut changed = meta.clone();
             changed.title = title;
+            changed.title_pending = false;
             live.save_meta(&changed)?;
             *meta = changed;
             return Ok(meta.clone());
@@ -1416,6 +1451,9 @@ impl Harness {
             .filter(|meta| meta.is_object())
             .ok_or_else(|| format!("no session {id}"))?;
         meta["title"] = title.into();
+        meta.as_object_mut()
+            .expect("checked above")
+            .remove("title_pending");
         let body = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         resume::write_atomic(&path, body.as_bytes())
             .map_err(|e| format!("could not rename session {id}: {e}"))?;
