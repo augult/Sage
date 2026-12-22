@@ -1063,14 +1063,15 @@ impl Harness {
         };
         let files = attachable(&req.files)?;
         let opening = opening_of(&req)?;
-        let title_source = match goal::parse_command(&req.task) {
-            Some(goal::Command::Set(ref condition)) => condition.to_owned(),
-            _ if req.task.trim().is_empty() => req.goal.clone().unwrap_or_default(),
-            _ => req.task.clone(),
-        };
         let title = req
             .auto_title
-            .then(|| crate::session_title::suggest(&title_source));
+            .then(|| match goal::parse_command(&req.task) {
+                Some(goal::Command::Set(condition)) => crate::session_title::suggest(&condition),
+                _ if req.task.trim().is_empty() => {
+                    req.goal.as_deref().and_then(crate::session_title::suggest)
+                }
+                _ => crate::session_title::suggest(&req.task),
+            });
         let title_pending = title == Some(None);
         let title = title.map_or(opening.title, |title| {
             title.unwrap_or_else(|| crate::session_title::UNTITLED.into())
@@ -1223,6 +1224,31 @@ impl Harness {
         files: &[String],
         changes: Changes,
     ) -> Result<(), String> {
+        self.send_impl(id, text, skills, files, changes, false)
+    }
+
+    /// The interactive CLI also fills pending titles from meaningful follow-ups.
+    /// The ordinary `send_with` path does not change a session's title.
+    pub fn send_with_cli_title(
+        &self,
+        id: &str,
+        text: &str,
+        skills: &[String],
+        files: &[String],
+        changes: Changes,
+    ) -> Result<(), String> {
+        self.send_impl(id, text, skills, files, changes, true)
+    }
+
+    fn send_impl(
+        &self,
+        id: &str,
+        text: &str,
+        skills: &[String],
+        files: &[String],
+        changes: Changes,
+        finish_cli_title: bool,
+    ) -> Result<(), String> {
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
@@ -1320,7 +1346,10 @@ impl Harness {
                 // yet applied this message's settings.
                 live.approvals.reset_autonomy();
             }
-            if meta.title_pending && meta.title == crate::session_title::UNTITLED {
+            if finish_cli_title
+                && meta.title_pending
+                && meta.title == crate::session_title::UNTITLED
+            {
                 let source = match &command {
                     Some(goal::Command::Set(condition)) => Some(condition.as_str()),
                     Some(_) => None,
@@ -2008,6 +2037,67 @@ mod persistence_tests {
                 "the submitted follow-up remains marked running"
             );
         }
+        assert_eq!(harness.close_all().await, 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_titles_only_run_on_the_cli_path() {
+        let data = scratch();
+        let cwd = data.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let harness = Harness::at(data.clone());
+        let meta = harness
+            .start_scripted(
+                StartRequest {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    task: "Hey!".into(),
+                    auto_title: true,
+                    without: vec!["survey".into()],
+                    ..Default::default()
+                },
+                MockProvider::new(Vec::new()),
+            )
+            .unwrap();
+        let live = harness.live(&meta.id).unwrap();
+        let finish = || {
+            live.emit(EventKind::Finish {
+                status: FinishStatus::Yielded,
+                summary: "Done".into(),
+                verified: true,
+                evidence: String::new(),
+            })
+        };
+        assert!(meta.title_pending);
+        assert_eq!(meta.title, crate::session_title::UNTITLED);
+        finish();
+        harness
+            .send_with(
+                &meta.id,
+                "A subject from another frontend",
+                &[],
+                &[],
+                Changes::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            harness.meta(&meta.id).unwrap().title,
+            crate::session_title::UNTITLED
+        );
+        assert!(harness.meta(&meta.id).unwrap().title_pending);
+        finish();
+        harness
+            .send_with_cli_title(
+                &meta.id,
+                "Could you compare the terminal layouts?",
+                &[],
+                &[],
+                Changes::default(),
+            )
+            .unwrap();
+        let named = harness.meta(&meta.id).unwrap();
+        assert_eq!(named.title, "Compare the terminal layouts");
+        assert!(!named.title_pending);
         assert_eq!(harness.close_all().await, 1);
         std::fs::remove_dir_all(data).unwrap();
     }

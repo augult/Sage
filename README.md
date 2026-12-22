@@ -91,7 +91,9 @@ $ sage
 | `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
 | `/copy [reply]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
-| `/sessions`, `/resume <id>` | Browse by workspace in the interactive terminal: / searches titles and folders, Tab switches panes, Enter resumes, Esc goes back. Sessions survive restarts; `sage -c` continues the last one in a folder. |
+| `/` | Open the command strip. Type to filter, use Left/Right to browse, and read the selected command’s description below it. |
+| `/sessions`, `/resume <id>` | Browse recent sessions by local date. Use Up/Down to scroll, `/` to search titles and folders, Enter to resume, and Esc to close. Sessions survive restarts; `sage -c` continues the last one in a folder. |
+| `/rename <title>` | Set a title explicitly. New terminal sessions get a short local title from the first meaningful message, without a model request. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
 | `/init`, `/diff`, `/cost`, `/status` | Write an `AGENTS.md`; see what changed, what it cost and what is set. |
 

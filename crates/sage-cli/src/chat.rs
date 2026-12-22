@@ -2675,10 +2675,13 @@ impl Chat {
         let files = attachments(&text, &self.cwd);
         let (id, after) = if let Some(id) = self.session.clone() {
             let before = self.h.last_event_seq(&id).unwrap_or(0);
-            if let Err(problem) =
-                self.h
-                    .send_with(&id, &text, &self.start.skills, &files, self.pending.clone())
-            {
+            if let Err(problem) = self.h.send_with_cli_title(
+                &id,
+                &text,
+                &self.start.skills,
+                &files,
+                self.pending.clone(),
+            ) {
                 if queued {
                     self.run_notice(problem);
                 } else {
