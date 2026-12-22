@@ -217,13 +217,14 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A patch release focused on the terminal experience.
+          A patch release with a refined terminal interface, security hardening, and reliability fixes.
 
           ## Changes
-          - Use `/update` to check GitHub for a newer official release. Supported portable Windows CLI installs can stage the exact version you confirm, apply it on normal exit, and keep a rollback copy. Other installs get official download instructions.
-          - Click an Activity row to see that reply's thinking or tool details. The header has its rounded frame back. Live thinking and completed thinking have distinct markers, and scrolled answers keep their normal color.
-          - `/permissions ask` and `/permissions auto` now apply during a reply. Switching to Auto continues ordinary pending steps; protected steps still require approval.
-          - Simple questions get direct answers by default. When an unclear request could change the answer, Sage asks a short clarifying question instead of guessing.
+          - The CLI slash menu is now a compact horizontal command strip with a description for the selected command. Command results, keyboard hints, and thought/tool details have clearer layouts.
+          - /sessions opens a centered, borderless card over the dimmed chat. Sessions are grouped by local date, searchable and scrollable; new interactive sessions get short titles without an extra model call.
+          - Improved credential redaction, approval handling, session persistence, file-write boundaries, and desktop draft isolation. Updated vulnerable JSON and cookie dependencies.
+          - Improved provider retries, refusal handling, timeouts, memory bounds, and cache reporting. Benchmark budgets and temporary directories are safer.
+          - Fixed Windows path completion, monochrome session browsing, Git diff edge cases, and desktop Git review integrity. Added Windows Terminal and desktop regression coverage.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.
