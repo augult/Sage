@@ -291,7 +291,7 @@ impl Agent {
                 .as_deref()
                 .unwrap_or_else(|| prompt::system_prompt(&cfg.features)),
         );
-        ctx.set_secrets(sess.secrets.clone());
+        ctx.set_secrets(sess.secrets.snapshot().to_vec());
         let effort = cfg.effort.start();
         Self {
             provider: Arc::new(provider),
@@ -895,6 +895,7 @@ impl Agent {
                 effort: self.effort.as_str().to_string(),
             });
 
+            self.ctx.refresh_secrets(&self.sess.secrets);
             let mut wire = self.provider.wire_messages(&self.ctx.messages);
             let compaction_start = self.ctx.revision;
             while crate::text::est_tokens(&wire) + tools_tokens > self.cfg.context_limit
@@ -1065,7 +1066,8 @@ impl Agent {
             let cost = self.count_usage(resp.usage, resp.usage_reported);
             self.stats.context_tokens = resp.usage.prompt;
 
-            if self.cfg.interactive && repair::leaked_function(&resp.content) {
+            let declined = matches!(resp.finish.as_str(), "refusal" | "content_filter");
+            if !declined && self.cfg.interactive && repair::leaked_function(&resp.content) {
                 break Outcome {
                     status: FinishStatus::Incomplete,
                     summary: "Sage received a malformed tool request and did not run that step."
@@ -1076,7 +1078,7 @@ impl Agent {
             }
             let mut raw_calls = resp.calls;
             let mut repairs = 0u32;
-            if raw_calls.is_empty() {
+            if !declined && raw_calls.is_empty() {
                 raw_calls = repair::calls_in_text(&resp.content);
                 repairs += raw_calls.len() as u32;
             }
@@ -1137,9 +1139,11 @@ impl Agent {
                 ms: model_ms,
                 repairs,
             });
-            let (expected, verdict) =
-                self.ctx
-                    .audit(&resp.usage, resp.usage_reported, prefix_stable);
+            let (expected, verdict) = self.ctx.audit(
+                &resp.usage,
+                resp.usage_reported && resp.cache_reported,
+                prefix_stable,
+            );
             match verdict {
                 CacheVerdict::Miss => self.stats.cache_misses += 1,
                 CacheVerdict::Bust => self.stats.cache_busts += 1,
@@ -1169,6 +1173,14 @@ impl Agent {
             // The reply is paid for: a run that dies while its calls run keeps it.
             self.save_point(true).await;
 
+            if declined {
+                break Outcome {
+                    status: FinishStatus::Incomplete,
+                    summary: resp.content,
+                    verified: false,
+                    evidence: self.evidence_text(),
+                };
+            }
             if calls.is_empty() {
                 // A reply the output limit cut off is not an answer, whatever text it got to.
                 let cut_off = resp.finish == "length";
@@ -1554,7 +1566,7 @@ impl Agent {
         // Include limitations explicitly reported at finish. Prepare and redact
         // the whole check once, including watch lines, before sizing or sending it.
         // Redact the summary before shortening it, in case the cutoff crosses a key.
-        let summary = crate::util::redact(&outcome.summary, &self.sess.secrets);
+        let summary = crate::util::redact(&outcome.summary, &self.sess.secrets.snapshot());
         let mut messages = goal::messages(&goal::Material {
             goal: &text,
             summary: &summary,
@@ -1569,7 +1581,7 @@ impl Agent {
         });
         for message in &mut messages {
             if let std::borrow::Cow::Owned(clean) =
-                crate::util::redact(&message.content, &self.sess.secrets)
+                crate::util::redact(&message.content, &self.sess.secrets.snapshot())
             {
                 message.content = clean;
             }
@@ -1780,6 +1792,7 @@ impl Agent {
     /// The file is written and synced on a blocking thread: the runtime goes on serving the other
     /// sessions meanwhile, and this one waits, so that snapshots land in the order they were taken.
     async fn save_point(&mut self, in_run: bool) {
+        self.ctx.refresh_secrets(&self.sess.secrets);
         let Some((path, setup)) = &self.keep else {
             return;
         };
@@ -1837,7 +1850,9 @@ impl Agent {
         let mut agent = Self::new(provider, sess, cfg, sink, approvals);
         agent.ctx = Context::restored(snap.messages, snap.stubs);
         // Stored by an older Sage, the conversation may hold a key a command printed.
-        agent.ctx.set_secrets(agent.sess.secrets.clone());
+        agent
+            .ctx
+            .set_secrets(agent.sess.secrets.snapshot().to_vec());
         let answered = agent.ctx.answer_dangling(INTERRUPTED);
         // A step the restart cut off may have changed files after the last check.
         if answered > 0 {

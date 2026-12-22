@@ -14,6 +14,19 @@ const FOCUS_GREEN: &str = "48;5;236;38;5;151;1";
 const FOCUS_MUTED: &str = "48;5;236;38;5;249";
 const DIM: &str = "48;5;232;38;5;240";
 
+fn activity_order(a: &SessionMeta, b: &SessionMeta) -> std::cmp::Ordering {
+    a.updated
+        .cmp(&b.updated)
+        .then_with(|| a.created.cmp(&b.created))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+pub(super) fn latest_in_folder<'a>(all: &'a [SessionMeta], cwd: &Path) -> Option<&'a SessionMeta> {
+    all.iter()
+        .filter(|m| m.why_closed.is_none() && Path::new(&m.cwd) == cwd)
+        .max_by(|a, b| activity_order(a, b))
+}
+
 struct Raw;
 impl Drop for Raw {
     fn drop(&mut self) {
@@ -232,13 +245,7 @@ impl<'a> Picker<'a> {
                 }
             })
             .collect();
-        items.sort_by(|a, b| {
-            b.meta
-                .updated
-                .cmp(&a.meta.updated)
-                .then_with(|| b.meta.created.cmp(&a.meta.created))
-                .then_with(|| b.meta.id.cmp(&a.meta.id))
-        });
+        items.sort_by(|a, b| activity_order(b.meta, a.meta));
         let mut p = Self {
             items,
             current,
@@ -485,7 +492,7 @@ fn card(p: &mut Picker<'_>, l: Layout) -> Vec<String> {
     if l.width == 0 || l.height == 0 {
         return out;
     }
-    let inset = (w >= 6).then_some(2).unwrap_or(0);
+    let inset = if w >= 6 { 2 } else { 0 };
     let content = w.saturating_sub(inset * 2);
     let title = markdown::clip("Sessions", content);
     let header = if w >= 25 && (p.search_open || !p.query.is_empty()) {
@@ -649,20 +656,24 @@ fn cells(text: &str, start: usize, end: usize) -> String {
     }
     padded(&out, end.saturating_sub(start))
 }
-fn backdrop(view: &Shared, size: (u16, u16)) -> Frame {
-    let left = Line(view.clone(), true).render_at(size);
+fn backdrop(view: &Shared, size: (u16, u16), color: bool) -> Frame {
+    let left = Line(view.clone(), color).render_at(size);
     let mut footer = Footer {
         view: view.clone(),
-        color: true,
+        color,
     };
-    let status = footer.status("", 0, size.0, true);
+    let status = footer.status("", 0, size.0, color);
     let mut rows: Vec<_> = left.lines().map(str::to_owned).collect();
-    rows.push(sgr("38;5;108", "  › "));
+    rows.push(if color {
+        sgr("38;5;108", "  › ")
+    } else {
+        "  › ".into()
+    });
     rows.extend(status.lines().map(str::to_owned));
     rows.resize(usize::from(size.1), String::new());
     Frame { size, rows }
 }
-fn overlay(base: &Frame, p: &mut Picker<'_>, l: Layout) -> Frame {
+fn overlay(base: &Frame, p: &mut Picker<'_>, l: Layout, color: bool) -> Frame {
     let width = usize::from(base.size.0.saturating_sub(1));
     let panel = card(p, l);
     let rows = base
@@ -671,16 +682,21 @@ fn overlay(base: &Frame, p: &mut Picker<'_>, l: Layout) -> Frame {
         .enumerate()
         .map(|(y, row)| {
             let text = markdown::clean(row);
+            let dim = |s: String| if color { sgr(DIM, &s) } else { s };
             if l.width != 0 && (l.y..l.y + l.height).contains(&y) {
                 let x2 = l.x + l.width;
                 format!(
                     "{}{}{}",
-                    sgr(DIM, &cells(&text, 0, l.x)),
-                    panel[y - l.y],
-                    sgr(DIM, &cells(&text, x2, width))
+                    dim(cells(&text, 0, l.x)),
+                    if color {
+                        panel[y - l.y].clone()
+                    } else {
+                        sgr("7", &markdown::clean(&panel[y - l.y]))
+                    },
+                    dim(cells(&text, x2, width))
                 )
             } else {
-                sgr(DIM, &cells(&text, 0, width))
+                dim(cells(&text, 0, width))
             }
         })
         .collect();
@@ -694,6 +710,7 @@ pub(super) fn pick(
     all: &[SessionMeta],
     current: Option<&str>,
     view: &Shared,
+    color: bool,
 ) -> io::Result<Option<String>> {
     if all.is_empty() {
         return Ok(None);
@@ -706,15 +723,15 @@ pub(super) fn pick(
         current,
         calendar(now).unwrap_or_else(|| Calendar::utc(now)).number(),
     );
-    let mut saved = backdrop(view, terminal_dimensions());
+    let mut saved = backdrop(view, terminal_dimensions(), color);
     let mut previous = None;
     let result = 'popup: loop {
         let size = terminal_dimensions();
         if size != saved.size {
-            saved = backdrop(view, size);
+            saved = backdrop(view, size, color);
         }
         let layout = Layout::new(size, p.rows.len());
-        let next = overlay(&saved, &mut p, layout);
+        let next = overlay(&saved, &mut p, layout, color);
         paint_frame(&next, previous.as_ref())?;
         previous = Some(next);
         loop {
@@ -737,7 +754,7 @@ pub(super) fn pick(
     };
     let size = terminal_dimensions();
     if size != saved.size {
-        saved = backdrop(view, size);
+        saved = backdrop(view, size, color);
     }
     paint_frame(&saved, previous.as_ref())?;
     result
@@ -779,6 +796,19 @@ mod tests {
     fn key(k: KeyCode) -> term::KeyEvent {
         term::KeyEvent::new(k, KeyModifiers::NONE)
     }
+    #[test]
+    fn continue_matches_picker_order_and_skips_unavailable_sessions() {
+        let cwd = Path::new("workspace");
+        let mut older = item(1, 0, "active today", "workspace");
+        older.created -= 4 * 86_400_000;
+        let newer = item(2, 1, "created later", "workspace");
+        let mut busy = item(3, 0, "also active", "workspace");
+        busy.why_closed = Some("busy".into());
+        let elsewhere = item(4, 0, "other project", "elsewhere");
+        let all = [newer, busy, elsewhere, older];
+        assert_eq!(latest_in_folder(&all, cwd).unwrap().id, "preview-1");
+    }
+
     #[test]
     fn date_groups_sort_on_last_activity_in_local_calendar_days() {
         let all: Vec<_> = [31, 1, 7, 30, 0, 8, 2]
@@ -886,7 +916,7 @@ mod tests {
                     rows: vec!["Backdrop 你好".into(); usize::from(height)],
                 };
                 let l = Layout::new(size, p.rows.len());
-                let f = overlay(&blank, &mut p, l);
+                let f = overlay(&blank, &mut p, l, true);
                 assert!(
                     f.rows
                         .iter()
@@ -902,10 +932,18 @@ mod tests {
             rows: vec!["background".into(); 35],
         };
         let l = Layout::new(size, p.rows.len());
-        let a = overlay(&base, &mut p, l);
+        let a = overlay(&base, &mut p, l, true);
         p.step(1);
-        let b = overlay(&base, &mut p, l);
+        let b = overlay(&base, &mut p, l, true);
         assert!(a.rows[0].contains(DIM));
+        let monochrome = overlay(&base, &mut p, l, false);
+        assert!(
+            monochrome
+                .rows
+                .iter()
+                .all(|r| !r.contains("38;5") && !r.contains("48;5"))
+        );
+        assert!(monochrome.rows.iter().any(|r| r.contains("Today")));
         let changed = a.rows.iter().zip(&b.rows).filter(|(l, r)| l != r).count();
         assert_eq!(changed, 2);
         let diff = String::from_utf8_lossy(&b.delta(Some(&a)).unwrap()).into_owned();

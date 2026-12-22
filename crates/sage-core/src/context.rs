@@ -37,6 +37,15 @@ impl Context {
         }
     }
 
+    pub(crate) fn refresh_secrets(&mut self, keys: &crate::util::Secrets) {
+        let updated = keys.snapshot();
+        if updated.as_ref() != self.secrets.as_slice() {
+            self.set_secrets(updated.to_vec());
+            self.forget_cache();
+            self.revision += 1;
+        }
+    }
+
     /// From now on, `secrets` are replaced by `[redacted]` in every message, and in those already
     /// here: a conversation stored before may hold a key a command printed.
     pub fn set_secrets(&mut self, secrets: Vec<String>) {

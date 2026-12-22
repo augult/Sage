@@ -24,22 +24,8 @@ const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// How long the provider may stay silent in the middle of an answer.
 const IDLE: Duration = Duration::from_secs(300);
-/// Headers that describe one connection, and the harness's placeholder credentials.
-const NOT_FORWARDED: &[&str] = &[
-    "host",
-    "connection",
-    "keep-alive",
-    "content-length",
-    "transfer-encoding",
-    "accept-encoding",
-    "expect",
-    "te",
-    "upgrade",
-    "proxy-connection",
-    "authorization",
-    "x-api-key",
-    "api-key",
-];
+// Permit only representation headers. Never relay client routing or method overrides.
+const FORWARDED: &[&str] = &["accept", "content-type", "user-agent"];
 const NOT_RETURNED: &[&str] = &[
     "connection",
     "keep-alive",
@@ -138,6 +124,7 @@ pub struct Meter {
 
 struct Inner {
     upstream: String,
+    require_price: bool,
     key: String,
     client: reqwest::Client,
     runs: Mutex<HashMap<String, Arc<Meter>>>,
@@ -158,18 +145,20 @@ impl Drop for Proxy {
 impl Proxy {
     /// Listens on a free local port and forwards to `upstream`, a base URL such as
     /// `https://host/v1`, authenticating with `key`.
-    pub async fn start(upstream: &str, key: &str) -> Result<Proxy, String> {
+    pub async fn start(upstream: &str, key: &str, require_price: bool) -> Result<Proxy, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|e| format!("could not start the metering proxy: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
         let inner = Arc::new(Inner {
             upstream: upstream.trim_end_matches('/').to_string(),
             key: key.to_string(),
+            require_price,
             client,
             runs: Mutex::new(HashMap::new()),
         });
@@ -499,7 +488,7 @@ async fn relay(
     for (name, value) in req
         .headers
         .iter()
-        .filter(|(n, _)| !NOT_FORWARDED.contains(&n.as_str()))
+        .filter(|(n, _)| FORWARDED.contains(&n.as_str()))
     {
         out = out.header(name, value);
     }
@@ -641,7 +630,7 @@ async fn handle(inner: &Inner, stream: &mut TcpStream, req: Request) -> std::io:
         .await?;
         return Ok(req.keep_alive);
     };
-    let rest = rest.trim_start_matches('/');
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
     // A path the provider would read as another one (`./chat/completions`, `x/../responses`, `%2e`)
     // is not relayed: it would be a model request that is neither counted nor held to the limit.
     if rest.split('/').any(|part| part == "." || part == "..") || rest.contains(['%', '\\']) {
@@ -668,6 +657,17 @@ async fn handle(inner: &Inner, stream: &mut TcpStream, req: Request) -> std::io:
     };
     let model_call = req.method == "POST" && matches!(rest, "chat/completions" | "responses");
 
+    if !(model_call || req.method == "GET" && rest == "models") {
+        refuse(
+            stream,
+            404,
+            "bench_no_route",
+            "operation not supported by the benchmark proxy",
+            req.keep_alive,
+        )
+        .await?;
+        return Ok(req.keep_alive);
+    }
     let mut body = req.body.clone();
     let mut call = Call {
         at_ms: meter.opened.elapsed().as_millis() as u64,
@@ -688,6 +688,17 @@ async fn handle(inner: &Inner, stream: &mut TcpStream, req: Request) -> std::io:
             body = serde_json::to_vec(&v).unwrap_or(body);
             injected = true;
         }
+    }
+    if model_call && inner.require_price && prices_for(&call.model).is_none() {
+        refuse(
+            stream,
+            400,
+            "bench_no_price",
+            "unknown model price with --max-cost",
+            req.keep_alive,
+        )
+        .await?;
+        return Ok(req.keep_alive);
     }
     let over = {
         let mut state = meter.state.lock().unwrap();
@@ -861,9 +872,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_only_supports_catalog_and_metered_model_calls() {
+        let (upstream, seen) = fake_provider().await;
+        let proxy = Proxy::start(&upstream, "fixture", true).await.unwrap();
+        let (base, _) = proxy.open("fixture", 3);
+        assert_eq!(post(&base, "models", json!({})).await.0, 404);
+        assert_eq!(post(&base, "unknown", json!({})).await.0, 404);
+        assert_eq!(
+            post(&base, "responses", json!({"model":"unlisted"}))
+                .await
+                .0,
+            400
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            post(&base, "responses", json!({"model":"gpt-6-luna"}))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn counts_the_usage_of_plain_and_streamed_answers_and_passes_them_through_unchanged() {
         let (upstream, seen) = fake_provider().await;
-        let proxy = Proxy::start(&upstream, "real-key").await.unwrap();
+        let proxy = Proxy::start(&upstream, "real-key", false).await.unwrap();
         let (base, _meter) = proxy.open("run-a", 10);
 
         let (status, text) = post(
@@ -962,7 +996,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_requests_beyond_the_turn_limit_and_keeps_runs_apart() {
         let (upstream, seen) = fake_provider().await;
-        let proxy = Proxy::start(&upstream, "real-key").await.unwrap();
+        let proxy = Proxy::start(&upstream, "real-key", false).await.unwrap();
         let (a, meter) = proxy.open("a", 2);
         let (b, _) = proxy.open("b", 2);
         let ask = json!({"model": "glm-5.3", "messages": []});
@@ -1013,7 +1047,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_request_is_passed_on_and_recorded_but_is_no_turn() {
         let (upstream, _) = fake_provider().await;
-        let proxy = Proxy::start(&upstream, "real-key").await.unwrap();
+        let proxy = Proxy::start(&upstream, "real-key", false).await.unwrap();
         let (base, _) = proxy.open("r", 5);
         let (status, text) = post(
             &base,
@@ -1034,7 +1068,9 @@ mod tests {
             "{m:?}"
         );
 
-        let unreachable = Proxy::start("http://127.0.0.1:1/v1", "k").await.unwrap();
+        let unreachable = Proxy::start("http://127.0.0.1:1/v1", "k", false)
+            .await
+            .unwrap();
         let (base, _) = unreachable.open("r", 5);
         assert_eq!(
             post(&base, "chat/completions", json!({"model": "glm-5.3"}))

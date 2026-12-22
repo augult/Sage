@@ -57,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           find desktop/ui/js desktop/tests -type f \( -name '*.js' -o -name '*.mjs' \) -exec node --check {} \;
-          node --test desktop/tests/markdown.test.mjs
+          node --test desktop/tests/*.test.mjs
           npx --yes eslint@9 --config desktop/tests/eslint.config.mjs desktop/ui/js desktop/tests
           npx --yes stylelint@16 'desktop/ui/styles/*.css' --config desktop/tests/stylelint.json
       - name: Run desktop browser regressions
@@ -79,3 +79,14 @@ jobs:
         run: |
           cargo build -p sage-cli --locked
           python3 crates/sage-cli/tests/cli_smoke.py target/debug/sage
+      - name: Exercise Windows Terminal interactions (model-free ConPTY)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          py -3.12 -m pip install --only-binary=:all: pywinpty==3.0.2 pyte==0.8.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p sage-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          py -3.12 -X utf8 crates/sage-cli/tests/terminal_parity_windows.py target/debug/sage.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          py -3.12 -X utf8 crates/sage-cli/tests/audit_regressions_windows.py target/debug/sage.exe

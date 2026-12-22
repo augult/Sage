@@ -40,13 +40,26 @@ function createSession(meta) {
 export function replay(meta, events) {
   const session = createSession(meta);
   for (const event of Array.isArray(events) ? events : []) reduce(session, event);
+  // Renames and generated titles update metadata, not the historical opening event.
+  if (meta.title != null) session.meta.title = meta.title;
   return session;
 }
 
 /** Marks the end of a log that will get no more events: whatever was in progress was cut off there. */
 export function seal(s) {
   closeTurn(s);
+  expireApprovals(s);
   s.running = false;
+}
+
+function expireApprovals(s) {
+  for (const { row, turn } of s.approvals.values()) {
+    if (row.state === 'pending') {
+      row.state = 'expired';
+      (turn ?? row).rev++;
+    }
+  }
+  s.approvals.clear();
 }
 
 /** Applies one live event. Returns false for one that was already applied (same or older `seq`). */
@@ -148,6 +161,7 @@ const HANDLERS = {
   /** The session was brought back after a restart: whatever was in progress before it is over. */
   resumed(s, ev) {
     closeTurn(s);
+    expireApprovals(s);
     s.running = false;
     const row = chip(s, 'quiet', 'resumed', ev.cut_off === true ? 'after a restart · the run before was cut off' : 'after a restart');
     row.icon = 'clock';

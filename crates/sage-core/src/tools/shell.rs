@@ -5,7 +5,7 @@
 //! tail-biased output and the source locations it names with edit anchors.
 
 use super::jobs::{
-    Exit, Running, StateMode, Waited, drain, kill_group, masked_failure, spawn, spawn_with_input,
+    Exit, Running, StateMode, Waited, drain, kill_group, masked_failure, spawn_with_input,
     wait_exit,
 };
 use super::{Completed, ShellMeta, StepOutput, StepStatus, bool_arg, str_arg, u64_arg};
@@ -93,7 +93,15 @@ async fn exec_with_input(
         StateKind::Session => StateMode::ReadWrite(&state_path),
         StateKind::ReadOnly => StateMode::ReadOnly(&state_path),
     };
-    let mut run = spawn_with_input(cmd, cwd, &sess.shell_env, mode, &spill_path, input)?;
+    let mut run = spawn_with_input(
+        cmd,
+        cwd,
+        &sess.shell_env,
+        mode,
+        &spill_path,
+        input,
+        sess.secrets.clone(),
+    )?;
     let waited = wait_exit(&mut run.exit, sess.within_budget(allowed), cancel).await;
     let ms = run.started.elapsed().as_millis() as u64;
     let mut masked = false;
@@ -111,7 +119,6 @@ async fn exec_with_input(
                 masked = true;
             }
             failed_before_end = noted_failure(&spill_path);
-            super::jobs::redact_spill(&spill_path, &sess.secrets);
             ExecEnd::Exited(exit)
         }
         Waited::Cancelled => {
@@ -731,12 +738,14 @@ async fn start_background(
     sess.evidence.before_command(&sess.ws, sess.deadline).await;
     let (spill, spill_path) = sess.next_spill();
     let state_path = sess.shell_state();
-    let mut running = match spawn(
+    let mut running = match spawn_with_input(
         cmd,
         cwd,
         &sess.shell_env,
         StateMode::ReadOnly(&state_path),
         &spill_path,
+        None,
+        sess.secrets.clone(),
     ) {
         Ok(r) => r,
         Err(e) => return StepOutput::error(format!("could not start the shell: {e}")),

@@ -233,13 +233,21 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".sage"))
 }
 
-/// Whether `path` is, however it is spelled and through any link, the file that holds the API keys.
+/// Files owned by the harness that may contain provider credentials, including
+/// the backup retained when a user-edited config could not be parsed.
+pub(crate) fn credential_files(dir: &Path) -> Vec<PathBuf> {
+    ["config.json", "config.json.unreadable"]
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(name);
+            crate::util::canonical(&path).unwrap_or_else(|_| crate::workspace::normalize(&path))
+        })
+        .collect()
+}
+
 pub fn holds_keys(path: &Path) -> bool {
-    let own = data_dir().join("config.json");
-    match (crate::util::canonical(path), crate::util::canonical(&own)) {
-        (Ok(path), Ok(own)) => path == own,
-        _ => crate::workspace::normalize(path) == crate::workspace::normalize(&own),
-    }
+    let path = crate::util::canonical(path).unwrap_or_else(|_| crate::workspace::normalize(path));
+    credential_files(&data_dir()).contains(&path)
 }
 
 impl Config {

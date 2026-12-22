@@ -507,6 +507,24 @@ fn materialize(root: &Path, files: &[(&str, &str)]) -> std::io::Result<()> {
         .try_for_each(|(path, content)| write_file(root, path, content))
 }
 
+const TAIL_LIMIT: usize = 16 * 1024;
+
+/// Drain pipes concurrently with wait; never retain an unbounded verifier log.
+async fn read_tail(mut input: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0; 8192];
+    let mut tail = std::collections::VecDeque::with_capacity(TAIL_LIMIT);
+    loop {
+        let n = input.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(tail.into());
+        }
+        let discard = (tail.len() + n).saturating_sub(TAIL_LIMIT);
+        tail.drain(..discard);
+        tail.extend(&buf[..n]);
+    }
+}
+
 /// Judges a workspace: puts back the files the agent was told to leave alone, adds the held-out
 /// checks and runs the task's verification. Returns whether it passed and, if not, its last lines.
 async fn verify(task: &Task, ws: &Path) -> (bool, String) {
@@ -519,7 +537,10 @@ async fn verify(task: &Task, ws: &Path) -> (bool, String) {
             return (false, format!("could not write {path}: {e}"));
         }
     }
-    let child = tokio::process::Command::new("bash")
+    let mut command = tokio::process::Command::new("bash");
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = match command
         .arg("-c")
         .arg(task.verify)
         .current_dir(ws)
@@ -528,18 +549,26 @@ async fn verify(task: &Task, ws: &Path) -> (bool, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn();
-    let child = match child {
+        .spawn()
+    {
         Ok(c) => c,
         Err(e) => return (false, format!("could not start bash: {e}")),
     };
-    match tokio::time::timeout(VERIFY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) if out.status.success() => (true, String::new()),
-        Ok(Ok(out)) => {
+    let pid = child.id();
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let run = async { tokio::try_join!(child.wait(), read_tail(stdout), read_tail(stderr)) };
+    let result = tokio::time::timeout(VERIFY_TIMEOUT, run).await;
+    if !matches!(result, Ok(Ok(_))) {
+        sage_core::tools::jobs::kill_group(pid);
+        let _ = child.kill().await;
+    }
+    match result {
+        Ok(Ok((status, _, _))) if status.success() => (true, String::new()),
+        Ok(Ok((_, stdout, stderr))) => {
             let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                "{}\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
             );
             let lines: Vec<&str> = text.lines().collect();
             (false, lines[lines.len().saturating_sub(12)..].join("\n"))
@@ -675,6 +704,24 @@ fn outcome_name(status: FinishStatus) -> &'static str {
     }
 }
 
+fn scratch_id(seq: usize, retry: u32) -> String {
+    format!("job-{seq}-{retry}")
+}
+
+fn require_prices(max_cost: Option<f64>, models: &[String]) -> Result<(), String> {
+    if let Some(limit) = max_cost {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err("--max-cost needs a finite nonnegative USD amount".into());
+        }
+        if let Some(model) = models.iter().find(|m| prices_for(m).is_none()) {
+            return Err(format!(
+                "--max-cost cannot enforce a limit: no price known for {model}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn attempt(shared: &Shared, job: &Job, retry: u32) -> Run {
     let mut run = Run {
         seq: job.seq,
@@ -694,14 +741,13 @@ async fn attempt(shared: &Shared, job: &Job, retry: u32) -> Run {
         external: None,
         prior_attempts: Vec::new(),
     };
-    let label = format!(
-        "{}-{}-{}-{}",
-        job.seq,
-        job.task.id,
-        job.variant.name.replace(':', "-"),
-        retry
-    );
+    // Display labels may contain template filenames. Only numeric identifiers enter paths.
+    let label = scratch_id(job.seq, retry);
     let ws = shared.dir.join("work").join(&label);
+    if let Err(e) = std::fs::create_dir(&ws) {
+        run.error = Some(format!("could not create fresh benchmark workspace: {e}"));
+        return run;
+    }
     if let Err(e) = materialize(&ws, job.task.files) {
         run.error = Some(format!("could not create the workspace: {e}"));
         return run;
@@ -831,6 +877,13 @@ async fn run_job(shared: Arc<Shared>, job: Job) -> Option<Run> {
         let within_budget = {
             let mut spent = shared.spent.lock().unwrap();
             *spent += run.stats.cost;
+            if shared.max_cost.is_some()
+                && (run.stats.unpriced_usage
+                    || run.external.as_ref().is_some_and(|d| d.usage.unmetered > 0))
+            {
+                // Billing could no longer be accounted for. Stop scheduling work.
+                *spent = f64::INFINITY;
+            }
             shared.max_cost.is_none_or(|limit| *spent < limit)
         };
         if run.error.is_none() || retry >= shared.retries || !within_budget {
@@ -937,11 +990,22 @@ fn summarise(runs: &[Run], models: &[String], tasks: &[String], variants: &[Stri
     cells
 }
 
+fn require_bash() -> Result<(), String> {
+    if cfg!(not(unix)) {
+        Err(
+            "the benchmark tasks need a Unix environment; on Windows, run the Linux CLI in WSL"
+                .into(),
+        )
+    } else if !on_path("bash") {
+        Err("the benchmark tasks need bash on PATH".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Runs the whole matrix and returns the report, which is also written to `<dir>/results.json`.
 pub async fn execute(h: &Harness, opt: &Options, progress: bool) -> Result<Report, String> {
-    if cfg!(not(unix)) {
-        return Err("the benchmark tasks need a unix shell".into());
-    }
+    require_bash()?;
     let state = h.state();
     let (provider, models) = if opt.scripted {
         (None, vec!["scripted stand-in".to_string()])
@@ -976,6 +1040,9 @@ pub async fn execute(h: &Harness, opt: &Options, progress: bool) -> Result<Repor
         }
         (Some(id), models)
     };
+    if !opt.scripted {
+        require_prices(opt.max_cost, &models)?;
+    }
     let (tasks, skipped): (Vec<&'static Task>, Vec<&'static Task>) = opt
         .tasks
         .iter()
@@ -1011,7 +1078,7 @@ pub async fn execute(h: &Harness, opt: &Options, progress: bool) -> Result<Repor
             .resolve(Some(provider), None)?;
         Some((
             adapters,
-            proxy::Proxy::start(&endpoint.base_url, &endpoint.key).await?,
+            proxy::Proxy::start(&endpoint.base_url, &endpoint.key, opt.max_cost.is_some()).await?,
         ))
     } else {
         None
@@ -1019,7 +1086,10 @@ pub async fn execute(h: &Harness, opt: &Options, progress: bool) -> Result<Repor
 
     let id = bench_id();
     let dir = PathBuf::from(&state.data_dir).join("bench").join(&id);
-    std::fs::create_dir_all(dir.join("work"))
+    std::fs::create_dir_all(dir.parent().expect("benchmark parent"))
+        .and_then(|_| std::fs::create_dir(&dir))
+        .and_then(|_| std::fs::create_dir(dir.join("external")))
+        .and_then(|_| std::fs::create_dir(dir.join("work")))
         .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let shared = Arc::new(Shared {
         harness: h.with_data_dir(dir.join("home")),
@@ -1401,6 +1471,9 @@ pub async fn command(h: &Harness, args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Check(tasks)) => {
+            if let Err(why) = require_bash() {
+                return fail(why);
+            }
             let mut bad = 0;
             for (id, verdict) in check(&tasks).await {
                 match verdict {
@@ -1447,6 +1520,25 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn bounded_bench_rejects_unknown_costs_before_running() {
+        for limit in [f64::NAN, f64::INFINITY, -1.0, 0.01] {
+            assert!(require_prices(Some(limit), &["unpriced".into()]).is_err());
+        }
+        assert!(require_prices(Some(0.01), &["gpt-6-luna".into()]).is_ok());
+        assert!(require_prices(None, &["unpriced".into()]).is_ok());
+        assert_eq!(scratch_id(22, 1), "job-22-1");
+    }
+
+    #[tokio::test]
+    async fn verifier_keeps_only_the_tail_of_a_long_stream() {
+        let mut bytes = vec![b'a'; 3 * TAIL_LIMIT];
+        bytes.extend_from_slice(b"tail");
+        let tail = read_tail(&bytes[..]).await.unwrap();
+        assert_eq!(tail.len(), TAIL_LIMIT);
+        assert!(tail.ends_with(b"tail"));
     }
 
     #[tokio::test]

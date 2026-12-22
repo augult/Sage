@@ -13,6 +13,7 @@ getrandom.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
+httpdate = "1"
 ignore.workspace = true
 memchr.workspace = true
 regex.workspace = true

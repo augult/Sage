@@ -239,24 +239,60 @@ pub fn masked_failure(spill: &Path, cmd: &str) -> Option<i32> {
         .map(|(_, c)| *c)
 }
 
-/// The largest saved output whose keys are taken out once its command has ended.
-const REDACT_SPILL_UP_TO: u64 = 64 * 1024 * 1024;
-
-/// Takes `secrets` out of a saved output once its command has ended: the file is the command's
-/// output as it printed it, kept in the session's folder.
-pub fn redact_spill(spill: &Path, secrets: &[String]) {
-    if secrets.is_empty()
-        || std::fs::metadata(spill).map_or(true, |md| md.len() > REDACT_SPILL_UP_TO)
-    {
-        return;
+/// Sanitize the merged byte stream *before* it enters either memory or the
+/// spill. Preserve arbitrary non-UTF-8 data and only hold a possible partial
+/// key between chunks. The output window and the file use the same offsets.
+fn redact_chunk(pending: &mut Vec<u8>, chunk: Vec<u8>, keys: &[String], eof: bool) -> Vec<u8> {
+    if keys.is_empty() && pending.is_empty() {
+        return chunk;
     }
-    let Ok(bytes) = std::fs::read(spill) else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    if let std::borrow::Cow::Owned(clean) = crate::util::redact(&text, secrets) {
-        let _ = std::fs::write(spill, clean);
+    pending.extend(chunk);
+    let mut out = Vec::with_capacity(pending.len());
+    let mut pos = 0;
+    while pos < pending.len() {
+        let remain = &pending[pos..];
+        // Find the next start of a complete key, or the overlapping suffix
+        // that might complete on the next read. Skip ordinary spans at once.
+        let mut next = remain.len();
+        let mut matched = 0;
+        let mut partial = false;
+        for key in keys {
+            let key = key.as_bytes();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(i) = memchr::memmem::find(remain, key)
+                && (i < next || (i == next && !partial && key.len() > matched))
+            {
+                next = i;
+                matched = key.len();
+                partial = false;
+            }
+            if !eof {
+                let bound = remain.len().saturating_sub(key.len().saturating_sub(1));
+                for idx in memchr::memchr_iter(key[0], &remain[bound..]).map(|j| j + bound) {
+                    if idx > next {
+                        break;
+                    }
+                    if key.starts_with(&remain[idx..]) {
+                        next = idx;
+                        matched = 0;
+                        partial = true;
+                        break;
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&remain[..next]);
+        pos += next;
+        if matched == 0 {
+            break;
+        }
+        out.extend_from_slice(b"[redacted]");
+        pos += matched;
     }
+    pending.drain(..pos);
+    out
 }
 
 fn pipe_file(spill: &Path) -> std::path::PathBuf {
@@ -314,12 +350,26 @@ async fn collect_output(
     output: watch::Sender<u64>,
     path: std::path::PathBuf,
     limit: u64,
+    secrets: crate::util::Secrets,
 ) {
     let mut file = tokio::fs::File::create(path)
         .await
         .ok()
         .map(|file| BufWriter::with_capacity(64 * 1024, file));
-    while let Some(chunk) = chunks.recv().await {
+    let mut pending = Vec::new();
+    loop {
+        let incoming = chunks.recv().await;
+        let eof = incoming.is_none();
+        let chunk = redact_chunk(
+            &mut pending,
+            incoming.unwrap_or_default(),
+            &secrets.snapshot(),
+            eof,
+        );
+        if eof && chunk.is_empty() {
+            break;
+        }
+
         let (from, total) = {
             let mut buf = buf.lock().unwrap();
             let from = buf.total;
@@ -353,6 +403,7 @@ async fn collect_output(
     output.send_replace(buf.lock().unwrap().total);
 }
 
+#[cfg(test)]
 pub fn spawn(
     cmd: &str,
     cwd: &Path,
@@ -360,7 +411,7 @@ pub fn spawn(
     state: StateMode<'_>,
     spill: &Path,
 ) -> std::io::Result<Running> {
-    spawn_with_input(cmd, cwd, envs, state, spill, None)
+    spawn_with_input(cmd, cwd, envs, state, spill, None, Default::default())
 }
 
 pub(super) fn spawn_with_input(
@@ -370,6 +421,7 @@ pub(super) fn spawn_with_input(
     state: StateMode<'_>,
     spill: &Path,
     input: Option<&str>,
+    secrets: crate::util::Secrets,
 ) -> std::io::Result<Running> {
     let mut c = shell_command(cmd, state);
     c.env("SAGE_PIPE", pipe_file(spill));
@@ -412,6 +464,7 @@ pub(super) fn spawn_with_input(
         output,
         spill.to_owned(),
         SPILL_CAP,
+        secrets,
     ))];
     if let Some(out) = child.stdout.take() {
         readers.push(tokio::spawn(pump(out, chunks.clone())));
@@ -603,6 +656,7 @@ mod tests {
             StateMode::None,
             &log,
             Some(source),
+            Default::default(),
         )
         .unwrap();
         assert!(matches!(
@@ -633,6 +687,7 @@ mod tests {
             watch::channel(0).0,
             path.to_owned(),
             limit,
+            Default::default(),
         ));
         for _ in 0..count {
             tx.send(line.as_bytes().to_vec()).await.unwrap();
@@ -760,15 +815,26 @@ mod tests {
         (exit.code, text)
     }
 
-    #[test]
-    fn a_saved_output_loses_the_keys_in_it() {
-        let log = spill("saved.log");
-        std::fs::write(&log, "KEY=sk-saved-0123456789\nok\n").unwrap();
-        redact_spill(&log, &["sk-saved-0123456789".to_string()]);
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "KEY=[redacted]\nok\n"
-        );
+    #[tokio::test]
+    async fn collector_masks_split_keys_in_memory_and_on_disk_before_file_limit() {
+        let log = spill("privacy.log");
+        let (tx, rx) = mpsc::channel(16);
+        let buf = Arc::new(Mutex::new(OutBuf::default()));
+        let registry: crate::util::Secrets = vec!["synthetic-marker".into()].into();
+        let task = tokio::spawn(collect_output(
+            rx,
+            buf.clone(),
+            watch::channel(0).0,
+            log.clone(),
+            32,
+            registry,
+        ));
+        tx.send(b"log synthetic-".to_vec()).await.unwrap();
+        tx.send(b"marker here\n".to_vec()).await.unwrap();
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"log [redacted] here\n");
+        assert_eq!(buf.lock().unwrap().snapshot().0, b"log [redacted] here\n");
     }
 
     #[cfg(unix)]

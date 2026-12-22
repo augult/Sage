@@ -290,30 +290,20 @@ impl SessionLock {
         }
     }
 
-    /// Whether another holder has the session in `dir` right now.
-    ///
-    /// A holder lets go when it is dropped. One that ended without that (a process killed) is let
-    /// go of only when the last copy of its file is closed, and as in `acquire`, a command being
-    /// started at that moment (between fork and exec) holds a copy for an instant: a lock still
-    /// there a moment later is held.
+    /// One non-blocking advisory probe for listings. A real acquisition can retry a
+    /// transient fork/exec conflict; the UI should not wait per busy session.
     pub fn held(dir: &Path) -> bool {
         let Ok(file) = File::open(dir.join(LOCK)) else {
             return false;
         };
-        for _ in 0..5 {
-            match file.try_lock_shared() {
-                Ok(()) => {
-                    // Not left to the close either, for the same reason as `drop`.
-                    let _ = file.unlock();
-                    return false;
-                }
-                Err(TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(TryLockError::Error(_)) => return false,
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
             }
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
         }
-        true
     }
 }
 
@@ -367,6 +357,20 @@ mod tests {
         assert!(SessionLock::held(&dir));
         drop(second);
         assert!(!SessionLock::held(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn listing_busy_sessions_does_not_wait_for_each_lock() {
+        let dir = scratch("busy-list-probe");
+        let first = SessionLock::acquire(&dir).unwrap();
+        // The old retry loop took at least one full second for these 20 probes.
+        let now = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(SessionLock::held(&dir));
+        }
+        assert!(now.elapsed() < std::time::Duration::from_millis(800));
+        drop(first);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -627,7 +627,7 @@ pub async fn run(sess: &mut Session, args: &Value) -> StepOutput {
         ));
     }
     let updated = join(&ft, &lines);
-    if let Err(e) = std::fs::write(&abs, &updated) {
+    if let Err(e) = sess.ws.write_checked(&abs, updated.as_bytes()) {
         return StepOutput::error(format!("cannot write {shown}: {e}"));
     }
     let new_hash = fnv64(updated.as_bytes());

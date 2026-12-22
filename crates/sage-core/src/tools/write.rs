@@ -49,12 +49,7 @@ pub async fn run(sess: &mut Session, args: &Value) -> StepOutput {
             }
         }
     }
-    if let Some(parent) = abs.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return StepOutput::error(format!("cannot create {}: {e}", sess.ws.display(parent)));
-    }
-    if let Err(e) = std::fs::write(&abs, content) {
+    if let Err(e) = sess.ws.write_checked(&abs, content.as_bytes()) {
         return StepOutput::error(format!("cannot write {shown}: {e}"));
     }
     let lines = content.lines().count();

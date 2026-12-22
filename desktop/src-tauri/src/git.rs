@@ -44,6 +44,10 @@ pub struct GitState {
     pub commits: Vec<Commit>,
     /// The branch and changes that the user saw before pushing.
     pub revision: String,
+    #[serde(skip)]
+    head: Option<String>,
+    #[serde(skip)]
+    tree: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -76,7 +80,19 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 async fn run_git(cwd: &Path, args: &[&str], input: Option<String>) -> Result<String, String> {
+    run_git_env(cwd, args, input, &[]).await
+}
+
+async fn run_git_env(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<String>,
+    env: &[(&str, &Path)],
+) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("git");
+    for &(key, value) in env {
+        cmd.env(key, value);
+    }
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -161,38 +177,93 @@ fn github_slug(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}"))
 }
 
-/// Reads `git status --porcelain=v1 -z`: `XY path`, NUL-ended, a rename followed by its old name.
+/// Our status invocation specifies --no-renames: a move is two independent paths.
 fn parse_status(out: &str) -> Vec<ChangedFile> {
-    let mut files = Vec::new();
-    let mut entries = out.split('\0');
-    while let Some(entry) = entries.next() {
-        let Some((code, path)) = entry
-            .split_at_checked(3)
-            .filter(|(_, path)| !path.is_empty())
-        else {
-            continue;
+    out.split('\0')
+        .filter_map(|entry| {
+            let (code, path) = entry
+                .split_at_checked(3)
+                .filter(|(_, path)| !path.is_empty())?;
+            let status = if code.starts_with("??") {
+                "untracked"
+            } else if code.contains('D') {
+                "deleted"
+            } else if code.starts_with('A') {
+                "added"
+            } else {
+                "modified"
+            };
+            Some(ChangedFile {
+                path: path.to_string(),
+                status,
+            })
+        })
+        .collect()
+}
+
+/// Build the exact Git tree to be reviewed (including untracked contents, modes and
+/// deletes) without changing the user's index, refs or object database. Unrelated
+/// staged work outside the session is not part of this tree.
+async fn review_tree(
+    cwd: &Path,
+    head: Option<&str>,
+    files: &[ChangedFile],
+) -> Result<String, String> {
+    if files.is_empty() {
+        return match head {
+            Some(commit) => git(cwd, &["rev-parse", &format!("{commit}^{{tree}}")])
+                .await
+                .map(|s| s.trim().to_owned()),
+            None => Ok(String::new()),
         };
-        let moved = code.contains(['R', 'C']);
-        if moved {
-            entries.next();
-        }
-        let status = if code.starts_with("??") {
-            "untracked"
-        } else if moved {
-            "renamed"
-        } else if code.contains('D') {
-            "deleted"
-        } else if code.starts_with('A') {
-            "added"
-        } else {
-            "modified"
-        };
-        files.push(ChangedFile {
-            path: path.to_string(),
-            status,
-        });
     }
-    files
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let index = dir.path().join("index");
+    let objects = dir.path().join("objects");
+    let info = objects.join("info");
+    std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    let original = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )
+    .await?;
+    let original = original.trim_end_matches(['\r', '\n']);
+    if original.contains(['\r', '\n']) {
+        return Err("Cannot review a Git object directory containing a newline.".into());
+    }
+    std::fs::write(info.join("alternates"), format!("{original}\n")).map_err(|e| e.to_string())?;
+    let env = [
+        ("GIT_INDEX_FILE", index.as_path()),
+        ("GIT_OBJECT_DIRECTORY", objects.as_path()),
+    ];
+    run_git_env(cwd, &["read-tree", head.unwrap_or("--empty")], None, &env).await?;
+    // Use the same reviewed subset in nested workspaces and repos with staged paths.
+    let paths = files
+        .iter()
+        .map(|file| format!("{}\0", file.path))
+        .collect::<String>();
+    run_git_env(
+        cwd,
+        &[
+            "--literal-pathspecs",
+            "add",
+            "-A",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        Some(paths),
+        &env,
+    )
+    .await?;
+    Ok(run_git_env(cwd, &["write-tree"], None, &env)
+        .await?
+        .trim()
+        .to_owned())
 }
 
 async fn remote_for(cwd: &Path, branch: Option<&str>) -> Option<String> {
@@ -221,6 +292,10 @@ async fn remote_for(cwd: &Path, branch: Option<&str>) -> Option<String> {
 }
 
 pub async fn state(cwd: &Path) -> Result<GitState, String> {
+    state_for(cwd, true).await
+}
+
+pub async fn state_for(cwd: &Path, preview: bool) -> Result<GitState, String> {
     if git(cwd, &["rev-parse", "--is-inside-work-tree"])
         .await
         .is_ok_and(|out| out.trim() == "true")
@@ -257,7 +332,10 @@ pub async fn state(cwd: &Path) -> Result<GitState, String> {
             (false, Some(remote_refs)) => vec!["HEAD", "--not", remote_refs],
             _ => Vec::new(),
         };
-        let head = git(cwd, &["rev-parse", "--verify", "HEAD"]).await.ok();
+        let head = git(cwd, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned());
         let (mut ahead, mut unpushed) = (0, HashSet::new());
         if head.is_some() && !comparison.is_empty() {
             let mut count = vec!["rev-list", "--count"];
@@ -297,13 +375,31 @@ pub async fn state(cwd: &Path) -> Result<GitState, String> {
                 .ok_or("Git returned a path outside this session.")?
                 .to_string();
         }
-        let revision = format!(
-            "{:016x}",
-            sage_core::util::fnv64(
-                &serde_json::to_vec(&(&branch, &remote, &url, &push_branch, &head, ahead, &files))
+        let tree = if preview {
+            review_tree(cwd, head.as_deref(), &files).await?
+        } else {
+            String::new()
+        };
+        let revision = if preview {
+            format!(
+                "{:016x}",
+                sage_core::util::fnv64(
+                    &serde_json::to_vec(&(
+                        &branch,
+                        &remote,
+                        &url,
+                        &push_branch,
+                        &head,
+                        ahead,
+                        &files,
+                        &tree
+                    ))
                     .map_err(|e| e.to_string())?
+                )
             )
-        );
+        } else {
+            String::new()
+        };
         let log = if head.is_some() {
             git(
                 cwd,
@@ -343,6 +439,8 @@ pub async fn state(cwd: &Path) -> Result<GitState, String> {
             files,
             commits,
             revision,
+            head,
+            tree,
         })
     } else {
         Ok(GitState::default())
@@ -426,13 +524,41 @@ pub async fn push(cwd: &Path, message: &str, revision: &str) -> Result<Pushed, S
             pushed: false,
         });
     }
-    let refs = format!("refs/heads/{branch}:refs/heads/{destination}");
-    let mut args = vec!["push", "--quiet"];
+    // A hook, another process or the agent may have edited files AFTER our check,
+    // while Git prepared the commit. Never publish different bytes. If a commit
+    // was made, leave it intact and clearly distinguish its local/remote state.
+    let target = if commit.is_some() {
+        let info = git(cwd, &["log", "-1", "--format=%H%n%T%n%P", "HEAD"]).await?;
+        let mut lines = info.lines();
+        let oid = lines
+            .next()
+            .ok_or("Could not identify the local commit; nothing pushed.")?;
+        let tree = lines.next().unwrap_or("");
+        let parents = lines.next().unwrap_or("");
+        if tree != before.tree || parents != before.head.as_deref().unwrap_or("") {
+            return Err("The local commit no longer matches the reviewed changes. Nothing was pushed; inspect the local commit before continuing.".into());
+        }
+        oid.to_owned()
+    } else {
+        before.head.ok_or("There is no commit to push.")?
+    };
+    // Use the reviewed commit, not a branch ref that can move during the push.
+    let refs = format!("{target}:refs/heads/{destination}");
+    git(cwd, &["push", "--quiet", "--", &remote, &refs]).await?;
     if !before.upstream {
-        args.push("--set-upstream");
+        git(
+            cwd,
+            &[
+                "branch",
+                "--set-upstream-to",
+                &format!("{remote}/{destination}"),
+                "--",
+                &branch,
+            ],
+        )
+        .await
+        .map_err(|e| format!("Pushed {target}, but could not set branch tracking: {e}"))?;
     }
-    args.extend(["--", &remote, &refs]);
-    git(cwd, &args).await?;
     Ok(Pushed {
         commit,
         remote,
@@ -506,7 +632,7 @@ mod tests {
     #[test]
     fn status_entries_are_read_with_their_kind() {
         let files = parse_status(
-            " M src/lib.rs\0?? notes/new file.md\0D  old.txt\0R  now.rs\0then.rs\0A  added.rs\0MM both.rs\0",
+            " M src/lib.rs\0?? notes/new file.md\0D  old.txt\0 D then.rs\0?? now.rs\0A  added.rs\0MM both.rs\0",
         );
         let read: Vec<(&str, &str)> = files
             .iter()
@@ -518,7 +644,8 @@ mod tests {
                 ("src/lib.rs", "modified"),
                 ("notes/new file.md", "untracked"),
                 ("old.txt", "deleted"),
-                ("now.rs", "renamed"),
+                ("then.rs", "deleted"),
+                ("now.rs", "untracked"),
                 ("added.rs", "added"),
                 ("both.rs", "modified")
             ]
@@ -663,6 +790,18 @@ mod tests {
         let preview = state(&nested).await.unwrap();
         assert_eq!(preview.files.len(), 1);
         assert_eq!(preview.files[0].path, "inside.txt");
+        std::fs::write(
+            nested.join("inside.txt"),
+            "new content, same path and status\n",
+        )
+        .unwrap();
+        assert_ne!(preview.revision, state(&nested).await.unwrap().revision);
+        assert!(
+            push(&nested, "Same path, different content", &preview.revision)
+                .await
+                .is_err()
+        );
+        std::fs::write(nested.join("inside.txt"), "inside the session\n").unwrap();
         std::fs::write(nested.join("second.txt"), "added after preview\n").unwrap();
         assert!(
             push(&nested, "Stale preview", &preview.revision)

@@ -311,7 +311,7 @@ struct Scope {
     context_bytes: usize,
     anchors: bool,
     /// The file that holds the API keys, as it really is, where it exists: never searched.
-    keys: Option<PathBuf>,
+    keys: Vec<PathBuf>,
 }
 
 impl Scope {
@@ -321,15 +321,15 @@ impl Scope {
             cap: sess.limits.search_matches,
             context_bytes: sess.limits.read_chars.saturating_mul(2),
             anchors: sess.features.anchors,
-            keys: crate::util::canonical(crate::config::data_dir().join("config.json")).ok(),
+            keys: crate::config::credential_files(&crate::config::data_dir()),
         }
     }
 
     /// Whether `path` is the file with the keys. Only a file of that name is looked at closely.
     fn holds_keys(&self, path: &Path) -> bool {
-        self.keys.as_deref().is_some_and(|keys| {
+        self.keys.iter().any(|keys| {
             path.file_name() == keys.file_name()
-                && crate::util::canonical(path).is_ok_and(|real| real == keys)
+                && crate::util::canonical(path).is_ok_and(|real| real == *keys)
         })
     }
 }
@@ -767,14 +767,17 @@ mod tests {
         std::fs::write(home.join("config.json"), "{\"key\": \"sk-secret\"}\n").unwrap();
         std::fs::write(home.join("notes.txt"), "sk-not-a-secret\n").unwrap();
         let mut scope = Scope::of(&s);
-        scope.keys = crate::util::canonical(home.join("config.json")).ok();
+        std::fs::write(home.join("config.json.unreadable"), "sk-backup-private\n").unwrap();
+        scope.keys = crate::config::credential_files(&home);
         let budget = SearchBudget {
             deadline: Instant::now() + TIME_BUDGET,
             cancel: CancellationToken::new(),
         };
         let out = search(&scope, &json!({"pattern": "sk-", "path": "data"}), &budget);
         assert!(
-            out.observation.contains("sk-not-a-secret") && !out.observation.contains("sk-secret\""),
+            out.observation.contains("sk-not-a-secret")
+                && !out.observation.contains("sk-secret\"")
+                && !out.observation.contains("sk-backup-private"),
             "{}",
             out.observation
         );

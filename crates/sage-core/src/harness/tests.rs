@@ -784,6 +784,7 @@ fn what_was_stored_before_there_were_skills_still_loads() {
     let meta = SessionMeta {
         id: "s".into(),
         title: "t".into(),
+        title_pending: false,
         cwd: "/".into(),
         provider: "p".into(),
         model: "m".into(),
@@ -1202,6 +1203,7 @@ fn logs_and_metas_that_hold_what_was_retired_still_open() {
     let meta = SessionMeta {
         id: id.into(),
         title: "t".into(),
+        title_pending: false,
         cwd: "/".into(),
         provider: "p".into(),
         model: "m".into(),

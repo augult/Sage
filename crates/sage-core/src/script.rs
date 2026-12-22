@@ -52,6 +52,15 @@ pub struct Approvals {
 }
 
 impl Approvals {
+    /// Continue the request counter of this session; historical UI actions must never
+    /// be capable of resolving a different request after the process restarts.
+    pub(crate) fn after(last: u64) -> Self {
+        Self {
+            next: AtomicU64::new(last),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_autonomy(&self, mode: Autonomy) -> bool {
         self.permission.send_if_modified(|choice| {
             if choice.mode == Some(mode) {
@@ -1337,6 +1346,14 @@ impl Runner<'_> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn resumed_approvals_do_not_reuse_prior_request_ids() {
+        let approvals = super::Approvals::after(3);
+        let (id, _rx) = approvals.request();
+        assert_eq!(id, 4);
+        assert!(!approvals.resolve(3, false));
+    }
+
     use super::*;
     use crate::events::MemorySink;
     use crate::provider::ToolCall;

@@ -67,3 +67,23 @@ export async function checkFollowupDraftParts(browser, port) {
   }
   console.log('Follow-up draft: files and skills survive navigation; only sent selections clear after success');
 }
+
+export async function checkQuestionKeepsComposer(browser, port) {
+  const page = await browser.newPage({ reducedMotion: 'reduce' });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/?view=session&rich&question`);
+    const box = page.getByRole('textbox', { name: 'Follow-up message' });
+    await box.fill('/ui-review Unsent draft', wait);
+    const skill = page.getByRole('button', { name: 'Remove Review interface accessibility and responsive layouts' });
+    await skill.waitFor(wait);
+    await page.locator('#attach').evaluate((button) => button.dispatchEvent(new CustomEvent('attach', { detail: ['/fixture/note.txt'] })));
+    await page.locator('.question-choice').click(wait);
+    const args = await page.evaluate(() => window.uiFixture.calls.find((call) => call.command === 'send_message').args);
+    assert.deepEqual(args.files, []);
+    assert.deepEqual(args.skills, []);
+    assert.deepEqual(args.changes, {});
+    assert.equal(await box.inputValue(), 'Unsent draft');
+    assert.equal(await page.getByRole('button', { name: 'Remove note.txt' }).count(), 1);
+    assert.equal(await skill.count(), 1);
+  } finally { await page.close(); }
+}

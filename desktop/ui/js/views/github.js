@@ -38,7 +38,7 @@ export function githubView(session, { onState, openFile, onDiscard }) {
   const pending = () => (!state?.repo || !state.branch || !state.remote ? 'none' : state.files.length ? 'commit' : state.ahead > 0 || !state.upstream ? 'push' : 'none');
 
   function enable() {
-    go.disabled = busy || pending() === 'none' || (pending() === 'commit' && !message.value.trim());
+    go.disabled = busy || state?.revision === '' || pending() === 'none' || (pending() === 'commit' && !message.value.trim());
   }
 
   function draw() {
@@ -133,10 +133,10 @@ export function githubView(session, { onState, openFile, onDiscard }) {
     go.focus();
   }
 
-  async function load() {
+  async function load(preview = true) {
     const asked = ++reading;
     try {
-      const read = await api.gitState(session.id);
+      const read = await api.gitState(session.id, preview);
       // A slower answer to an earlier question must not replace a later one.
       if (asked !== reading) return;
       state = read;

@@ -144,6 +144,16 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 crates/sage-cli/tests/cli_smoke.py target/release/sage
 
+      - name: Check the packaged Windows CLI interaction path
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          py -3.12 -m pip install --only-binary=:all: pywinpty==3.0.2 pyte==0.8.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          py -3.12 -X utf8 crates/sage-cli/tests/terminal_parity_windows.py target/release/sage.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          py -3.12 -X utf8 crates/sage-cli/tests/audit_regressions_windows.py target/release/sage.exe
+
       - name: Check the 23 benchmark exercises offline
         if: runner.os == 'Linux'
         shell: bash

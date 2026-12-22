@@ -11,6 +11,7 @@ mod hint_keys;
 mod listing;
 mod markdown;
 mod palette;
+mod private_history;
 mod run_editor;
 mod session_picker;
 mod timeline;
@@ -420,7 +421,7 @@ impl Complete {
         quoted: bool,
     ) -> Vec<Suggestion> {
         let cwd = self.view.lock().unwrap().cwd.clone();
-        let (dir, stem) = match typed.rfind('/') {
+        let (dir, stem) = match typed.rfind(std::path::is_separator) {
             Some(at) => (&typed[..=at], &typed[at + 1..]),
             None => ("", typed),
         };
@@ -432,7 +433,12 @@ impl Complete {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                if !name.starts_with(stem) || (!stem.starts_with('.') && name.starts_with('.')) {
+                let matches = name.starts_with(stem)
+                    || (cfg!(windows)
+                        && name
+                            .get(..stem.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(stem)));
+                if !matches || (!stem.starts_with('.') && name.starts_with('.')) {
                     return None;
                 }
                 let is_dir = e.file_type().ok()?.is_dir();
@@ -444,7 +450,13 @@ impl Complete {
             .into_iter()
             .take(40)
             .map(|(is_dir, name)| {
-                let slash = if is_dir { "/" } else { "" };
+                let slash = if !is_dir {
+                    ""
+                } else if cfg!(windows) && dir.ends_with('\\') {
+                    "\\"
+                } else {
+                    "/"
+                };
                 let path = format!("{dir}{name}{slash}");
                 let value = if prefix == "@"
                     && (quoted
@@ -764,12 +776,18 @@ impl StatusLine for Footer {
             .as_ref()
             .is_some_and(|r| r.approval.is_none() && !r.stopping)
         {
+            let queue = if view.queued > 0 {
+                format!(" · {} queued", view.queued)
+            } else {
+                String::new()
+            };
             let hints = hint_keys::fit(
                 &[("Enter", "queue"), ("F3", "steer"), ("Ctrl+C", "stop")],
-                available,
+                available.saturating_sub(queue.width()),
                 self.color && _ansi,
             );
-            return format!("{rule}\n    {hints}");
+            let queue = markdown::clip(&queue, available);
+            return format!("{rule}\n    {hints}{queue}");
         }
         let info = if view.running.is_none() && view.queued > 0 {
             format!("{} queued (paused) · F7 resume", view.queued)
@@ -1226,7 +1244,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
             palette::Palette::new(menu, command_strip),
         )))
-        .with_history(history)
+        .with_history(Box::new(private_history::PrivateHistory(*history)))
         .with_history_exclusion_prefix(Some(" ".into()))
         .with_validator(Box::new(Continues))
         .with_highlighter(Box::new(SentHighlight(
@@ -1802,14 +1820,13 @@ impl Chat {
             self.note("no sessions yet");
             return;
         }
-        if self.color
-            && self.active.is_none()
+        if self.active.is_none()
             && std::io::stdin().is_terminal()
             && std::io::stderr().is_terminal()
         {
             // Render the same idle chat behind the modal, without the submitted draft.
             self.refresh();
-            match session_picker::pick(&all, self.session.as_deref(), &self.view) {
+            match session_picker::pick(&all, self.session.as_deref(), &self.view, self.color) {
                 Ok(Some(id)) => self.resume(&id),
                 Ok(None) => {}
                 Err(error) => {
@@ -1848,9 +1865,8 @@ impl Chat {
         let all = self.h.list();
         let found: Vec<&SessionMeta> = if arg.is_empty() {
             // The most recent one in this folder.
-            all.iter()
-                .filter(|m| m.why_closed.is_none() && Path::new(&m.cwd) == self.cwd)
-                .take(1)
+            session_picker::latest_in_folder(&all, &self.cwd)
+                .into_iter()
                 .collect()
         } else {
             all.iter().filter(|m| m.id.starts_with(arg)).collect()
@@ -2531,7 +2547,14 @@ impl Chat {
         if short.trim().is_empty() {
             return self.note("nothing changed since the last commit");
         }
-        let stat = git(&["diff", "--stat", "HEAD"]).unwrap_or_default();
+        let Some(stat) = git(&["diff", "--stat", "HEAD"]) else {
+            // An unborn repository has no HEAD to diff against. Status still
+            // includes every staged, unstaged, and untracked change.
+            for line in short.lines() {
+                self.output(format!("  {}", listing::inline(line)));
+            }
+            return;
+        };
         for line in stat.lines() {
             let painted = line
                 .replace('+', &self.paint.green("+"))
@@ -2635,7 +2658,8 @@ impl Chat {
                 .stderr(writer);
             let mut child = cmd.spawn()?;
             drop(cmd);
-            let mut bytes = vec![];
+            let mut bytes = std::collections::VecDeque::new();
+            let mut omitted = 0usize;
             let mut chunk = [0; 8192];
             loop {
                 let n = output.read(&mut chunk)?;
@@ -2643,10 +2667,16 @@ impl Chat {
                     break;
                 }
                 let _ = std::io::stderr().write_all(&chunk[..n]);
-                bytes.extend_from_slice(&chunk[..n]);
+                omitted =
+                    omitted.saturating_add(retain_shell_tail(&mut bytes, &chunk[..n], 128 * 1024));
             }
             if !bytes.is_empty() {
-                self.output(markdown::clean(&String::from_utf8_lossy(&bytes)));
+                if omitted > 0 {
+                    self.note(&format!("Earlier shell output omitted ({omitted} bytes)."));
+                }
+                self.output(markdown::clean(&String::from_utf8_lossy(
+                    bytes.make_contiguous(),
+                )));
             }
             child.wait()
         });
@@ -2740,6 +2770,14 @@ fn is_session_picker_command(text: &str) -> bool {
         )
 }
 
+/// Retain the newest bytes in the transcript. Live terminal output is unaffected.
+fn retain_shell_tail(tail: &mut std::collections::VecDeque<u8>, chunk: &[u8], cap: usize) -> usize {
+    let overflow = tail.len().saturating_add(chunk.len()).saturating_sub(cap);
+    tail.drain(..overflow.min(tail.len()));
+    tail.extend(&chunk[chunk.len().saturating_sub(cap)..]);
+    overflow
+}
+
 /// The commands that begin as `typed` does, by its first two characters: what an unknown command
 /// may have meant.
 fn close_commands(typed: &str) -> Vec<String> {
@@ -2759,20 +2797,6 @@ fn names_a_key(line: &str) -> bool {
             .next()
             .is_some_and(|w| !w.starts_with("http://") && !w.starts_with("https://"))
         && words.next().is_some()
-}
-
-/// Takes `line` out of the history file. The file keeps what is on it when the history is next
-/// written: that writes only the lines typed since.
-fn forget(history: &Path, line: &str) {
-    let Ok(text) = std::fs::read_to_string(history) else {
-        return;
-    };
-    let kept: Vec<&str> = text.lines().filter(|l| l.trim() != line.trim()).collect();
-    let mut body = kept.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
-    }
-    let _ = std::fs::write(history, body);
 }
 
 /// The end of a session id, which is what tells sessions of the same day apart.
@@ -2863,7 +2887,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
     let first = std::mem::take(&mut opts.req.task);
     let history = PathBuf::from(h.state().data_dir).join("history.txt");
     let done = Arc::new(AtomicBool::new(false));
-    let mut line_editor = editor(&view, color, history.clone()).with_break_signal(done.clone());
+    let mut line_editor = editor(&view, color, history).with_break_signal(done.clone());
     let repaint = line_editor.repaint_signal();
     let mut chat = Chat {
         h: h.clone(),
@@ -2941,13 +2965,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             }
         };
         let text = match read {
-            Ok(Signal::Success(text)) => {
-                if names_a_key(&text) {
-                    let _ = line_editor.sync_history();
-                    forget(&history, &text);
-                }
-                text.replace("\\\n", "\n")
-            }
+            Ok(Signal::Success(text)) => text.replace("\\\n", "\n"),
             Ok(Signal::CtrlC(typed)) => {
                 if typed.trim().is_empty() {
                     if chat.quitting {
@@ -2996,7 +3014,11 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             meta.id, meta.id
         );
     }
-    ExitCode::SUCCESS
+    if normal_exit {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(test)]
@@ -3369,18 +3391,41 @@ mod tests {
         assert!(!names_a_key("/connect openrouter"));
         assert!(!names_a_key("/connect http://localhost:11434/v1 qwen3"));
         assert!(!names_a_key("connect openrouter sk"));
-        let file = std::env::temp_dir().join(format!("sage-history-{}", std::process::id()));
-        std::fs::write(
-            &file,
-            "fix the tests\n/connect openrouter sk-or-123\n/status\n",
-        )
-        .unwrap();
-        forget(&file, "/connect openrouter sk-or-123");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "fix the tests\n/status\n"
+        use reedline::{History, HistoryItem, SearchDirection, SearchQuery};
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("history");
+        let mut history = private_history::PrivateHistory(
+            FileBackedHistory::with_file(16, file.clone()).unwrap(),
         );
-        std::fs::remove_file(&file).unwrap();
+        for command in [
+            "/status",
+            "/connect provider synthetic-marker",
+            "/login provider synthetic-marker",
+        ] {
+            history
+                .save(HistoryItem::from_command_line(command))
+                .unwrap();
+        }
+        assert_eq!(history.count_all().unwrap(), 1);
+        assert_eq!(
+            history
+                .search(SearchQuery::everything(SearchDirection::Forward, None))
+                .unwrap()[0]
+                .command_line,
+            "/status"
+        );
+        history.sync().unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap().trim(), "/status");
+    }
+
+    #[test]
+    fn bounded_shell_tail_counts_discarded_bytes() {
+        let mut b = std::collections::VecDeque::new();
+        assert_eq!(retain_shell_tail(&mut b, b"ab", 4), 0);
+        assert_eq!(retain_shell_tail(&mut b, b"cde", 4), 1);
+        assert_eq!(b.make_contiguous(), b"bcde");
+        assert_eq!(retain_shell_tail(&mut b, b"123456", 4), 6);
+        assert_eq!(b.make_contiguous(), b"3456");
     }
 
     #[test]

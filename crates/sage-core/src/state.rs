@@ -523,7 +523,7 @@ pub struct Session {
     /// Per-session scratch directory for `TMPDIR`, outside `dir` so `$TMPDIR/..` never exposes `exam/`.
     scratch: PathBuf,
     /// The API keys the harness knows of (`Config::secrets`): taken out of all the model is sent.
-    pub secrets: Vec<String>,
+    pub secrets: crate::util::Secrets,
 }
 
 impl Drop for Session {
@@ -574,7 +574,7 @@ impl Session {
             shell_env,
             deadline: None,
             scratch,
-            secrets: Vec::new(),
+            secrets: Default::default(),
         })
     }
 

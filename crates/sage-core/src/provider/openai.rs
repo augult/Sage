@@ -180,6 +180,34 @@ pub struct OpenAiProvider {
 }
 
 const MAX_BACKOFF_SECS: u64 = 60;
+const MAX_ERROR_BYTES: usize = 16 * 1024;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+fn retry_after(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let value = value.trim();
+    value.parse().ok().or_else(|| {
+        let delay = httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .unwrap_or_default();
+        Some(
+            delay
+                .as_secs()
+                .saturating_add(u64::from(delay.subsec_nanos() != 0)),
+        )
+    })
+}
+
+fn check_frame_size(len: usize) -> Result<(), ProviderError> {
+    if len > MAX_FRAME_BYTES {
+        Err(ProviderError::Limit(
+            "provider response frame exceeds size limit",
+        ))
+    } else {
+        Ok(())
+    }
+}
 /// How long a stream that carries the reasoning may send nothing before it counts as stalled.
 const STALLED_SECS: u64 = 120;
 /// The same for a vendor that keeps the reasoning to itself and is silent while the model thinks.
@@ -442,12 +470,12 @@ impl OpenAiProvider {
                         ProviderError::Http {
                             retry_after_secs: Some(s),
                             ..
-                        } => (*s).clamp(1, MAX_BACKOFF_SECS),
+                        } => (*s).max(1),
                         _ => (1u64 << attempt.min(6)).min(MAX_BACKOFF_SECS),
                     };
                     // Spread retries a little so parallel sessions do not stampede a recovering provider.
                     let jitter_ms = crate::util::fnv64(&crate::util::now_ms().to_le_bytes()) % 750;
-                    let wait_ms = wait_secs * 1000 + jitter_ms;
+                    let wait_ms = wait_secs.saturating_mul(1000).saturating_add(jitter_ms);
                     on_delta(Delta::Retry {
                         attempt,
                         wait_ms,
@@ -501,12 +529,21 @@ impl OpenAiProvider {
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
+                .and_then(|v| retry_after(v, std::time::SystemTime::now()));
             let text = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                read = tokio::time::timeout(self.idle_timeout, resp.text()) => {
-                    read.ok().and_then(Result::ok).unwrap_or_default()
+                read = tokio::time::timeout(self.idle_timeout, async {
+                    let mut stream = resp.bytes_stream();
+                    let mut bytes = Vec::new();
+                    while let Some(Ok(chunk)) = stream.next().await {
+                        let n = (MAX_ERROR_BYTES - bytes.len()).min(chunk.len());
+                        bytes.extend_from_slice(&chunk[..n]);
+                        if bytes.len() == MAX_ERROR_BYTES { break; }
+                    }
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }) => {
+                    read.unwrap_or_default()
                 }
             };
             return Err(ProviderError::Http {
@@ -524,11 +561,15 @@ impl OpenAiProvider {
             ..Accum::default()
         };
         let mut ended = false;
+        let mut last_progress = tokio::time::Instant::now();
+        let mut received = 0usize;
         loop {
             let idle = self.stream_timeout(!acc.reasoning.is_empty());
             let next = tokio::select! {
-                n = tokio::time::timeout(idle, stream.next()) => n,
+                biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                _ = tokio::time::sleep_until(last_progress + idle) => Err(()),
+                n = stream.next() => Ok(n),
             };
             let chunk = match next {
                 Err(_) | Ok(Some(Err(_)))
@@ -550,9 +591,18 @@ impl OpenAiProvider {
                 Ok(Some(Err(e))) => return Err(ProviderError::Network(e.to_string())),
                 Ok(Some(Ok(bytes))) => bytes,
             };
+            received = received.saturating_add(chunk.len());
+            if received > MAX_RESPONSE_BYTES {
+                return Err(ProviderError::Limit("provider response exceeds size limit"));
+            }
+            let before = (acc.progress, acc.finish.is_empty());
             if lines.feed(&chunk, |line| acc.feed_line(line, on_delta))? {
                 ended = true;
                 break;
+            }
+            // Transport keepalives are not model progress.
+            if before != (acc.progress, acc.finish.is_empty()) {
+                last_progress = tokio::time::Instant::now();
             }
         }
         // Non-streaming JSON and some providers omit the final newline.
@@ -684,9 +734,11 @@ impl BodyLines {
                 continue;
             }
             let Some(end) = memchr::memchr2(b'\n', b'\r', bytes) else {
+                check_frame_size(self.partial.len().saturating_add(bytes.len()))?;
                 self.partial.extend_from_slice(bytes);
                 break;
             };
+            check_frame_size(self.partial.len().saturating_add(end))?;
             let line = &bytes[..end];
             let done = if self.partial.is_empty() {
                 emit(line)?
@@ -709,6 +761,9 @@ impl BodyLines {
 /// Accumulates one streamed response.
 #[derive(Default)]
 pub(crate) struct Accum {
+    progress: usize,
+    reasoning_chars: usize,
+    refusal: String,
     content: String,
     reasoning: String,
     calls: Vec<PartialCall>,
@@ -775,8 +830,8 @@ impl Accum {
             if !line.starts_with("event:")
                 && !line.starts_with("id:")
                 && !line.starts_with("retry:")
-                && self.raw.len() < 4 * 1024 * 1024
             {
+                check_frame_size(self.raw.len().saturating_add(line.len()).saturating_add(1))?;
                 self.raw.push_str(line);
                 self.raw.push('\n');
             }
@@ -788,6 +843,12 @@ impl Accum {
             return Ok(true);
         }
         if !self.pending_event.is_empty() {
+            check_frame_size(
+                self.pending_event
+                    .len()
+                    .saturating_add(payload.len())
+                    .saturating_add(1),
+            )?;
             self.pending_event.push('\n');
             self.pending_event.push_str(payload);
             return Ok(false);
@@ -845,6 +906,15 @@ impl Accum {
             return Ok(());
         };
 
+        if let Some(text) = delta
+            .get("refusal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.refusal.push_str(text);
+            self.progress += text.len();
+            on_delta(Delta::Content(text.to_owned()));
+        }
         let (chunk_text, chunk_thought) = content_chunks(delta.get("content"));
         let reasoning = delta
             .get("reasoning_content")
@@ -852,6 +922,8 @@ impl Accum {
             .or_else(|| delta.get("reasoning").and_then(Value::as_str))
             .or(chunk_thought.as_deref());
         if let Some(r) = reasoning.filter(|r| !r.is_empty()) {
+            self.reasoning_chars += r.chars().count();
+            self.progress += r.len();
             self.reasoning.push_str(r);
             self.unchecked += r.len();
             on_delta(Delta::Reasoning(r.to_string()));
@@ -862,6 +934,7 @@ impl Accum {
             .or(chunk_text.as_deref())
             .filter(|c| !c.is_empty())
         {
+            self.progress += c.len();
             self.content.push_str(c);
             self.unchecked += c.len();
             on_delta(Delta::Content(c.to_string()));
@@ -909,9 +982,11 @@ impl Accum {
                     call.id = id.to_string();
                 }
                 if !name.is_empty() && call.name != name {
+                    self.progress += name.len();
                     call.name.push_str(name);
                 }
                 if !args.is_empty() {
+                    self.progress += args.len();
                     on_delta(Delta::ToolBytes(args.len()));
                     call.arguments.push_str(&args);
                 }
@@ -922,14 +997,14 @@ impl Accum {
         }
         // A single event can deliver the last reasoning and first tool call together.
         // Account for both before deciding the reply is thinking without acting.
-        if check_output && self.content.is_empty() {
+        if self.content.is_empty() && self.refusal.is_empty() {
             let cap = if self.reasoning_cap == 0 {
                 REASONING_CAP
             } else {
                 self.reasoning_cap
             };
-            if self.reasoning.len() > cap && !self.calls.iter().any(PartialCall::has_payload) {
-                return Err(ProviderError::Overthinking(self.reasoning.len()));
+            if self.reasoning_chars > cap && !self.calls.iter().any(PartialCall::has_payload) {
+                return Err(ProviderError::Overthinking(self.reasoning_chars));
             }
         }
         Ok(())
@@ -948,6 +1023,15 @@ impl Accum {
             })?;
             let mut sink = |_d: Delta| {};
             self.apply_chunk(&v, &mut sink)?;
+        }
+        if !self.refusal.is_empty() || self.finish == "content_filter" {
+            self.calls.clear();
+            self.content = if self.refusal.is_empty() {
+                "The provider filtered this response.".to_owned()
+            } else {
+                self.finish = "refusal".to_owned();
+                self.refusal
+            };
         }
         let mut extras = Vec::new();
         let calls: Vec<ToolCall> = self
@@ -982,6 +1066,7 @@ impl Accum {
         let report = self.usage.unwrap_or_default();
         let has_prompt = report.prompt.is_some() || report.input.is_some();
         let usage_reported = has_prompt && report.output.is_some();
+        let cache_reported = report.cached.is_some() || report.read.is_some();
         let mut usage = report.counts();
         if !has_prompt {
             // A separately reported cache count is a lower bound on the prompt.
@@ -1003,6 +1088,7 @@ impl Accum {
                 calls,
                 usage,
                 usage_reported,
+                cache_reported,
                 finish: self.finish,
                 retries: 0,
             },
@@ -1017,6 +1103,124 @@ mod tests {
 
     fn provider(dialect: Dialect) -> OpenAiProvider {
         OpenAiProvider::new("https://example.invalid/v1/", "k", "m", dialect).unwrap()
+    }
+
+    #[test]
+    fn retry_after_handles_long_delays_and_http_dates() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(784111177);
+        assert_eq!(retry_after("600", now), Some(600));
+        assert_eq!(retry_after("Sun, 06 Nov 1994 08:49:37 GMT", now), Some(600));
+        assert_eq!(retry_after("bad date", now), None);
+    }
+
+    #[test]
+    fn refuses_oversized_unterminated_line_before_allocating_more() {
+        let mut frame = BodyLines::default();
+        frame
+            .feed(&vec![b'a'; MAX_FRAME_BYTES], |_| Ok(false))
+            .unwrap();
+        let err = frame.feed(b"a", |_| Ok(false)).unwrap_err();
+        assert!(matches!(err, ProviderError::Limit(_)) && !err.retryable());
+        assert_eq!(frame.partial.len(), MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn refusals_survive_with_their_text_and_are_distinct_from_empty_replies() {
+        let (r, _) = feed(&[
+            r#"data: {"choices":[{"delta":{"refusal":"No "}}]}"#,
+            r#"data: {"choices":[{"delta":{"refusal":"thanks"},"finish_reason":"stop"}]}"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            (r.finish.as_str(), r.content.as_str()),
+            ("refusal", "No thanks")
+        );
+        let (r, _) = feed(&[
+            r#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}"#,
+        ])
+        .unwrap();
+        assert_eq!(r.finish, "content_filter");
+        assert!(!r.content.is_empty());
+    }
+
+    #[test]
+    fn missing_cache_counters_are_not_measured_zero_and_overthinking_counts_chars() {
+        for (u, reported) in [
+            (json!({"prompt_tokens":12,"completion_tokens":2}), false),
+            (
+                json!({"prompt_tokens":12,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":0}}),
+                true,
+            ),
+        ] {
+            let frame =
+                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":u})
+                    .to_string();
+            let (r, _) = feed(&[&frame]).unwrap();
+            assert!(r.usage_reported);
+            assert_eq!(r.cache_reported, reported);
+        }
+        let mut a = Accum {
+            reasoning_cap: 10,
+            ..Default::default()
+        };
+        a.apply_chunk(
+            &json!({"choices":[{"delta":{"reasoning":"日本語日本語日本語日"}}]}),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(matches!(
+            a.apply_chunk(
+                &json!({"choices":[{"delta":{"reasoning":"本"}}]}),
+                &mut |_| {}
+            ),
+            Err(ProviderError::Overthinking(11))
+        ));
+    }
+
+    #[tokio::test]
+    async fn comment_only_stream_times_out_despite_frequent_keepalives() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            whole_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            loop {
+                if socket.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let mut p =
+            OpenAiProvider::new(&format!("http://{address}"), "k", "m", Dialect::OpenAi).unwrap();
+        p.idle_timeout = Duration::from_millis(150);
+        p.max_retries = 0;
+        let m = [Message::user("hi")];
+        let tools = json!([]);
+        let cancel = CancellationToken::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            p.chat(
+                ChatRequest {
+                    messages: &m,
+                    tools: &tools,
+                    effort: Effort::Low,
+                    max_tokens: 10,
+                    reasoning_cap: 0,
+                },
+                &mut |_| {},
+                &cancel,
+            ),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert!(matches!(result, Err(ProviderError::Network(_))));
     }
 
     #[test]

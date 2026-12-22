@@ -81,9 +81,18 @@ pub struct Ran {
 }
 
 fn last_lines(path: &Path, n: usize) -> String {
-    let text = std::fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(
+            size.saturating_sub(super::TAIL_LIMIT as u64),
+        ))?;
+        let mut tail = Vec::new();
+        file.take(super::TAIL_LIMIT as u64).read_to_end(&mut tail)?;
+        Ok(String::from_utf8_lossy(&tail).into_owned())
+    };
+    let text = read().unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
@@ -146,10 +155,29 @@ pub async fn run(proxy: &Proxy, job: &Job<'_>) -> Ran {
     let started = Instant::now();
     let log = job.home.join("output.log");
     let scratch = job.home.join("scratch");
-    let (base_url, meter) = proxy.open(job.id, job.max_turns);
+    // A localhost port and a readable job label do not authorize a run.
+    let mut random = [0u8; 16];
+    let token = match getrandom::fill(&mut random) {
+        Ok(()) => u128::from_ne_bytes(random),
+        Err(e) => {
+            return Ran {
+                outcome: "error",
+                failure: None,
+                error: Some(format!("could not initialize private benchmark route: {e}")),
+                elapsed_ms: 0,
+                detail: Detail {
+                    exit_code: None,
+                    log: log.to_string_lossy().into_owned(),
+                    usage: Metered::default(),
+                },
+            };
+        }
+    };
+    let route = format!("{}-{token:032x}", job.id);
+    let (base_url, meter) = proxy.open(&route, job.max_turns);
     let spawned = (|| {
-        let _ = std::fs::remove_dir_all(job.home);
-        std::fs::create_dir_all(&scratch)?;
+        std::fs::create_dir(job.home)?;
+        std::fs::create_dir(&scratch)?;
         let out = std::fs::File::create(&log)?;
         let mut cmd = tokio::process::Command::new(job.script);
         cmd.env_clear();
@@ -177,7 +205,7 @@ pub async fn run(proxy: &Proxy, job: &Job<'_>) -> Ran {
     let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
-            let usage = proxy.close(job.id).await;
+            let usage = proxy.close(&route).await;
             let failure = Some(format!("could not start {}: {e}", job.script.display()));
             return Ran {
                 outcome: "error",
@@ -207,7 +235,7 @@ pub async fn run(proxy: &Proxy, job: &Job<'_>) -> Ran {
         None => child.wait().await.ok(),
     };
     let exit = status.and_then(|s| s.code());
-    let usage = proxy.close(job.id).await;
+    let usage = proxy.close(&route).await;
     let said = last_lines(&log, 12);
     let (outcome, failure, error) = classify(exit, timed_out, job, &usage, &said);
     if !job.keep {
@@ -340,7 +368,7 @@ mod tests {
             std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
             "cargo sets this for tests; the adapter must not see it"
         );
-        let proxy = Proxy::start("http://127.0.0.1:1/v1", "real-key")
+        let proxy = Proxy::start("http://127.0.0.1:1/v1", "real-key", false)
             .await
             .unwrap();
 
@@ -385,6 +413,7 @@ echo "$BENCH_BASE_URL" > "$BENCH_SCRATCH/url"; ls -A "$BENCH_SCRATCH" > scratch.
         let script = adapter(&root, "sleep 300 &\necho $! > child.pid\nwait");
         let slow = Job {
             id: "slow",
+            home: &root.join("slow-home"),
             script: &script,
             time_budget: 1,
             ..quick
@@ -409,6 +438,7 @@ echo "$BENCH_BASE_URL" > "$BENCH_SCRATCH/url"; ls -A "$BENCH_SCRATCH" > scratch.
 
         let missing = Job {
             id: "missing",
+            home: &root.join("missing-home"),
             script: Path::new("/nonexistent/run.sh"),
             ..quick
         };

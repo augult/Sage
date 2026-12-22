@@ -185,6 +185,7 @@ impl MockProvider {
                 reasoning,
             },
             usage_reported: true,
+            cache_reported: true,
             retries: 0,
         })
     }

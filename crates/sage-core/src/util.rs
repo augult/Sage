@@ -126,6 +126,37 @@ pub fn redact<'a>(text: &'a str, secrets: &[String]) -> std::borrow::Cow<'a, str
     out
 }
 
+/// Shared by running sessions and their output collectors. Rotated keys remain
+/// sensitive until this process exits. Never include the contents in Debug output.
+#[derive(Clone, Default)]
+pub struct Secrets(std::sync::Arc<std::sync::RwLock<std::sync::Arc<[String]>>>);
+
+impl Secrets {
+    pub fn snapshot(&self) -> std::sync::Arc<[String]> {
+        self.0.read().unwrap().clone()
+    }
+
+    pub fn include(&self, keys: Vec<String>) {
+        let mut current = self.0.write().unwrap();
+        if keys.iter().all(|key| current.contains(key)) {
+            return;
+        }
+        let mut all = current.to_vec();
+        all.extend(keys.into_iter().filter(|s| !s.is_empty()));
+        all.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        all.dedup();
+        *current = all.into();
+    }
+}
+
+impl From<Vec<String>> for Secrets {
+    fn from(keys: Vec<String>) -> Self {
+        let registry = Self::default();
+        registry.include(keys);
+        registry
+    }
+}
+
 /// Cut `s` to at most `max` chars, marking how much was dropped.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {

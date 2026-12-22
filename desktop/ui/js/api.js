@@ -53,7 +53,7 @@ export const api = {
   /** Empty deletes the file. */
   setGlobalInstructions: (text) => invoke('set_global_instructions', { text }),
   /** The session's current Git state and its preview revision. */
-  gitState: (id) => invoke('git_state', { id }),
+  gitState: (id, preview = true) => invoke('git_state', { id, preview }),
   /** Commits the reviewed workspace changes and pushes the branch. */
   gitPush: (id, message, revision) => invoke('git_push', { id, message, revision }),
   /** What a directory of the session's folder holds: `[{ name, path, dir }]`. Paths are from the folder's root. */

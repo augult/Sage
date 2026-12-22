@@ -1,6 +1,8 @@
 //! The workspace as the harness sees it: path policy, what the model has already been shown, and a
 //! cheap fingerprint that answers "did anything change since the last passing check?".
 
+mod file_write;
+
 use crate::util::{fnv64, home_dir};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -38,7 +40,7 @@ pub fn normalize(p: &Path) -> PathBuf {
 
 /// Canonical form of the deepest existing ancestor, with the not-yet-existing remainder re-attached.
 /// This is what makes the write policy hold through symlinks.
-fn real_path(p: &Path) -> PathBuf {
+fn real_path(p: &Path) -> std::io::Result<PathBuf> {
     let mut existing = p.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -47,14 +49,21 @@ fn real_path(p: &Path) -> PathBuf {
             for part in rest.iter().rev() {
                 out.push(part);
             }
-            return out;
+            return Ok(out);
+        }
+        // Only a missing component may be reattached. A dangling symlink or
+        // a permission error must not be mistaken for an ordinary new file.
+        match std::fs::symlink_metadata(&existing) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(std::io::Error::other("unresolvable workspace path")),
         }
         match existing.file_name() {
             Some(name) => {
                 rest.push(name.to_os_string());
                 existing.pop();
             }
-            None => return p.to_path_buf(),
+            None => return Err(std::io::Error::other("no existing directory ancestor")),
         }
     }
 }
@@ -253,14 +262,18 @@ impl Workspace {
     }
 
     pub fn contains(&self, abs: &Path) -> bool {
-        real_path(abs).starts_with(&self.root)
+        real_path(abs).is_ok_and(|path| path.starts_with(&self.root))
     }
 
     pub fn check_writable(&self, abs: &Path) -> Result<(), String> {
+        let real = real_path(abs).map_err(|e| e.to_string())?;
+        self.check_canonical_writable(&real)
+    }
+
+    fn check_canonical_writable(&self, real: &Path) -> Result<(), String> {
         if self.allow_outside_writes {
             return Ok(());
         }
-        let real = real_path(abs);
         let tmp =
             crate::util::canonical(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
         if real.starts_with(&self.root) || real.starts_with(&tmp) {
@@ -863,6 +876,23 @@ mod tests {
             ws.resolve(&ws.display(&ws.root.join(name))),
             ws.root.join(name)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_is_never_an_ordinary_new_file() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("dangling");
+        let ws = Workspace::new(&root).unwrap();
+        let leaf = root.join("alias");
+        symlink(root.join("absent"), &leaf).unwrap();
+        assert!(ws.check_writable(&leaf).is_err());
+        assert!(ws.write_checked(&leaf, b"no").is_err());
+        assert!(!root.join("absent").exists());
+        ws.write_checked(&root.join("new/dir/notes"), b"yes")
+            .unwrap();
+        assert_eq!(fs::read(root.join("new/dir/notes")).unwrap(), b"yes");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

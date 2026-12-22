@@ -229,7 +229,7 @@ struct Live {
     lock: Mutex<Option<SessionLock>>,
     storage_warned: AtomicBool,
     /// The API keys the harness knows of: taken out of every event before it is logged or shown.
-    secrets: Vec<String>,
+    secrets: crate::util::Secrets,
 }
 
 /// What the worker of a session is sent.
@@ -254,7 +254,13 @@ enum Input {
 
 impl Live {
     fn save_meta(&self, meta: &SessionMeta) -> Result<(), String> {
-        let body = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
+        let keys = self.secrets.snapshot();
+        let mut meta = meta.clone();
+        meta.title = crate::util::redact(&meta.title, &keys).into_owned();
+        if let Some(goal) = &mut meta.goal {
+            goal.text = crate::util::redact(&goal.text, &keys).into_owned();
+        }
+        let body = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         resume::write_atomic(&self.dir.join("meta.json"), &body)
             .map_err(|e| format!("Could not save session metadata: {e}"))
     }
@@ -331,8 +337,8 @@ impl Sink for Live {
         };
         let mut storage_error = None;
         if !transient {
-            let line =
-                serde_json::to_string(&event).map(|line| redacted(&mut event, line, &self.secrets));
+            let line = serde_json::to_string(&event)
+                .map(|line| redacted(&mut event, line, &self.secrets.snapshot()));
             if let Some(file) = self.log.lock().unwrap().as_mut() {
                 let result = line
                     .map_err(std::io::Error::other)
@@ -397,6 +403,7 @@ impl Sink for Live {
 struct Inner {
     data_dir: PathBuf,
     /// Benchmark harnesses inherit a copy of the user's configuration.
+    secrets: crate::util::Secrets,
     inherited_config: Mutex<Option<Config>>,
     sessions: Mutex<HashMap<String, Arc<Live>>>,
     /// The auto-retry setting, shared with the provider of every session: switching it reaches
@@ -435,8 +442,37 @@ fn session_id() -> String {
         t / 3600,
         (t % 3600) / 60,
         t % 60,
-        rand_hex(2)
+        rand_hex(8)
     )
+}
+
+/// Reserve a fresh directory, never treating a previous (even unlocked) session as new.
+fn reserve_session_dir(
+    parent: &Path,
+    mut next_id: impl FnMut() -> String,
+) -> std::io::Result<(String, PathBuf)> {
+    crate::util::private_dir(parent)?;
+    for _ in 0..32 {
+        let id = next_id();
+        let dir = parent.join(&id);
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        match builder.create(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique session id",
+    ))
 }
 
 /// The mode a request asks for and the mechanisms it switches on.
@@ -568,31 +604,54 @@ fn spawn_worker(worker: Arc<Live>, mut agent: Agent, mut inbox: mpsc::UnboundedR
 /// hold a known key are dropped, once.
 fn scrub_saved_keys(data_dir: &Path, secrets: &[String]) {
     let sessions = data_dir.join("sessions");
-    let done = sessions.join(".keys-scrubbed");
-    if done.exists() || !sessions.is_dir() {
+    // Previous versions wrote the old marker even after I/O errors; retry their migration once.
+    let done = sessions.join(".keys-scrubbed-v2");
+    if done.exists() {
         return;
     }
-    let names: Vec<String> = crate::config::key_env_vars()
+    let Ok(entries) = std::fs::read_dir(&sessions) else {
+        return;
+    };
+    let names: Vec<_> = crate::config::key_env_vars()
         .map(|name| format!("declare -x {name}="))
         .collect();
-    for entry in std::fs::read_dir(&sessions).into_iter().flatten().flatten() {
-        let path = entry.path().join("shell.env");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+    let mut success = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            success = false;
             continue;
         };
+        match entry.file_type() {
+            Ok(t) if !t.is_dir() => continue,
+            Err(_) => {
+                success = false;
+                continue;
+            }
+            _ => {}
+        }
+        let path = entry.path().join("shell.env");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                success = false;
+                continue;
+            }
+        };
         let kept: String = text
-            .lines()
+            .split_inclusive('\n')
             .filter(|line| {
                 !names.iter().any(|name| line.starts_with(name.as_str()))
-                    && !secrets.iter().any(|key| line.contains(key.as_str()))
+                    && !secrets.iter().any(|key| line.contains(key))
             })
-            .map(|line| format!("{line}\n"))
             .collect();
-        if kept.len() != text.len() {
-            let _ = resume::write_atomic(&path, kept.as_bytes());
+        if kept != text && resume::write_atomic(&path, kept.as_bytes()).is_err() {
+            success = false;
         }
     }
-    let _ = std::fs::write(done, "");
+    if success {
+        let _ = resume::write_atomic(&done, b"");
+    }
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -631,6 +690,7 @@ impl Harness {
         Self {
             inner: Arc::new(Inner {
                 data_dir,
+                secrets: config.secrets().into(),
                 inherited_config: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
                 auto_retry,
@@ -648,6 +708,7 @@ impl Harness {
         Self {
             inner: Arc::new(Inner {
                 data_dir,
+                secrets: self.inner.secrets.clone(),
                 inherited_config: Mutex::new(Some(config)),
                 sessions: Mutex::new(HashMap::new()),
                 auto_retry: Arc::default(),
@@ -690,6 +751,7 @@ impl Harness {
         lock.lock().map_err(cannot)?;
         let mut config = inherited.clone().unwrap_or_else(|| Config::load(&path));
         let result = change(&mut config)?;
+        self.inner.secrets.include(config.secrets());
         config.save(&path).map_err(cannot)?;
         self.inner
             .auto_retry
@@ -1062,6 +1124,13 @@ impl Harness {
             Some(other) => return Err(format!("unknown autonomy {other:?}; use auto or ask")),
         };
         let files = attachable(&req.files)?;
+        self.inner.secrets.include(self.config().secrets());
+        let keys = self.inner.secrets.snapshot();
+        let mut req = req;
+        req.task = crate::util::redact(&req.task, &keys).into_owned();
+        if let Some(g) = &mut req.goal {
+            *g = crate::util::redact(g, &keys).into_owned();
+        }
         let opening = opening_of(&req)?;
         let title = req
             .auto_title
@@ -1077,15 +1146,14 @@ impl Harness {
             title.unwrap_or_else(|| crate::session_title::UNTITLED.into())
         });
 
-        let id = session_id();
-        let dir = self.inner.data_dir.join("sessions").join(&id);
+        let (id, dir) = reserve_session_dir(&self.inner.data_dir.join("sessions"), session_id)
+            .map_err(|e| format!("could not reserve a new session directory: {e}"))?;
         let simulated = provider.simulated();
         let cwd = ws.root.to_string_lossy().into_owned();
-        // Closing the folder above them covers the sessions stored before theirs were private.
-        let _ = crate::util::private_dir(&self.inner.data_dir.join("sessions"));
         let mut sess = Session::new(ws, dir.clone(), features, prices_for(model))
             .map_err(|e| format!("could not create the session directory: {e}"))?;
-        let secrets = self.config().secrets();
+        let secrets = self.inner.secrets.clone();
+        secrets.include(self.config().secrets());
         sess.secrets = secrets.clone();
         let lock = SessionLock::acquire(&dir).map_err(|e| format!("session {id}: {e}"))?;
 
@@ -1270,56 +1338,50 @@ impl Harness {
             None => None,
         };
         let files = attachable(files)?;
-        let live = match self.live(id) {
-            Ok(live) => live,
-            Err(_) => self.revive(id, None, &changes)?,
-        };
+        let text_clean = crate::util::redact(text, &self.inner.secrets.snapshot());
+        let text = text_clean.as_ref();
         let command = goal::parse_command(text);
-        let (cwd, simulated, provider, model) = {
-            let meta = live.meta.lock().unwrap();
-            (
-                meta.cwd.clone(),
-                meta.simulated,
-                meta.provider.clone(),
-                meta.model.clone(),
-            )
-        };
-        let mut added = skills::resolve(&self.inner.data_dir, Some(Path::new(&cwd)), skills)?;
-        if matches!(command, Some(goal::Command::Show | goal::Command::Clear))
-            && (!added.is_empty() || !files.is_empty())
-        {
-            return Err(
-                "a /goal command carries no skills or files: send them with a message".into(),
-            );
-        }
-        let mut retune = Retune {
-            effort,
-            autonomy,
-            interactive: changes.interactive,
-            max_turns: changes.max_turns,
-            time_budget_secs: changes.time_budget_secs,
-            ..Retune::default()
-        };
-        if changes
-            .provider
-            .as_ref()
-            .is_some_and(|wanted| *wanted != provider)
-            || changes
-                .model
-                .as_ref()
-                .is_some_and(|wanted| *wanted != model)
-        {
-            if simulated {
+        // Preflight under the session claim, before publishing any resume or taking
+        // a persistent worker lock. A rejected request leaves stored sessions unchanged.
+        let (live, (mut added, mut retune)) = self.revive_checked(id, None, &changes, |meta| {
+            let added = skills::resolve(&self.inner.data_dir, Some(Path::new(&meta.cwd)), skills)?;
+            if matches!(command, Some(goal::Command::Show | goal::Command::Clear))
+                && (!added.is_empty() || !files.is_empty())
+            {
                 return Err(
-                    "this session is played by a stand-in: it has no model to change".into(),
+                    "a /goal command carries no skills or files: send them with a message".into(),
                 );
             }
-            let resolved = self.config().resolve(
-                Some(changes.provider.as_deref().unwrap_or(&provider)),
-                changes.model.as_deref(),
-            )?;
-            retune.provider = Some((self.client(&resolved)?, resolved.id, resolved.model));
-        }
+            let mut retune = Retune {
+                effort,
+                autonomy,
+                interactive: changes.interactive,
+                max_turns: changes.max_turns,
+                time_budget_secs: changes.time_budget_secs,
+                ..Retune::default()
+            };
+            if changes
+                .provider
+                .as_ref()
+                .is_some_and(|wanted| *wanted != meta.provider)
+                || changes
+                    .model
+                    .as_ref()
+                    .is_some_and(|wanted| *wanted != meta.model)
+            {
+                if meta.simulated {
+                    return Err(
+                        "this session is played by a stand-in: it has no model to change".into(),
+                    );
+                }
+                let resolved = self.config().resolve(
+                    Some(changes.provider.as_deref().unwrap_or(&meta.provider)),
+                    changes.model.as_deref(),
+                )?;
+                retune.provider = Some((self.client(&resolved)?, resolved.id, resolved.model));
+            }
+            Ok((added, retune))
+        })?;
         let saved = {
             let mut meta = live.meta.lock().unwrap();
             if live.closed.is_cancelled() {
@@ -1455,7 +1517,10 @@ impl Harness {
     /// Gives a session another title: the first line of `title`, as long as a title gets. A
     /// session another process is running is that one's to rename.
     pub fn rename(&self, id: &str, title: &str) -> Result<SessionMeta, String> {
-        let title = one_line(title, 72);
+        let title = one_line(
+            &crate::util::redact(title, &self.inner.secrets.snapshot()),
+            72,
+        );
         if title.is_empty() {
             return Err("a session needs a title".into());
         }
@@ -1781,11 +1846,26 @@ impl Harness {
         stand_in: Option<MockProvider>,
         changes: &Changes,
     ) -> Result<Arc<Live>, String> {
+        self.revive_checked(id, stand_in, changes, |_| Ok(()))
+            .map(|(live, ())| live)
+    }
+
+    fn revive_checked<T>(
+        &self,
+        id: &str,
+        stand_in: Option<MockProvider>,
+        changes: &Changes,
+        prepare: impl FnOnce(&SessionMeta) -> Result<T, String>,
+    ) -> Result<(Arc<Live>, T), String> {
         let dir = self.session_dir(id)?;
         // Held to the end: two messages at once must not both bring the session back.
         let mut sessions = self.inner.sessions.lock().unwrap();
         if let Some(live) = sessions.get(id) {
-            return Ok(live.clone());
+            let live = live.clone();
+            drop(sessions);
+            let meta = live.meta.lock().unwrap().clone();
+            let prepared = prepare(&meta)?;
+            return Ok((live, prepared));
         }
         let cannot = |why: String| format!("session {id} cannot be continued: {why}");
         if !dir.join("meta.json").is_file() {
@@ -1803,6 +1883,7 @@ impl Harness {
                 "it was not played by a stand-in".into()
             }));
         }
+        let prepared = prepare(&meta)?;
         let mut snapshot = resume::read(&dir).map_err(cannot)?;
         if !Path::new(&meta.cwd).is_dir() {
             return Err(cannot(format!("its folder {} is gone", meta.cwd)));
@@ -1857,7 +1938,8 @@ impl Harness {
         let _ = crate::util::private_dir(&self.inner.data_dir.join("sessions"));
         let mut sess = Session::new(ws, dir.clone(), features, prices_for(&meta.model))
             .map_err(|e| cannot(format!("could not open the session directory: {e}")))?;
-        let secrets = self.config().secrets();
+        let secrets = self.inner.secrets.clone();
+        secrets.include(self.config().secrets());
         sess.secrets = secrets.clone();
         let mut cfg = AgentConfig::new(&meta.model);
         cfg.features = features;
@@ -1893,7 +1975,18 @@ impl Harness {
         meta.updated = now_ms();
         let (tx, _) = broadcast::channel(4096);
         let (input, inbox) = mpsc::unbounded_channel::<Input>();
-        let approvals = Arc::new(Approvals::default());
+        let approvals = Arc::new(Approvals::after(
+            backlog
+                .iter()
+                .filter_map(|event| match event.kind {
+                    EventKind::Approval { id, .. } | EventKind::ApprovalResolved { id, .. } => {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0),
+        ));
         let live = Arc::new(Live {
             dir,
             meta: Mutex::new(meta),
@@ -1919,7 +2012,7 @@ impl Harness {
         live.emit(EventKind::Resumed { cut_off, answered });
         spawn_worker(live.clone(), agent, inbox);
         sessions.insert(id.to_string(), live.clone());
-        Ok(live)
+        Ok((live, prepared))
     }
 }
 
@@ -1938,6 +2031,163 @@ mod persistence_tests {
 
     fn scratch() -> PathBuf {
         std::env::temp_dir().join(format!("sage-persistence-{}", rand_hex(8)))
+    }
+
+    #[test]
+    fn new_session_never_reuses_an_existing_unlocked_directory() {
+        let data = scratch();
+        let original = data.join("already-used");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(original.join("meta.json"), b"keep me").unwrap();
+        let mut ids = ["already-used", "next-id"].into_iter();
+        let (id, dir) = reserve_session_dir(&data, || ids.next().unwrap().into()).unwrap();
+        assert_eq!(id, "next-id");
+        assert!(dir.is_dir());
+        assert_eq!(
+            std::fs::read(original.join("meta.json")).unwrap(),
+            b"keep me"
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_follow_up_does_not_revive_or_modify_a_stored_session() {
+        let data = scratch();
+        let cwd = data.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let h = Harness::at(data.clone());
+        let meta = h
+            .start_scripted(
+                StartRequest {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    task: "A fixture".into(),
+                    mode: Some("default".into()),
+                    ..Default::default()
+                },
+                MockProvider::new(Vec::new()),
+            )
+            .unwrap();
+        let (history, mut rx) = h.subscribe(&meta.id).unwrap();
+        if !history
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Finish { .. }))
+        {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if matches!(rx.recv().await.unwrap().kind, EventKind::Finish { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        h.close(&meta.id).await.unwrap();
+        let dir = h.session_dir(&meta.id).unwrap();
+        let meta_path = dir.join("meta.json");
+        let log_path = dir.join("events.jsonl");
+        let mut stored: SessionMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        stored.simulated = false;
+        stored.provider = h
+            .add_provider("Fixture", "http://127.0.0.1:1/v1", &["fixture".into()], "")
+            .unwrap();
+        stored.model = "fixture".into();
+        let original = serde_json::to_vec(&stored).unwrap();
+        std::fs::write(&meta_path, &original).unwrap();
+        let log = std::fs::read(&log_path).unwrap();
+        for (msg, skills, changes, expected) in [
+            (
+                "continue",
+                vec!["no-such-fixture-skill".into()],
+                Changes::default(),
+                "unknown skill",
+            ),
+            (
+                "continue",
+                vec![],
+                Changes {
+                    provider: Some("no-such-provider".into()),
+                    ..Default::default()
+                },
+                "unknown provider",
+            ),
+        ] {
+            let err = h
+                .send_with(&meta.id, msg, &skills, &[], changes)
+                .unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert!(!h.is_live(&meta.id));
+            assert!(!SessionLock::held(&dir));
+            assert_eq!(std::fs::read(&meta_path).unwrap(), original);
+            assert_eq!(std::fs::read(&log_path).unwrap(), log);
+        }
+        // A valid (local-only) follow-up must still revive from this checkpoint.
+        h.send_with(&meta.id, "/goal", &[], &[], Changes::default())
+            .unwrap();
+        assert!(h.is_live(&meta.id));
+        h.close(&meta.id).await.unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn legacy_state_scrub_retries_failed_reads_even_after_old_marker() {
+        let home = scratch();
+        let session = home.join("sessions/legacy");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(home.join("sessions/.keys-scrubbed"), "").unwrap();
+        let state = session.join("shell.env");
+        std::fs::write(&state, [0xff]).unwrap();
+        let keys = vec!["synthetic-example-key".into()];
+        scrub_saved_keys(&home, &keys);
+        assert!(!home.join("sessions/.keys-scrubbed-v2").exists());
+        std::fs::write(&state, "private=synthetic-example-key\nkeep=1\n").unwrap();
+        scrub_saved_keys(&home, &keys);
+        assert_eq!(std::fs::read_to_string(state).unwrap(), "keep=1\n");
+        assert!(home.join("sessions/.keys-scrubbed-v2").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_titles_goals_and_rotated_keys_are_masked_in_live_session() {
+        let data = scratch();
+        let cwd = data.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let h = Harness::at(data.clone());
+        let first = "synthetic-first-provider-value";
+        let second = "synthetic-rotated-provider-value";
+        h.set_key("openai", first).unwrap();
+        let meta = h
+            .start_scripted(
+                StartRequest {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    task: format!("Explain {first}"),
+                    goal: Some(format!("Check {first}")),
+                    auto_title: true,
+                    ..Default::default()
+                },
+                MockProvider::new(Vec::new()),
+            )
+            .unwrap();
+        assert!(!meta.title.contains(first));
+        assert!(!meta.goal.unwrap().text.contains(first));
+        h.set_key("openai", second).unwrap();
+        let title = h
+            .rename(&meta.id, &format!("Keep {first} and {second}"))
+            .unwrap()
+            .title;
+        assert_eq!(title, "Keep [redacted] and [redacted]");
+        let live = h.live(&meta.id).unwrap();
+        live.emit(EventKind::Env {
+            text: format!("formerly {first}, now {second}"),
+        });
+        let folder = data.join("sessions").join(meta.id);
+        for name in ["meta.json", "events.jsonl"] {
+            let text = std::fs::read_to_string(folder.join(name)).unwrap();
+            assert!(!text.contains(first) && !text.contains(second));
+        }
+        h.close_all().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -1960,7 +2210,7 @@ mod persistence_tests {
             std::fs::read_to_string(old.join("shell.env")).unwrap(),
             "declare -x KEEP=\"yes\"\n"
         );
-        assert!(dir.join("sessions/.keys-scrubbed").exists());
+        assert!(dir.join("sessions/.keys-scrubbed-v2").exists());
         assert!(Harness::at(dir).list().is_empty(), "the mark is no session");
     }
 

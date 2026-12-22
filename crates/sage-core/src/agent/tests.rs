@@ -736,7 +736,7 @@ async fn a_key_a_command_prints_never_reaches_the_model_or_the_log() {
     cfg.max_turns = 5;
     let mut r = rig("agent-redact", cfg, vec![print, done]);
     r.agent.ctx.set_secrets(vec![key.to_string()]);
-    r.agent.sess.secrets = vec![key.to_string()];
+    r.agent.sess.secrets = vec![key.to_string()].into();
     r.agent.run("x".into(), &CancellationToken::new()).await;
     let sent = serde_json::to_string(&requests(&r)).unwrap();
     assert!(
@@ -1798,7 +1798,7 @@ async fn goal_material_is_redacted_before_and_after_shortening() {
             fixed(MockTurn::say("NOT MET")),
         ],
     );
-    r.agent.sess.secrets = vec![marker.into()];
+    r.agent.sess.secrets = vec![marker.into()].into();
     r.agent.cfg.max_turns = 1;
     with_goal(&mut r, &format!("Check {marker}."));
     r.agent.run(TASK.into(), &CancellationToken::new()).await;
@@ -2927,4 +2927,19 @@ async fn an_empty_reply_is_booked_once_and_answered_with_a_note_not_retried() {
         e,
         EventKind::Note { kind, .. } if kind == "empty"
     )));
+}
+
+#[tokio::test]
+async fn provider_refusal_is_terminal_without_reasking_in_unattended_mode() {
+    let mut turn = MockTurn::say("This request was declined.");
+    turn.finish = Some("refusal".to_string());
+    let mut r = rig(
+        "agent-declined-once",
+        AgentConfig::new("mock"),
+        vec![fixed(turn)],
+    );
+    let out = r.agent.run("Task.".into(), &CancellationToken::new()).await;
+    assert_eq!(out.status, FinishStatus::Incomplete);
+    assert_eq!(out.summary, "This request was declined.");
+    assert_eq!(requests(&r).len(), 1);
 }

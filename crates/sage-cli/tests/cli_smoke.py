@@ -174,7 +174,7 @@ def live_draft(binary, env, work, home, size):
 
             pump_until(lambda: b"\x1b[?2004h" in screen)
             os.write(master, b"Hold this PTY turn until a follow-up is queued\r")
-            pump_until(lambda: b"Enter queue" in screen and LocalModel.entered.is_set())
+            pump_until(lambda: b"[Enter] queue" in screen and LocalModel.entered.is_set())
             os.write(master, b"/sta")
             pump_until(lambda: b"/sta" in screen)
             mark = len(screen)
@@ -241,7 +241,7 @@ def paused_command(binary, env, work, home, *, fail):
     try:
         until(b"\x1b[?2004h")
         os.write(master, b"Hold before queueing a command\r")
-        until(b"Enter queue")
+        until(b"[Enter] queue")
         os.write(master, b"/progress off\r")
         until(b"1 queued")
         assert not applied.exists()

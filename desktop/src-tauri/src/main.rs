@@ -492,8 +492,12 @@ fn session_cwd(harness: &Harness, id: &str) -> Reply<PathBuf> {
 
 /// Where the session's workspace stands with git: branch, remote, what is uncommitted or unpushed.
 #[tauri::command]
-async fn git_state(harness: State<'_, Harness>, id: String) -> Reply<git::GitState> {
-    git::state(&session_cwd(&harness, &id)?).await
+async fn git_state(
+    harness: State<'_, Harness>,
+    id: String,
+    preview: Option<bool>,
+) -> Reply<git::GitState> {
+    git::state_for(&session_cwd(&harness, &id)?, preview.unwrap_or(true)).await
 }
 
 /// Commits what is uncommitted in the session's workspace under `message` and pushes its branch.

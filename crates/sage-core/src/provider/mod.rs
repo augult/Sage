@@ -159,6 +159,8 @@ pub struct ChatResponse {
     pub usage: Usage,
     /// False if either the input or output total had to be estimated.
     pub usage_reported: bool,
+    /// Whether a cache counter (including explicit zero) was supplied.
+    pub cache_reported: bool,
     pub finish: String,
     pub retries: u32,
 }
@@ -189,6 +191,8 @@ pub enum ProviderError {
     },
     Network(String),
     Protocol(String),
+    /// A bounded response exceeded a local resource budget; retrying it is unsafe.
+    Limit(&'static str),
     /// The model thought this many characters without an answer or a tool call; the stream was cut.
     Overthinking(usize),
     /// The model got stuck repeating itself; the stream was cut to stop paying for it.
@@ -209,7 +213,8 @@ impl ProviderError {
                 matches!(status, 408 | 409 | 425 | 429 | 500..=599)
             }
             ProviderError::Network(_) | ProviderError::Protocol(_) => true,
-            ProviderError::Cancelled
+            ProviderError::Limit(_)
+            | ProviderError::Cancelled
             | ProviderError::Degenerate
             | ProviderError::Overthinking(_) => false,
         }
@@ -224,6 +229,7 @@ impl fmt::Display for ProviderError {
                 status, message, ..
             } => write!(f, "provider returned HTTP {status}: {message}"),
             ProviderError::Network(m) => write!(f, "network error: {m}"),
+            ProviderError::Limit(m) => write!(f, "{m}"),
             ProviderError::Protocol(m) => write!(f, "unexpected provider response: {m}"),
             ProviderError::Degenerate => write!(f, "model output degenerated into repetition"),
             ProviderError::Overthinking(chars) => write!(

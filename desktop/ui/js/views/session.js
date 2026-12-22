@@ -199,22 +199,23 @@ export function mountSession(main, side, app, meta) {
     }
     const before = messages();
     const revision = draft.revision;
-    const selected = { skills: draft.skills, files: draft.files };
+    const selected = own ? { skills: [], files: [] } : { skills: draft.skills, files: draft.files };
     draft.sending = true;
     draft.error = null;
     sendError.hidden = true;
     mic.stop();
     render();
     try {
-      await api.sendMessage(entry.id, text, selected.skills, changes(), selected.files);
+      await api.sendMessage(entry.id, text, selected.skills, own ? {} : changes(), selected.files);
       // A session from an earlier launch has been brought back by the message: follow it from here.
       store.resume(entry);
       if (!own && draft.revision === revision) draft.text = '';
       // The current composer can be a new instance by now. Settle the draft as
       // well as the visible chips, without removing files/skills picked since Send.
+      draft.awaitingRun = before;
+      if (own) return; // A question card owns neither the composer chips nor its pending settings.
       const keptSkills = draft.skills.filter((name) => !selected.skills.includes(name));
       const keptFiles = draft.files.filter((path) => !selected.files.includes(path));
-      draft.awaitingRun = before;
       draft.redraw?.(selected);
       draft.skills = keptSkills;
       draft.files = keptFiles;

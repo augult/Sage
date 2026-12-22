@@ -12,6 +12,10 @@ the files it was told to leave alone are put back, the held-out tests are added 
 verification is run. Only that counts as solved, whatever the agent claimed. OpenCode reached the
 model through a local proxy that counted its requests and tokens.
 
+Run the benchmarks in a Unix environment with Bash on PATH. On Windows, use the Linux CLI in WSL for both normal runs and `--check`. The chat and other native CLI commands do not require WSL.
+
+`--max-cost` uses published model list prices, not your bill. Unknown model prices are rejected when you set a limit. Work already in flight can finish after the limit is reached; use `--jobs 1` to minimize overshoot.
+
 To run the built-in tasks yourself (`sage bench --help` lists every option):
 
 ```sh

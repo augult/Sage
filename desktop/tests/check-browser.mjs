@@ -4,7 +4,7 @@ import { checkClipboard } from './clipboard-browser.mjs';
 import { checkShellLayout } from './shell-layout-browser.mjs';
 import { checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave } from './deep-browser.mjs';
 import { checkArchivedQuestions, checkIdleClock } from './session-lifecycle.mjs';
-import { checkFollowupDraftParts } from './followup-parts-browser.mjs';
+import { checkFollowupDraftParts, checkQuestionKeepsComposer } from './followup-parts-browser.mjs';
 import { checkDictationEdits } from './dictation-browser.mjs';
 import { checkStartDuringNavigation } from './new-session-browser.mjs';
 import { checkLive, checkStart } from './live-browser.mjs';
@@ -49,7 +49,7 @@ try {
       }
     }
   }
-  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave, checkArchivedQuestions, checkIdleClock, checkStartDuringNavigation, checkDictationEdits, checkFollowupDraftParts, checkChatStability]) {
+  for (const check of [checkLive, checkStart, checkFollowupSwitch, checkDeleteSwitch, checkBackDuringSave, checkGitLoadOnce, checkRenameAfterListingFailure, checkDeleteAfterListingFailure, checkDeleteSessionWithDirtyCode, checkQuestionWhileSending, checkSettingsDraftDuringSave, checkArchivedQuestions, checkIdleClock, checkStartDuringNavigation, checkDictationEdits, checkFollowupDraftParts, checkQuestionKeepsComposer, checkChatStability]) {
     try {
       await check(browser, port);
     } catch (error) {
