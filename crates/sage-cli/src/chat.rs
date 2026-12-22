@@ -37,7 +37,10 @@ use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -727,7 +730,11 @@ impl StatusLine for Footer {
         if columns < 8 {
             return String::new();
         }
-        // The picker replaces the usual footer while completing a command.
+        // The command strip draws its own shortcuts below the choices.
+        if palette::is_command_draft(line) {
+            return String::new();
+        }
+        // Argument completion keeps its existing footer.
         if line.starts_with('/') && !line.starts_with("//") {
             if let Some((name, _)) = line[1..].split_once(' ')
                 && let Some(cmd) = COMMANDS
@@ -948,6 +955,7 @@ fn paste_into_draft(text: &str) -> ReedlineEvent {
 struct Keys {
     inner: Emacs,
     view: Shared,
+    command_strip: Arc<AtomicBool>,
 }
 
 impl EditMode for Keys {
@@ -998,6 +1006,16 @@ impl EditMode for Keys {
         {
             let view = self.view.lock().unwrap();
             let running = view.running.is_some();
+            if key.modifiers.is_empty()
+                && self.command_strip.load(Ordering::Relaxed)
+                && palette::is_command_draft(&view.draft)
+            {
+                match key.code {
+                    KeyCode::Left => return ReedlineEvent::MenuLeft,
+                    KeyCode::Right => return ReedlineEvent::MenuRight,
+                    _ => {}
+                }
+            }
             if running && key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
                 return live_enter_for(&view.typed);
             }
@@ -1140,9 +1158,8 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
         );
     }
-    // The popup is one column. Left/Right edit the input; Up/Down still pick
-    // an item. The IDE menu's offset is clamped at column zero, so pin it
-    // there rather than sliding the popup sideways with the editing caret.
+    // Outside the command strip, Left/Right still edit the input. Pin the
+    // completer at column zero rather than moving it with the caret.
     keys.add_binding(
         KeyModifiers::NONE,
         KeyCode::Left,
@@ -1193,15 +1210,17 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         Ok(file) => Box::new(file),
         Err(_) => Box::new(FileBackedHistory::new(1000).expect("an in-memory history")),
     };
+    let command_strip = Arc::new(AtomicBool::new(false));
     Reedline::create()
         .with_mouse_click(reedline::MouseClickMode::Enabled)
         .with_edit_mode(Box::new(Keys {
             inner: Emacs::new(keys),
             view: view.clone(),
+            command_strip: command_strip.clone(),
         }))
         .with_completer(Box::new(Complete { view: view.clone() }))
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            palette::Palette::new(menu),
+            palette::Palette::new(menu, command_strip),
         )))
         .with_history(history)
         .with_history_exclusion_prefix(Some(" ".into()))
