@@ -664,10 +664,11 @@ fn backdrop(view: &Shared, size: (u16, u16), color: bool) -> Frame {
     };
     let status = footer.status("", 0, size.0, color);
     let mut rows: Vec<_> = left.lines().map(str::to_owned).collect();
+    let mark = super::prompt_mark(usize::from(size.0), color);
     rows.push(if color {
-        sgr("38;5;108", "  › ")
+        sgr(&super::theme::SAGE.fg(), &mark)
     } else {
-        "  › ".into()
+        mark
     });
     rows.extend(status.lines().map(str::to_owned));
     rows.resize(usize::from(size.1), String::new());

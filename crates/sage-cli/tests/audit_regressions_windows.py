@@ -41,7 +41,7 @@ def main():
             for mono in (False, True):
                 w = Window(exe, box, 104, server.server_port, no_color=mono)
                 try:
-                    w.has("Sage")
+                    w.has("sage ")
                     if not mono:
                         submit(w, "/diff")
                         w.has("sample/example.txt")

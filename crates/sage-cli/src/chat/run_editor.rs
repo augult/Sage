@@ -1,5 +1,5 @@
 use super::approval::{Approval, operation};
-use super::{Paint, Shared, markdown};
+use super::{Paint, Shared, markdown, theme};
 use crate::{Printer, goal_line};
 use reedline::RepaintSignal;
 use sage_core::events::{Channel, EventKind, FinishStatus, GoalState};
@@ -83,41 +83,62 @@ impl Running {
         let mut display = RunRows::default();
         let lines = &mut display.below;
         let phase = if self.steering {
-            "Stopping to steer"
+            "stopping to steer".to_owned()
         } else if self.stopping {
-            "Stopping"
+            "stopping".to_owned()
         } else if self.approval.is_some() {
-            "Waiting for approval"
+            "waiting for approval".to_owned()
         } else {
-            self.phase
+            self.phase.to_lowercase()
         };
+        let indent = theme::indent(columns);
+        // Text under the list lines up with the answer.
+        let under = format!("{indent}   ");
         let queue = if paused && queued > 0 {
             format!("{queued} queued (paused)")
         } else {
             format!("{queued} queued")
         };
         let marker = self.spinner().unwrap_or('…');
-        let mut label = format!("  {marker}  {phase} · {}s", self.elapsed.as_secs());
+        let mut label = format!("  {phase} · {}s", self.elapsed.as_secs());
         if queued > 0 {
             label.push_str(&format!(" · {queue}"));
         }
         let limit = columns.saturating_sub(1);
         if let Some(approval) = self.approval.as_mut().filter(|_| !self.stopping) {
             let available = rows.saturating_sub(usize::from(queued > 0) + usize::from(rows >= 14));
-            lines.extend(approval.render(columns, available, paint));
+            // The request keeps its own margin of two cells.
+            let shift = " ".repeat(theme::margin(columns).saturating_sub(2));
+            lines.extend(
+                approval
+                    .render(columns - shift.len(), available, paint)
+                    .into_iter()
+                    .map(|line| format!("{shift}{line}")),
+            );
             if queued > 0 {
-                lines.push(paint.dim(&format!("  {queue}")));
+                lines.push(format!("{indent}{}", paint.dim(&queue)));
             }
         } else {
-            display.phase = Some(paint.dim(markdown::clip(&label, limit)));
+            let room = limit.saturating_sub(indent.len() + 1);
+            display.phase = Some(format!(
+                "{indent}{}{}",
+                theme::tint(paint, theme::SAGE, &marker.to_string()),
+                theme::tint(paint, theme::DIM, markdown::clip(&label, room))
+            ));
         }
+        let room = limit.saturating_sub(under.len());
         if let Some(warning) = &self.warning {
-            lines.push(paint.yellow(markdown::clip(warning, limit)));
+            let warning = markdown::clip(warning.trim_start(), room);
+            lines.push(format!(
+                "{under}{}",
+                theme::tint(paint, theme::AMBER, warning)
+            ));
         } else if let Some(note) = &self.note
             && rows >= 15
             && self.approval.is_none()
         {
-            lines.push(paint.dim(markdown::clip(note, limit)));
+            let note = markdown::clip(note.trim_start(), room);
+            lines.push(format!("{under}{}", theme::tint(paint, theme::DIM, note)));
         }
         if rows >= 14 {
             lines.push(String::new());
@@ -402,7 +423,7 @@ mod tests {
             run.draw(48, 16, 0, false, &Paint { on: false })
                 .phase
                 .unwrap()
-                .contains("…  Stopping · 4s")
+                .contains("…  stopping · 4s")
         );
     }
 

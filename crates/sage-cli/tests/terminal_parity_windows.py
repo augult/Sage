@@ -72,7 +72,7 @@ def main():
                 (state/'config.json').write_text(json.dumps({'provider':'custom','custom':{'base_url':f'http://127.0.0.1:{srv.server_port}/v1','models':['fixture']}}))
                 start=Fixture.requests_seen;w=Window(exe,box,cols,srv.server_port)
                 try:
-                    w.has('Sage');w.cmd('/cd');w.has('folder');w.cmd('/effort');w.has('effort')
+                    w.has('sage ');w.cmd('/cd');w.has('folder');w.cmd('/effort');w.has('effort')
                     w.cmd('/help');w.has('Full help');w.has('/sessions')
                     assert not any('Click a tool' in r for r in w.grid())
                     w.key('F2');w.has('Quick help');w.key('F2');w.has('Full help')
@@ -87,21 +87,22 @@ def main():
                     # actual composer, then explicitly open the filtered menu (Tab).
                     # The quick-help transcript also contains this description, so require
                     # the command-strip footer on the adjacent row before pressing Enter.
-                    w.send('ses');w.wait(lambda g:any(r.strip() in ('> /ses', '\u203a /ses') for r in g),'filtered composer')
+                    w.send('ses');w.wait(lambda g:any(r.strip() in ('> /ses', '\u276f /ses') for r in g),'filtered composer')
                     w.send('\t')
                     w.wait(lambda g:any('/sessions' in g[i] and 'list recent sessions' in g[i+1]
                         and any('Enter' in r and 'Esc' in r for r in g[i+2:i+4])
                         for i in range(len(g)-2)), 'filtered command strip')
                     w.send('\r');w.has('no sessions yet')
                     w.send('/');w.has('←→');w.key('Esc')
-                    w.wait(lambda g:not any('←→' in r for r in g) and any(r.strip() in ('> /', '\u203a /') for r in g), 'dismiss keeps draft')
+                    w.wait(lambda g:not any('←→' in r for r in g) and any(r.strip() in ('> /', '\u276f /') for r in g), 'dismiss keeps draft')
                     w.key('Clear');time.sleep(.1)
                     assert Fixture.requests_seen==start,'a local control contacted the model fixture'
-                    w.cmd('tool-check');w.has('Thinking');w.send('preserved draft');w.has('FIXTURE-ANSWER')
+                    w.cmd('tool-check');w.has('thinking \u00b7');w.send('preserved draft');w.has('FIXTURE-ANSWER')
                     assert any('preserved draft' in r for r in w.grid()),w.grid()
-                    assert not any('Used 1 tool' in r for r in w.grid()),w.grid()
-                    w.key('F2');w.has('Used 1 tool');w.key('F2')
-                    w.wait(lambda g:not any('Used 1 tool' in r for r in g),'collapsed thought')
+                    w.has('1 tool')
+                    assert not any('sample.txt' in r for r in w.grid()),w.grid()
+                    w.key('F2');w.has('sample.txt');w.key('F2')
+                    w.wait(lambda g:not any('sample.txt' in r for r in g),'folded tool list')
                     w.key('Clear');w.cmd('/sessions');w.has('Today');w.key('Esc');w.has('FIXTURE-ANSWER')
                     if cols==104:
                         out=box/'approved.txt'
@@ -116,7 +117,7 @@ def main():
                             if action=='deny':assert not out.exists(),'F6 allowed a write'
                             else:assert out.read_text()=='fixture only','F5 did not allow fixture write'
                         print('Enter is inert on approval; F6 denied / F5 allowed a disposable local write.',flush=True)
-                    print(f'{cols} cols: real help toggle; horizontal command strip; draft while streaming; nested tool; sessions; no provider for commands',flush=True)
+                    print(f'{cols} cols: real help toggle; horizontal command strip; draft while streaming; tool list; sessions; no provider for commands',flush=True)
                 finally:w.close()
     finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':main()

@@ -14,21 +14,23 @@ mod palette;
 mod private_history;
 mod run_editor;
 mod session_picker;
+mod theme;
 mod timeline;
 #[cfg(windows)]
 mod windows_clipboard;
 
 use super::{Paint, Printer, parse_run};
 use crossterm::clipboard::CopyToClipboard;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self as term, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    Completer, CompletionResult, EditCommand, EditMode, Emacs, ExampleHighlighter,
-    FileBackedHistory, Highlighter, IdeMenu, InputMode, MenuBuilder, Prompt, PromptEditMode,
-    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
-    ReedlineRawEvent, Signal, Span, StatusLine, StyledText, Suggestion, ValidationResult,
-    Validator, default_emacs_keybindings,
+    Completer, CompletionResult, CursorConfig, EditCommand, EditMode, Emacs, ExampleHighlighter,
+    FileBackedHistory, Highlighter, Hinter, History, IdeMenu, InputMode, MenuBuilder, Prompt,
+    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
+    ReedlineMenu, ReedlineRawEvent, Signal, Span, StatusLine, StyledText, Suggestion,
+    ValidationResult, Validator, default_emacs_keybindings,
 };
 use run_editor::{Controls, FollowUps, Outcome, Queued, Running};
 use sage_core::events::{Event, EventKind, FinishStatus};
@@ -602,45 +604,14 @@ impl Completer for Complete {
     }
 }
 
-const SENT_GRAY_INDEX: u8 = 236;
-const SENT_GRAY: Color = Color::Fixed(SENT_GRAY_INDEX);
-
-fn sent_marker(marker: &str) -> String {
-    Style::new()
-        .on(SENT_GRAY)
-        .fg(Color::Fixed(ACCENT))
-        .bold()
-        .paint(marker)
-        .to_string()
-}
-
-fn sent_style() -> Style {
-    Style::new().fg(Color::Fixed(255)).on(SENT_GRAY)
-}
-
-// Fill to the terminal edge without printing into the last cell, which
-// would wrap on terminals with automatic margins.
-const GRAY_ROW: &str = "\x1b[48;5;236m\x1b[2K\x1b[0m";
-
-fn sent_rows(text: &str, columns: usize) -> Vec<String> {
-    let mut rendered = vec![GRAY_ROW.to_owned()];
-    for (i, row) in markdown::literal(text, columns.saturating_sub(6).clamp(1, 88))
+/// What the user sent: bold, behind a sage bar.
+fn sent_rows(text: &str, columns: usize, paint: &Paint) -> Vec<String> {
+    let indent = theme::indent(columns);
+    let bar = theme::tint(paint, theme::SAGE, "▎");
+    markdown::literal(text, theme::grid(columns).saturating_sub(2).clamp(1, 84))
         .iter()
-        .enumerate()
-    {
-        let marker = if columns >= 8 {
-            if i == 0 { "  › " } else { "    " }
-        } else {
-            ""
-        };
-        rendered.push(format!(
-            "{GRAY_ROW}{}{}",
-            sent_marker(marker),
-            sent_style().paint(row)
-        ));
-    }
-    rendered.push(GRAY_ROW.to_owned());
-    rendered
+        .map(|row| format!("{indent}{bar} {}", paint.bold(row)))
+        .collect()
 }
 
 struct ActivityData {
@@ -659,20 +630,21 @@ impl Line {
         let (queued, paused) = (view.queued, view.queue_paused);
         // Keep the entire input, status line and any open completion menu
         // inside the viewport. The highlighter sees the actual draft first.
+        let prompt = theme::margin(columns) + 2;
         let input: usize = view
             .draft
             .split('\n')
-            .map(|s| 1 + (4 + s.width()) / columns)
+            .map(|s| 1 + (prompt + s.width()) / columns)
             .sum();
         let menu = if view.draft.starts_with('/') || view.draft.contains('@') {
             usize::from(MENU_ROWS) + 2
         } else {
             0
         };
-        let border = rows >= 20 && menu == 0;
-        let room = rows.saturating_sub(input + 3 + menu + usize::from(border));
-        let gap = border
-            && menu == 0
+        // A blank row sets the input apart from the conversation above it.
+        let spacer = rows >= 20 && menu == 0 && !view.timeline.is_empty();
+        let room = rows.saturating_sub(input + 3 + menu + usize::from(spacer));
+        let gap = spacer
             && room > 5
             && view.running.is_none()
             && (view.timeline.composer_chip_gap() || view.timeline.composer_gap());
@@ -681,9 +653,10 @@ impl Line {
             .as_mut()
             .map(|run| run.draw(columns, room, queued, paused, &paint))
             .unwrap_or_default();
-        let banner = timeline::banner(env!("CARGO_PKG_VERSION"), &view.footer, columns, &paint);
+        let folder = tilde(&view.cwd);
+        let header = timeline::header(env!("CARGO_PKG_VERSION"), &folder, columns, &paint);
         let mut block = view.timeline.render(
-            &banner,
+            &header,
             columns,
             room.saturating_sub(run.below.len() + usize::from(gap)),
             &paint,
@@ -696,8 +669,7 @@ impl Line {
         if gap {
             block.push_str("\r\n");
         }
-        if border {
-            block.push_str(&paint.wrap("38;5;239", &"─".repeat(columns.saturating_sub(1))));
+        if spacer {
             block.push_str("\r\n");
         }
         block
@@ -711,17 +683,19 @@ impl Prompt for Line {
         Cow::Borrowed("")
     }
     fn render_prompt_indicator(&self, _mode: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed("  › ")
+        Cow::Owned(prompt_mark(usize::from(terminal_dimensions().0), self.1))
     }
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("    ")
+        let columns = usize::from(terminal_dimensions().0);
+        Cow::Owned(format!("{}  ", theme::indent(columns)))
     }
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
         let failing = match search.status {
             PromptHistorySearchStatus::Passing => "",
             PromptHistorySearchStatus::Failing => "no match: ",
         };
-        Cow::Owned(format!("({failing}search {}) ", search.term))
+        let indent = theme::indent(usize::from(terminal_dimensions().0));
+        Cow::Owned(format!("{indent}({failing}search {}) ", search.term))
     }
     fn get_prompt_color(&self) -> Color {
         // Reedline paints the whole viewport as its left prompt, even if it
@@ -730,11 +704,49 @@ impl Prompt for Line {
         Color::Default
     }
     fn get_indicator_color(&self) -> Color {
-        Color::Fixed(ACCENT)
+        theme::SAGE.color()
     }
 }
 
-/// Under the line being typed: a rule, and where the next message goes.
+/// The mark the input starts with.
+fn prompt_mark(columns: usize, color: bool) -> String {
+    let indent = theme::indent(columns);
+    if color {
+        format!("{indent}\x1b[1m❯\x1b[22m ")
+    } else {
+        format!("{indent}❯ ")
+    }
+}
+
+/// Shown in the empty input. It is never part of the line.
+struct Placeholder(bool);
+
+impl Hinter for Placeholder {
+    fn handle(
+        &mut self,
+        line: &str,
+        _pos: usize,
+        _history: &dyn History,
+        use_ansi_coloring: bool,
+        _cwd: &str,
+    ) -> String {
+        if !line.is_empty() || !self.0 || !use_ansi_coloring {
+            return String::new();
+        }
+        let columns = usize::from(terminal_dimensions().0);
+        let room = columns.saturating_sub(theme::margin(columns) + 3);
+        let text = theme::fit("Ask anything, or / for commands", room);
+        theme::tint(&Paint { on: true }, theme::DIM, &text)
+    }
+    fn complete_hint(&self) -> String {
+        String::new()
+    }
+    fn next_hint_token(&self) -> String {
+        String::new()
+    }
+}
+
+/// Under the line being typed: how the checks stand, and where the next message goes.
 struct Footer {
     view: Shared,
     color: bool,
@@ -766,11 +778,12 @@ impl StatusLine for Footer {
                 self.color && _ansi,
             );
         }
-        let available = columns - 5;
+        let indent = theme::indent(columns);
+        let available = theme::grid(columns);
         let view = self.view.lock().unwrap();
         let distance = view.timeline.remaining();
         let p = Paint { on: self.color };
-        let rule = p.wrap("38;5;239", &"─".repeat(columns - 1));
+        // A blank row keeps this line clear of the input.
         if view
             .running
             .as_ref()
@@ -787,21 +800,26 @@ impl StatusLine for Footer {
                 self.color && _ansi,
             );
             let queue = markdown::clip(&queue, available);
-            return format!("{rule}\n    {hints}{queue}");
+            return format!("\n{indent}{hints}{queue}");
         }
         let info = if view.running.is_none() && view.queued > 0 {
             format!("{} queued (paused) · F7 resume", view.queued)
         } else if distance > 0 {
             format!("↓ {distance} more lines   ·   Ctrl+End to return")
         } else {
-            footer_text(&view.footer, &view.cwd, available)
+            let checks = view.timeline.checks();
+            return format!(
+                "\n{indent}{}",
+                status_row(checks, &view.footer, available, &p)
+            );
         };
+        let base = theme::MUTED.fg();
         if let Some(keys) = hint_keys::marked(
             &info,
             &[hint_keys::Key::CtrlEnd],
             available,
             self.color && _ansi,
-            "38;5;246",
+            &base,
         )
         .or_else(|| {
             hint_keys::marked(
@@ -809,32 +827,61 @@ impl StatusLine for Footer {
                 &[hint_keys::Key::F7],
                 available,
                 self.color && _ansi,
-                "38;5;246",
+                &base,
             )
         }) {
-            return format!("{rule}\n    {keys}");
+            return format!("\n{indent}{keys}");
         }
         format!(
-            "{rule}\n    {}",
-            p.wrap("38;5;246", markdown::clip(&info, available))
+            "\n{indent}{}",
+            theme::tint(&p, theme::MUTED, markdown::clip(&info, available))
         )
     }
 }
 
-fn footer_text(parts: &[String], cwd: &Path, available: usize) -> String {
+/// The light for the checks at the left edge, and the model, effort and
+/// permissions at the right one.
+fn status_row(checks: Option<bool>, parts: &[String], width: usize, p: &Paint) -> String {
+    let light = checks.map(|passing| {
+        if passing {
+            (theme::SAGE, "check passing")
+        } else {
+            (theme::AMBER, "check failing")
+        }
+    });
+    let taken = light.map_or(0, |(_, text)| text.width() + 2);
+    // The light goes first where both do not fit.
+    let light = light.filter(|_| taken + 24 <= width);
+    let taken = if light.is_some() { taken } else { 0 };
+    let info = footer_text(parts, width - taken - if taken > 0 { 3 } else { 0 });
+    let mut row = String::new();
+    if let Some((tone, text)) = light {
+        row.push_str(&theme::tint(p, tone, "●"));
+        row.push(' ');
+        row.push_str(&theme::tint(p, theme::MUTED, text));
+    }
+    row.push_str(&" ".repeat(width.saturating_sub(taken + info.width())));
+    let tone = if info.starts_with("no key") {
+        theme::AMBER
+    } else {
+        theme::DIM
+    };
+    row.push_str(&theme::tint(p, tone, &info));
+    row
+}
+
+fn footer_text(parts: &[String], available: usize) -> String {
     let fit = |text: &str| text.width() <= available;
-    let folder = tilde(cwd);
     let full = parts
         .iter()
-        .filter(|s| **s != folder)
         .map(|s| s.split_once(" via ").map_or(s.as_str(), |(name, _)| name))
         .collect::<Vec<_>>()
-        .join("   ·   ");
+        .join(" · ");
     if fit(&full) {
         return full;
     }
     // A long model name must not hide whether Sage asks before acting. Show
-    // complete fields, preferring permissions to the model, folder and session.
+    // complete fields, preferring permissions to the model and the effort.
     let mut compact = Vec::new();
     if let Some(mode) = parts.iter().find_map(|s| s.strip_prefix("permissions ")) {
         let long = format!("permissions {mode}");
@@ -845,13 +892,7 @@ fn footer_text(parts: &[String], cwd: &Path, available: usize) -> String {
         if part.starts_with("permissions ") {
             continue;
         }
-        let part = if part == &folder {
-            cwd.file_name()
-                .map(|name| format!("…{}{}", std::path::MAIN_SEPARATOR, name.to_string_lossy()))
-                .unwrap_or_else(|| part.clone())
-        } else {
-            one_line(part, available)
-        };
+        let part = one_line(part, available);
         let used = compact.iter().map(|s| s.width()).sum::<usize>() + 3 * compact.len();
         if used + part.width() <= available {
             compact.push(part);
@@ -1203,7 +1244,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         .with_max_description_width(78)
         .with_padding(2)
         .with_name(MENU)
-        .with_marker("  › ")
+        .with_marker(&prompt_mark(usize::from(terminal_dimensions().0), false))
         .with_text_style(Style::new().fg(Color::Fixed(ACCENT)))
         .with_selected_text_style(Style::new().fg(Color::Fixed(151)).on(Color::Fixed(236)))
         .with_description_text_style(Style::new().dimmed())
@@ -1251,6 +1292,11 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             view.clone(),
             ExampleHighlighter::new(vec![]),
         )))
+        .with_hinter(Box::new(Placeholder(color)))
+        .with_cursor_config(CursorConfig {
+            emacs: color.then_some(SetCursorStyle::SteadyBar),
+            ..CursorConfig::default()
+        })
         .with_status_line(Box::new(Footer {
             view: view.clone(),
             color,
@@ -1487,12 +1533,6 @@ impl Chat {
         }
         parts.push(format!("effort {}", self.effort_label()));
         parts.push(format!("permissions {}", self.autonomy));
-        parts.push(tilde(&self.cwd));
-        if let Some(meta) = self.meta() {
-            parts.push(format!("session {}", short(&meta.id)));
-        } else {
-            parts.push("new session".into());
-        }
         let models = state
             .providers
             .iter()
@@ -2799,34 +2839,38 @@ fn names_a_key(line: &str) -> bool {
         && words.next().is_some()
 }
 
-/// The end of a session id, which is what tells sessions of the same day apart.
-fn short(id: &str) -> &str {
-    id.rsplit('-').next().unwrap_or(id)
-}
-
 // Keep chat and its mouse reporting scoped to the interactive editor. The
 // previous shell, native selection and scrollback return unchanged on exit.
-struct Screen(bool);
+struct Screen {
+    active: bool,
+    color: bool,
+}
 impl Screen {
-    fn enter() -> Self {
+    fn enter(color: bool) -> Self {
         let active = std::io::stderr().is_terminal()
             && execute!(std::io::stderr(), terminal::EnterAlternateScreen).is_ok();
         if active {
             #[cfg(windows)]
             let _ = execute!(std::io::stderr(), term::EnableMouseCapture);
             eprint!("\x1b[?1003h\x1b[?1006h");
+            if color {
+                eprint!("{}", theme::GROUND);
+            }
         }
-        Self(active)
+        Self { active, color }
     }
     fn home(&self) {
-        if self.0 {
+        if self.active {
             eprint!("\x1b[H");
         }
     }
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        if self.0 {
+        if self.active {
+            if self.color {
+                eprint!("{}", theme::GROUND_OFF);
+            }
             eprint!("\x1b[?1006l\x1b[?1003l");
             #[cfg(windows)]
             let _ = execute!(std::io::stderr(), term::DisableMouseCapture);
@@ -2927,7 +2971,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         chat.pending.model.clone_from(&chat.start.model);
         chat.pending.effort.clone_from(&chat.start.effort);
     }
-    let screen = Screen::enter();
+    let screen = Screen::enter(color);
     if !first.trim().is_empty() || chat.start.goal.is_some() {
         let first = if first.is_empty() {
             "Work towards the goal.".to_string()
@@ -3256,46 +3300,67 @@ mod tests {
     }
 
     #[test]
-    fn sent_question_has_two_full_line_fills_and_rewraps_text_by_cells() {
+    fn sent_question_is_marked_by_a_bar_and_rewraps_text_by_cells() {
         let text = "This is a user query deliberately wide enough to wrap on a narrow phone-sized terminal: please list both markers.";
-        let wide = sent_rows(text, 96);
-        let narrow = sent_rows(text, 48);
+        let paint = Paint { on: true };
+        let wide = sent_rows(text, 96, &paint);
+        let narrow = sent_rows(text, 48, &paint);
         assert!(narrow.len() > wide.len());
-        for rows in [wide, narrow] {
-            assert_eq!(rows.first().unwrap(), GRAY_ROW);
-            assert_eq!(rows.last().unwrap(), GRAY_ROW);
-            assert!(rows.iter().all(|row| row.starts_with(GRAY_ROW)));
-            assert_eq!(rows.iter().filter(|row| row.contains('›')).count(), 1);
-            let words = rows
+        for (rows, columns) in [(wide, 96), (narrow, 48)] {
+            // No fill behind the text: only the bar sets it apart.
+            assert!(
+                rows.iter()
+                    .all(|row| !row.contains("48;5;") && !row.contains("48;2;"))
+            );
+            let clean = rows
                 .iter()
-                .flat_map(|row| {
-                    let clean = markdown::clean(row);
-                    clean
-                        .split_whitespace()
-                        .filter(|word| *word != "›")
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
+                .map(|row| markdown::clean(row))
+                .collect::<Vec<_>>();
+            assert!(
+                clean
+                    .iter()
+                    .all(|row| row.trim_start().starts_with("▎ ") && row.width() < columns)
+            );
+            let words = clean
+                .iter()
+                .flat_map(|row| row.split_whitespace().filter(|word| *word != "▎"))
                 .collect::<Vec<_>>();
             assert_eq!(words.join(" "), text);
         }
     }
 
     #[test]
-    fn narrow_footer_preserves_permissions_before_long_model_and_folder() {
-        let cwd = PathBuf::from("a-long-parent/a-long-child/project");
+    fn narrow_footer_preserves_permissions_before_a_long_model_name() {
         for mode in ["ask", "auto"] {
             let parts = vec![
                 "一個非常に長いモデル名 via text".to_owned(),
                 "effort auto".to_owned(),
                 format!("permissions {mode}"),
-                tilde(&cwd),
-                "session 0000".to_owned(),
             ];
-            let status = footer_text(&parts, &cwd, 44);
+            let status = footer_text(&parts, 44);
             assert!(status.starts_with(&format!("permissions {mode}")));
             assert!(status.width() <= 44);
-            assert_eq!(footer_text(&parts, &cwd, 7), mode);
+            assert_eq!(footer_text(&parts, 7), mode);
+        }
+    }
+
+    #[test]
+    fn the_check_light_sits_left_and_the_model_right() {
+        let parts = vec![
+            "deepseek-v4.1-flash via custom".to_owned(),
+            "effort auto".to_owned(),
+            "permissions auto".to_owned(),
+        ];
+        let plain = Paint { on: false };
+        let row = status_row(Some(true), &parts, 82, &plain);
+        assert_eq!(row.width(), 82);
+        assert!(row.starts_with("● check passing "), "{row:?}");
+        assert!(row.ends_with(" deepseek-v4.1-flash · effort auto · permissions auto"));
+        assert!(status_row(Some(false), &parts, 82, &plain).starts_with("● check failing "));
+        assert!(!status_row(None, &parts, 82, &plain).contains("check"));
+        for width in 1..90 {
+            let row = status_row(Some(true), &parts, width, &plain);
+            assert!(row.width() <= width, "{width}: {row:?}");
         }
     }
 
@@ -3438,8 +3503,7 @@ mod tests {
     }
 
     #[test]
-    fn ids_and_paths_read_short() {
-        assert_eq!(short("20261120-134903-2ebc"), "2ebc");
+    fn home_reads_short() {
         assert_eq!(tilde(&sage_core::util::home_dir()), "~");
     }
 }

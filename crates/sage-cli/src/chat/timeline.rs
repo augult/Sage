@@ -3,9 +3,11 @@
 use super::activity::{Action, ToolView};
 use super::command_chip::{Chip, Kind, ResultLine};
 use super::listing::Listing;
-use super::{ACCENT, Paint, activity, markdown, sent_rows};
+use super::{Paint, activity, markdown, sent_rows, theme};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use sage_core::events::Event;
+use sage_core::events::{Event, EventKind};
+use sage_core::watches::WatchState;
+use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 enum Content {
@@ -31,28 +33,36 @@ impl Block {
         }
         self.width = columns;
         self.buttons.clear();
+        // Local output is written with a margin of two cells. Move it over to
+        // the margin that the rest of the screen uses.
+        let shift = match self.content {
+            Content::Message(_) | Content::Reply(_) => 0,
+            _ => theme::margin(columns).saturating_sub(2),
+        };
+        let inner = columns - shift;
         self.rows = match &mut self.content {
-            Content::Message(text) if paint.on => sent_rows(text, columns),
-            Content::Message(text) => markdown::literal(text, columns.saturating_sub(6))
-                .iter()
-                .map(|line| format!("  › {line}"))
-                .collect(),
-            Content::ListRow(row) | Content::ComposerNotice(row) => row.rows(columns, paint),
-            Content::Reply(reply) => reply.rows(columns, paint, &mut self.buttons),
-            Content::Command(chip) => chip.layout(columns, paint, &mut self.buttons),
+            Content::Message(text) => sent_rows(text, inner, paint),
+            Content::Reply(reply) => reply.rows(inner, paint, &mut self.buttons),
+            Content::ListRow(row) | Content::ComposerNotice(row) => row.rows(inner, paint),
+            Content::Command(chip) => chip.layout(inner, paint, &mut self.buttons),
             Content::Output(text) => {
                 let mut rows = vec![];
                 for line in text.split('\n') {
                     let plain = markdown::clean(line);
-                    if plain.width() < columns {
+                    if plain.width() < inner {
                         rows.push(line.to_string());
                     } else {
-                        rows.extend(markdown::literal(&plain, columns.saturating_sub(1)));
+                        rows.extend(markdown::literal(&plain, inner.saturating_sub(1)));
                     }
                 }
                 rows
             }
         };
+        for row in &mut self.rows {
+            if !row.is_empty() {
+                row.insert_str(0, &" ".repeat(shift));
+            }
+        }
     }
 }
 
@@ -230,6 +240,40 @@ impl Timeline {
         self.push(Content::Reply(activity::Reply::new(events, self.mode)));
     }
 
+    /// Whether every check passes, for the light in the footer. None before a
+    /// check has run, and after a file has changed since the last one.
+    pub fn checks(&self) -> Option<bool> {
+        let mut states = BTreeMap::new();
+        let mut stale = false;
+        for block in &self.blocks {
+            let Content::Reply(reply) = &block.content else {
+                continue;
+            };
+            for event in reply.events() {
+                match &event.kind {
+                    EventKind::Watch { name, state, .. } => {
+                        states.insert(name.as_str(), *state);
+                        stale = false;
+                    }
+                    EventKind::StepEnd {
+                        change: Some(_), ..
+                    } => stale = true,
+                    _ => {}
+                }
+            }
+        }
+        if states.values().any(|s| *s == WatchState::Fail) {
+            (!stale).then_some(false)
+        } else {
+            (!stale && !states.is_empty() && states.values().all(|s| *s == WatchState::Pass))
+                .then_some(true)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
     pub fn live_events(&self) -> &[Event] {
         match self.live.map(|i| &self.blocks[i].content) {
             Some(Content::Reply(reply)) => reply.events(),
@@ -266,7 +310,7 @@ impl Timeline {
         let Content::Reply(reply) = &mut block.content else {
             unreachable!()
         };
-        reply.complete(self.mode);
+        reply.complete();
         block.width = 0;
         self.targets.retain(|t| t.block != id);
         let keep_heading = self.focus.filter(|(block, _)| *block == id);
@@ -317,11 +361,7 @@ impl Timeline {
         } else if let Content::Reply(reply) = &mut block.content {
             reply.activate(action);
             block.width = 0;
-            let heading = match action {
-                Action::Thought => Action::Thought,
-                _ => Action::Tools,
-            };
-            self.focus = Some((id, Some(heading)));
+            self.focus = Some((id, Some(Action::Tools)));
             self.reveal = match action {
                 Action::Output(i) => Some((id, Action::Tool(i))),
                 _ => Some((id, action)),
@@ -431,11 +471,7 @@ impl Timeline {
                 // the pointer. Reveal at least the top of a long result.
                 // A section heading reveals the beginning of its own section,
                 // never a different disclosure farther down the same reply.
-                let limit = if matches!(action, Action::Thought | Action::Tools) {
-                    9
-                } else {
-                    18
-                };
+                let limit = if action == Action::Tools { 9 } else { 18 };
                 let show = (next - at + 1).min(limit);
                 anchor = Some((total + at, show));
             }
@@ -457,7 +493,6 @@ impl Timeline {
         self.start = start;
         self.top = (start < self.max_start).then_some(start);
         let mut painted = String::new();
-        let frame_ink = activity::FrameInk::new(paint);
         let mut offset = 0;
         // Pin the phase only while the viewport begins inside its own live
         // details. Scrolling back to an older reply doesn't move that reply.
@@ -517,7 +552,6 @@ impl Timeline {
                     };
                     let key_focus = self.keyboard == Some((block, action));
                     let hot = key_focus || self.hover.is_some_and(|pos| target.contains(pos));
-                    let color = if hot { "38;5;231" } else { "38;5;246" };
                     if action == Action::CommandDetails {
                         // The chip already owns its background and text styles.
                         if key_focus && paint.on {
@@ -527,11 +561,10 @@ impl Timeline {
                         if key_focus && paint.on {
                             painted.push_str("\x1b[24m");
                         }
-                    } else if let Some(label) = row.strip_prefix("  │") {
-                        painted.push_str(&frame_ink.guide("  │"));
-                        painted.push_str(&paint.wrap(color, label));
+                    } else if hot && paint.on {
+                        painted.push_str(&under_pointer(row));
                     } else {
-                        painted.push_str(&paint.wrap(color, row));
+                        painted.push_str(row);
                     }
                     self.targets.push(target);
                 } else {
@@ -545,103 +578,53 @@ impl Timeline {
     }
 }
 
-pub(super) fn banner(
-    version: &str,
-    footer: &[String],
-    columns: usize,
-    paint: &Paint,
-) -> Vec<String> {
-    let muted = |s: &str| paint.wrap("38;5;249", s);
-    let accent = |s: &str| paint.wrap(&format!("1;38;5;{ACCENT}"), s);
-    let edge = |s: &str| paint.wrap(&format!("38;5;{ACCENT}"), s);
-    let inline = |index| {
-        let value: &String = footer.get(index)?;
-        let value = markdown::clean(value);
-        let value = value
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>();
-        (!value.trim().is_empty()).then_some(value)
-    };
-    let title = format!("Sage {version}");
-    let fields = [("model  ", inline(0)), ("folder ", inline(3))];
-    let mut rows = vec![String::new()];
-    // Two cells of margin, two borders, two padding cells and one free cell
-    // at the right edge. Cap the box so it stays compact on large terminals.
-    let max_inside = columns.saturating_sub(7).min(71);
-    if max_inside >= 13 {
-        let inside = fields
-            .iter()
-            .filter_map(|(label, value)| Some(label.width() + value.as_ref()?.width()))
-            .max()
-            .unwrap_or_default()
-            .max(title.width())
-            .min(max_inside);
-        let horizontal = "─".repeat(inside + 2);
-        rows.push(format!("  {}", edge(&format!("╭{horizontal}╮"))));
-        let mut row = |plain: &str, styled: String| {
-            let pad = " ".repeat(inside.saturating_sub(plain.width()));
-            rows.push(format!("  {} {styled}{pad} {}", edge("│"), edge("│")));
-        };
-        let title = markdown::clip(&title, inside);
-        row(title, accent(title));
-        for (label, value) in fields {
-            let Some(value) = value else { continue };
-            let value_width = inside.saturating_sub(label.width());
-            let lines = markdown::literal(&value, value_width);
-            for (i, line) in lines.iter().take(2).enumerate() {
-                let text = if i == 1 && lines.len() > 2 {
-                    format!("{}…", markdown::clip(line, value_width - 1))
-                } else {
-                    line.clone()
-                };
-                let prefix = if i == 0 { label } else { "       " };
-                row(
-                    &format!("{prefix}{text}"),
-                    format!("{}{text}", muted(prefix)),
-                );
-            }
-        }
-        rows.push(format!("  {}", edge(&format!("╰{horizontal}╯"))));
+/// A soft band behind a row that a click or F2 would open.
+fn under_pointer(row: &str) -> String {
+    let indent = row.len() - row.trim_start_matches(' ').len();
+    let band = format!("\x1b[{}m", theme::HOVER_BACK.bg());
+    format!(
+        "{}{band}{}\x1b[0m",
+        &row[..indent],
+        row[indent..].replace("\x1b[0m", &format!("\x1b[0m{band}"))
+    )
+}
+
+/// The top of the screen: name, version and the folder being worked on.
+pub(super) fn header(version: &str, folder: &str, columns: usize, paint: &Paint) -> Vec<String> {
+    let grid = theme::grid(columns);
+    let title = format!("sage  {version}");
+    let folder: String = markdown::clean(folder)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let mut row = if title.width() <= grid {
+        format!(
+            "{}{}  {}",
+            theme::indent(columns),
+            theme::strong(paint, theme::SAGE, "sage"),
+            theme::tint(paint, theme::DIM, version)
+        )
     } else {
-        // Keep the text readable even if there is no room for side borders.
-        let width = columns.saturating_sub(3);
-        rows.push(format!("  {}", accent(markdown::clip(&title, width))));
-        for (label, value) in fields {
-            if let Some(value) = value {
-                rows.push(format!(
-                    "  {}",
-                    muted(markdown::clip(&format!("{label}{value}"), width))
-                ));
-            }
+        format!(
+            "{}{}",
+            theme::indent(columns),
+            theme::strong(paint, theme::SAGE, markdown::clip("sage", grid))
+        )
+    };
+    // A long folder keeps its last name; no room at all, and it is left out.
+    let room = grid.saturating_sub(title.width() + 2);
+    let folder = match folder.rsplit_once(std::path::MAIN_SEPARATOR) {
+        Some((_, last)) if folder.width() > room => {
+            format!("…{}{last}", std::path::MAIN_SEPARATOR)
         }
+        _ => folder,
+    };
+    let folder = theme::fit(&folder, room);
+    if room >= 4 && !folder.is_empty() {
+        row.push_str(&" ".repeat(grid - title.width() - folder.width()));
+        row.push_str(&theme::tint(paint, theme::MUTED, &folder));
     }
-    rows.push(String::new());
-    let width = columns.saturating_sub(6);
-    let mut help = String::from("    ");
-    let mut used = 0;
-    for (key, action) in [
-        ("/", "commands"),
-        ("@", "attach file"),
-        ("!", "shell"),
-        ("/help", "shortcuts"),
-    ] {
-        let len = key.len() + 1 + action.len();
-        if used > 0 && used + 4 + len > width {
-            break;
-        }
-        if used > 0 {
-            help.push_str("    ");
-            used += 4;
-        }
-        help.push_str(&format!("{} {}", accent(key), muted(action)));
-        used += len;
-    }
-    if columns >= 18 {
-        rows.push(help);
-    }
-    rows.push(String::new());
-    rows
+    vec![String::new(), row, String::new(), String::new()]
 }
 
 #[cfg(test)]
@@ -651,42 +634,23 @@ mod tests {
     use sage_core::events::{EventKind, FinishStatus};
 
     #[test]
-    fn header_is_compact_and_the_rounded_borders_align_after_wrapping() {
-        let footer = [
-            "muse-glimmer-1.5-30b-iq2m-dflash via muse-3060-local".into(),
-            "effort max".into(),
-            "permissions ask".into(),
-            "~/workspace/日本語/very-long-workspace-folder".into(),
-        ];
-        for columns in [21, 33, 48, 100, 220] {
+    fn the_header_is_one_row_with_the_folder_at_the_right_edge() {
+        let folder = "~/workspace/日本語/very-long-workspace-folder";
+        for columns in [6, 12, 21, 33, 48, 100, 220] {
             for color in [false, true] {
-                let screen: Vec<_> = banner("0.4.7", &footer, columns, &Paint { on: color })
+                let rows: Vec<_> = header("0.4.9", folder, columns, &Paint { on: color })
                     .iter()
                     .map(|line| markdown::clean(line))
                     .collect();
-                assert!(
-                    screen.iter().all(|line| line.width() < columns),
-                    "{screen:?}"
-                );
-                let top = &screen[1];
-                assert!(top.starts_with("  ╭") && top.ends_with('╮'));
-                let bottom = screen.iter().position(|line| line.ends_with('╯')).unwrap();
-                assert!(bottom <= 7 && top.width() <= 77, "{screen:?}");
-                for line in &screen[2..bottom] {
-                    assert!(
-                        line.starts_with("  │ ") && line.ends_with(" │"),
-                        "{screen:?}"
+                assert_eq!(rows.len(), 4);
+                assert!(rows.iter().all(|row| row.width() < columns), "{rows:?}");
+                if columns >= 100 {
+                    assert!(rows[1].trim_start().starts_with("sage  0.4.9 "));
+                    assert!(rows[1].ends_with(folder), "{rows:?}");
+                    assert_eq!(
+                        rows[1].width(),
+                        theme::margin(columns) + theme::grid(columns)
                     );
-                    assert_eq!(line.width(), top.width());
-                }
-                assert_eq!(top.width(), screen[bottom].width());
-                let content = screen[2..bottom].join("\n");
-                assert!(content.contains("Sage 0.4.7"));
-                assert!(content.contains("model"));
-                assert!(content.contains("folder"));
-                assert!(!content.contains('◆'));
-                if columns == 100 {
-                    assert!(content.contains(&footer[0]) && content.contains(&footer[3]));
                 }
             }
         }
@@ -731,6 +695,10 @@ mod tests {
     }
     fn view(t: &mut Timeline, cols: usize, rows: usize) -> String {
         t.render(&[], cols, rows, &Paint { on: true }, None)
+    }
+    /// The rows as a reader sees them.
+    fn seen(t: &mut Timeline, cols: usize, rows: usize) -> String {
+        markdown::clean(&view(t, cols, rows))
     }
 
     fn step(idx: u32, result: Option<sage_core::tools::StepStatus>) -> Event {
@@ -810,7 +778,7 @@ mod tests {
         assert!(thinking.find("Thinking").unwrap() < thinking.find("1 tool · live").unwrap());
         assert_eq!(spinning, thinking.replace('⠋', "⠙"));
         assert!(t.targets == targets);
-        assert!(spinning.contains("Thought for"));
+        assert!(spinning.contains("answer previous"));
         assert!(t.render(&[], 48, 20, &p, None).contains("1 tool · live"));
         let narrow = t.render(&[], 23, 2, &p, Some("  ⠋  Thinking · 1s"));
         assert!(narrow.find("Thinking").unwrap() < narrow.find("1 tool").unwrap());
@@ -818,64 +786,53 @@ mod tests {
         t.record(step(0, Some(sage_core::tools::StepStatus::Ok)));
         t.finish_live();
         let done = t.render(&[], 48, 20, &p, None);
-        assert!(done.contains("Used 1 tool") && !done.contains("Thinking"));
+        assert!(done.contains("▶  1 tool") && !done.contains("Thinking"));
+    }
+
+    /// A reply with one finished step, named after the reply.
+    fn tooled(name: &str) -> Vec<Event> {
+        let mut events = reply(name);
+        let mut start = step(0, None);
+        if let EventKind::StepStart { summary, .. } = &mut start.kind {
+            *summary = format!("run {name}");
+        }
+        events.insert(1, start);
+        events.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
+        events
     }
 
     #[test]
-    fn a_finished_reply_nests_tools_and_preserves_every_fold_at_small_widths() {
+    fn tools_fold_into_one_list_and_keep_open_rows_at_small_widths() {
         for columns in [24, 48, 96] {
             let mut t = Timeline::default();
-            let mut mixed = reply("first");
-            mixed.insert(1, step(0, None));
-            mixed.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
-            let last = mixed.last_mut().unwrap();
-            last.ts += 15_000; // Tool time must not become thinking time.
-            t.reply(mixed);
+            t.reply(tooled("first"));
             t.reply(reply("other"));
-            let closed = view(&mut t, columns, 24);
-            assert!(closed.contains("Thought for 1.4s") && !closed.contains("Used 1 tool"));
-            assert!(!closed.contains("details") && !closed.contains("cmd-0"));
-            assert!(!t.targets.iter().any(|x| x.action == Action::Tools));
+            let closed = seen(&mut t, columns, 24);
+            assert!(closed.contains("▶  1 tool"), "{closed}");
+            // Thinking is kept for /thinking, not shown in the reply.
+            assert!(!closed.contains("details first") && !closed.contains("run first"));
             let click = MouseEventKind::Down(MouseButton::Left);
-            let first_header = |t: &Timeline, action| {
+            let row = |t: &Timeline, action| {
                 t.targets
                     .iter()
                     .find(|x| x.block == 0 && x.action == action)
                     .unwrap()
                     .row
             };
-            t.mouse(hit(click, first_header(&t, Action::Thought)));
-            let thought = view(&mut t, columns, 24);
-            assert!(thought.contains("details first") && !thought.contains("details other"));
-            assert!(thought.contains("Used 1 tool") && !thought.contains("cmd-0"));
-            let child = thought
-                .lines()
-                .nth(first_header(&t, Action::Tools))
-                .unwrap();
-            assert!(markdown::clean(child).starts_with("  \u{2502} Used 1 tool"));
-            t.mouse(hit(click, first_header(&t, Action::Tools)));
-            let both = view(&mut t, columns, 24);
-            assert!(both.contains("details first") && both.contains("cmd-0"));
-            // F2 on a focused child toggles the child, not its parent.
+            let at = row(&t, Action::Tools);
+            t.mouse(hit(click, at));
+            let open = seen(&mut t, columns, 24);
+            assert!(open.contains("▼  1 tool") && open.contains("run first"));
+            assert!(!open.contains("result-0"));
+            let at = row(&t, Action::Tool(0));
+            t.mouse(hit(click, at));
+            assert!(seen(&mut t, columns, 24).contains("result-0"));
+            // F2 after a row folds the whole list, and brings it back as it was.
             t.toggle_focused();
-            assert!(!view(&mut t, columns, 24).contains("cmd-0"));
-            t.mouse(hit(click, first_header(&t, Action::Tools)));
-            let _ = view(&mut t, columns, 24);
-            t.mouse(hit(click, first_header(&t, Action::Tool(0))));
-            assert!(view(&mut t, columns, 24).contains("result-0"));
-            t.mouse(hit(click, first_header(&t, Action::Thought)));
-            let closed = view(&mut t, columns, 24);
-            assert!(!closed.contains("details") && !closed.contains("Used 1 tool"));
-            assert!(!closed.contains("result-0"));
-            assert!(
-                !t.targets
-                    .iter()
-                    .any(|x| matches!(x.action, Action::Tools | Action::Tool(_)))
-            );
+            let folded = seen(&mut t, columns, 24);
+            assert!(!folded.contains("run first") && !folded.contains("result-0"));
             t.toggle_focused();
-            let reopened = view(&mut t, columns, 24);
-            assert!(reopened.contains("details first") && reopened.contains("Used 1 tool"));
-            assert!(reopened.contains("result-0") && !reopened.contains("details other"));
+            assert!(seen(&mut t, columns, 24).contains("result-0"));
         }
     }
 
@@ -893,41 +850,43 @@ mod tests {
         assert!(closed.contains("1 tool · live") && !closed.contains("cmd-0"));
         let click = MouseEventKind::Down(MouseButton::Left);
         assert!(t.mouse(hit(click, t.targets[0].row)));
-        let opened = view(&mut t, 82, 50);
-        assert!(opened.contains("Running cmd-0") && !opened.contains("Shell"));
-        assert!(!opened.contains("›_") && opened.contains("│"));
+        let opened = seen(&mut t, 82, 50);
+        assert!(opened.contains("◇  running cmd-0"), "{opened}");
+        assert!(!opened.contains("│"));
         assert!(t.mouse(hit(click, t.targets[1].row)));
-        let card = view(&mut t, 82, 50);
-        assert!(markdown::clean(&card).contains("Running │") && !card.contains("No output"));
+        let details = seen(&mut t, 82, 50);
+        assert!(details.contains("│  running") && !details.contains("No output"));
         t.output("status lookup".into());
         t.record(step(0, Some(StepStatus::Ok)));
         t.record(step(1, None));
-        let next = view(&mut t, 82, 50);
-        assert!(next.contains("result-0") && next.contains("Success"));
-        assert!(next.contains("Running cmd-1") && next.contains("2 tools · live"));
-        assert_eq!(next.matches("Shell").count(), 1);
+        let next = seen(&mut t, 82, 50);
+        assert!(next.contains("result-0") && next.contains("· ok"));
+        assert!(next.contains("running cmd-1") && next.contains("2 tools · live"));
         assert!(next.contains("status lookup"));
         t.record(step(1, Some(StepStatus::Surprise)));
         t.record(events.remove(0));
         let history = t.finish_live().to_vec();
-        let collapsed = view(&mut t, 82, 50);
-        assert!(collapsed.contains("answer done") && collapsed.contains("Thought for"));
-        assert!(!collapsed.contains("Used 2 tools") && !collapsed.contains("result-0"));
-        // Live focus was on a tool. After completion F2 finds its visible
-        // parent first; opening it restores the card opened while live.
-        t.toggle_focused();
-        let finished = view(&mut t, 82, 50);
-        assert_eq!(finished.matches("Used 2 tools").count(), 1);
+        // The list stays as the reader left it: open, with one row opened.
+        let finished = seen(&mut t, 82, 50);
+        assert_eq!(finished.matches("▼  2 tools").count(), 1, "{finished}");
         assert!(finished.contains("answer done") && finished.contains("result-0"));
-        assert!(!finished.contains("result-1") && !finished.contains("· live"));
-        let card = t
+        assert!(finished.contains("surprise") && finished.contains("got        result-1"));
+        assert!(!finished.contains("· live"));
+        t.toggle_focused();
+        let collapsed = seen(&mut t, 82, 50);
+        assert!(collapsed.contains("answer done") && collapsed.contains("▶  2 tools"));
+        assert!(!collapsed.contains("result-0") && !collapsed.contains("surprise"));
+        t.toggle_focused();
+        let _ = view(&mut t, 82, 50);
+        let row = t
             .targets
             .iter()
             .find(|target| target.action == Action::Tool(1))
-            .unwrap();
-        assert!(t.mouse(hit(click, card.row)));
+            .unwrap()
+            .row;
+        assert!(t.mouse(hit(click, row)));
         let both = view(&mut t, 82, 50);
-        assert!(both.contains("result-1") && both.contains("Surprise"));
+        assert!(both.contains("result-1") && both.contains("surprise"));
         let mut replay = Timeline::default();
         replay.set_mode(ToolView::Full);
         replay.message("test");
@@ -940,25 +899,22 @@ mod tests {
     }
 
     #[test]
-    fn no_thought_completed_and_error_replies_keep_tools_as_a_root() {
+    fn completed_and_error_replies_fold_their_tools() {
         for status in [FinishStatus::Done, FinishStatus::Error] {
             let mut t = Timeline::default();
             let mut mixed = reply("fixture");
-            if let EventKind::Model { reasoning, .. } = &mut mixed[0].kind {
-                *reasoning = "   ".into();
-            }
             if let EventKind::Finish { status: s, .. } = &mut mixed[1].kind {
                 *s = status;
             }
             mixed.insert(1, step(0, None));
             mixed.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
             t.reply(mixed);
-            let closed = view(&mut t, 48, 24);
-            assert!(closed.contains("Used 1 tool") && !closed.contains("Thought for"));
+            let closed = seen(&mut t, 48, 24);
+            assert!(closed.contains("▶  1 tool") && !closed.contains("cmd-0"));
             assert_eq!(t.targets[0].action, Action::Tools);
             t.toggle_focused();
-            let opened = view(&mut t, 48, 24);
-            assert!(opened.contains("cmd-0") && !opened.contains("Thought for"));
+            let opened = seen(&mut t, 48, 24);
+            assert!(opened.contains("cmd-0"));
             assert_eq!(
                 opened.contains("Stopped due to an error"),
                 status == FinishStatus::Error
@@ -972,31 +928,60 @@ mod tests {
         let mut t = Timeline::default();
         t.set_mode(ToolView::Full);
         t.record(step(0, None));
-        assert!(markdown::clean(&view(&mut t, 72, 32)).contains("Running │"));
-        assert!(t.mouse(hit(
-            MouseEventKind::Down(MouseButton::Left),
-            t.targets[0].row
-        )));
+        assert!(seen(&mut t, 72, 32).contains("running cmd-0"));
+        let row = t.targets[0].row;
+        assert!(t.mouse(hit(MouseEventKind::Down(MouseButton::Left), row)));
         t.record(step(0, Some(StepStatus::Ok)));
         t.record(step(1, None));
-        let folded = view(&mut t, 72, 32);
+        let folded = seen(&mut t, 72, 32);
         assert!(folded.contains("2 tools · live") && !folded.contains("cmd-"));
         t.record(step(1, Some(StepStatus::Denied)));
         t.record(step(2, None));
         t.finish_live();
-        let done = view(&mut t, 72, 32);
-        assert!(done.contains("Used 1 tool") && !done.contains("cmd-"));
+        let done = seen(&mut t, 72, 32);
+        assert!(done.contains("▶  1 tool") && !done.contains("cmd-"));
         t.toggle_focused();
-        let open = view(&mut t, 72, 32);
-        assert!(open.contains("result-0") && !open.contains("Running"));
+        let open = seen(&mut t, 72, 32);
+        assert!(open.contains("result-0") && !open.contains("running"));
         assert!(!open.contains("cmd-1") && !open.contains("cmd-2"));
         t.record(step(3, None));
         t.set_mode(ToolView::Compact);
-        let compact = view(&mut t, 72, 32);
+        let compact = seen(&mut t, 72, 32);
         assert!(compact.contains("1 tool · live") && !compact.contains("cmd-"));
         t.set_mode(ToolView::Full);
-        let full = view(&mut t, 72, 32);
-        assert!(full.contains("Running cmd-3") && full.contains("result-0"));
+        let full = seen(&mut t, 72, 32);
+        assert!(full.contains("running cmd-3") && full.contains("result-0"));
+    }
+
+    #[test]
+    fn the_check_light_goes_out_when_a_file_changes_after_the_check() {
+        use sage_core::watches::WatchChange;
+        let check = |state| Event {
+            seq: 9,
+            ts: 9,
+            kind: EventKind::Watch {
+                turn: 1,
+                name: "tests".into(),
+                cmd: "sh check.sh".into(),
+                state,
+                change: WatchChange::Changed,
+                detail: String::new(),
+            },
+        };
+        let mut t = Timeline::default();
+        assert_eq!(t.checks(), None);
+        t.record(check(WatchState::Fail));
+        assert_eq!(t.checks(), Some(false));
+        t.record(check(WatchState::Pass));
+        assert_eq!(t.checks(), Some(true));
+        let mut edit = step(1, Some(sage_core::tools::StepStatus::Ok));
+        if let EventKind::StepEnd { change, .. } = &mut edit.kind {
+            *change = Some(Default::default());
+        }
+        t.record(edit);
+        assert_eq!(t.checks(), None);
+        t.record(check(WatchState::Pass));
+        assert_eq!(t.checks(), Some(true));
     }
 
     #[test]
@@ -1004,30 +989,43 @@ mod tests {
         let mut t = Timeline::default();
         for name in ["apple", "pear"] {
             t.message(name);
-            t.reply(reply(name));
+            t.reply(tooled(name));
         }
         let closed = view(&mut t, 90, 35);
         assert_eq!(t.targets.len(), 2);
         let y = t.targets[0].row;
-        assert!(closed.lines().nth(y).unwrap().starts_with("\x1b[38;5;246m"));
+        let band = format!("\x1b[{}m", theme::HOVER_BACK.bg());
+        assert!(!closed.contains(&band));
         assert!(t.mouse(hit(MouseEventKind::Moved, y)));
         let hot = view(&mut t, 90, 35);
-        assert!(hot.lines().nth(y).unwrap().starts_with("\x1b[38;5;231m"));
+        for (i, (hot, closed)) in hot.lines().zip(closed.lines()).enumerate() {
+            assert_eq!(hot.contains(&band), i == y);
+            assert_eq!(markdown::clean(hot), markdown::clean(closed));
+        }
         assert!(!t.mouse(hit(MouseEventKind::Moved, y)));
         assert!(t.mouse(hit(MouseEventKind::Moved, y + 1)));
         assert_eq!(view(&mut t, 90, 35), closed);
         t.mouse(hit(MouseEventKind::Down(MouseButton::Right), y));
         assert_eq!(view(&mut t, 90, 35), hot);
         let left = MouseEventKind::Down(MouseButton::Left);
+        let second_list = |t: &Timeline| {
+            t.targets
+                .iter()
+                .filter(|target| target.action == Action::Tools)
+                .nth(1)
+                .unwrap()
+                .row
+        };
         assert!(t.mouse(hit(left, y)));
-        let first = view(&mut t, 90, 35);
-        assert!(first.contains("details apple") && !first.contains("details pear"));
-        assert!(t.mouse(hit(left, t.targets[1].row)));
-        let both = view(&mut t, 90, 35);
-        assert!(both.contains("details apple") && both.contains("details pear"));
+        let first = seen(&mut t, 90, 35);
+        assert!(first.contains("run apple") && !first.contains("run pear"));
+        let pear = second_list(&t);
+        assert!(t.mouse(hit(left, pear)));
+        let both = seen(&mut t, 90, 35);
+        assert!(both.contains("run apple") && both.contains("run pear"));
         assert!(t.mouse(hit(left, y)));
-        let second = view(&mut t, 90, 35);
-        assert!(!second.contains("details apple") && second.contains("details pear"));
+        let second = seen(&mut t, 90, 35);
+        assert!(!second.contains("run apple") && second.contains("run pear"));
         assert_eq!(second.matches("answer apple").count(), 1);
     }
 
@@ -1036,44 +1034,51 @@ mod tests {
         let mut t = Timeline::default();
         for name in ["apple", "pear"] {
             t.message(name);
-            t.reply(reply(name));
+            t.reply(tooled(name));
         }
         view(&mut t, 90, 35);
         t.next_control();
         t.toggle_focused();
-        assert!(view(&mut t, 90, 35).contains("details apple"));
+        assert!(seen(&mut t, 90, 35).contains("run apple"));
+        // Past the opened row, on to the other list.
+        t.next_control();
         t.next_control();
         t.toggle_focused();
-        let both = view(&mut t, 90, 35);
-        assert!(both.contains("details pear") && both.contains("details apple"));
+        let both = seen(&mut t, 90, 35);
+        assert!(both.contains("run pear") && both.contains("run apple"));
     }
+
     #[test]
     fn scrolling_and_reflow_regenerate_targets_for_visible_rows_only() {
         let mut t = Timeline::default();
         for i in 0..15 {
             t.message("A long message that wraps onto several rows in a narrow pane 漢字.");
-            t.reply(reply(&format!("item-{i:02}")));
+            t.reply(tooled(&format!("item-{i:02}")));
         }
-        let end = view(&mut t, 96, 11);
+        let end = seen(&mut t, 96, 11);
         assert!(end.contains("answer item-14") && !end.contains("answer item-00"));
         t.scroll(false, usize::MAX);
-        let start = view(&mut t, 32, 13);
-        assert!(start.contains("answer item-00"));
+        let start = seen(&mut t, 32, 13);
+        assert!(start.contains("answer item-00"), "{start}");
         let caption = t.targets[0].row;
         assert!(t.mouse(hit(MouseEventKind::Down(MouseButton::Left), caption)));
-        let first = view(&mut t, 32, 13);
-        assert!(first.contains("details item-00"));
+        let first = seen(&mut t, 32, 13);
+        assert!(first.contains("run item-00"), "{first}");
         assert_eq!(t.targets[0].row, caption);
         t.follow();
-        let bottom = view(&mut t, 90, 12);
+        let bottom = seen(&mut t, 90, 12);
         assert!(bottom.contains("answer item-14"));
-        assert!(!bottom.contains("details item-00"));
-        assert!(t.mouse(hit(
-            MouseEventKind::Down(MouseButton::Left),
-            t.targets.last().unwrap().row
-        )));
-        let open = view(&mut t, 90, 12);
-        assert!(open.contains("details item-14"));
-        assert!(open.lines().all(|l| markdown::clean(l).width() < 90));
+        assert!(!bottom.contains("run item-00"));
+        let last = t
+            .targets
+            .iter()
+            .rev()
+            .find(|target| target.action == Action::Tools)
+            .unwrap()
+            .row;
+        assert!(t.mouse(hit(MouseEventKind::Down(MouseButton::Left), last)));
+        let open = seen(&mut t, 90, 12);
+        assert!(open.contains("run item-14"), "{open}");
+        assert!(open.lines().all(|l| l.width() < 90));
     }
 }
