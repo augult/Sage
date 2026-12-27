@@ -29,6 +29,7 @@ pub(super) const RED: Tone = tone(224, 108, 117, 168);
 pub(super) const MARK: Tone = tone(246, 205, 145, 222);
 pub(super) const MARK_BACK: Tone = tone(67, 50, 26, 58);
 pub(super) const HOVER_BACK: Tone = tone(33, 35, 40, 235);
+pub(super) const SAGE_BACK: Tone = tone(37, 49, 40, 236);
 
 /// Set the window's ink, ground and cursor while the chat is open.
 pub(super) const GROUND: &str = "\x1b]10;#f1f1f2\x1b\\\x1b]11;#111214\x1b\\\x1b]12;#f1f1f2\x1b\\";

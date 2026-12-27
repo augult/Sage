@@ -59,7 +59,7 @@ class Window:
     def has(self,s):return self.wait(lambda g:any(s in r for r in g),s)
     def send(self,s):self.p.write(s)
     def cmd(self,s):self.send('\x1b[200~'+s+'\x1b[201~');time.sleep(.11);self.send('\r')
-    def key(self,name):self.send({'F2':'\x1bOQ','Down':'\x1b[B','Left':'\x1b[D','Right':'\x1b[C','Esc':'\x1b','Clear':'\x15'}[name])
+    def key(self,name):self.send({'F2':'\x1bOQ','Down':'\x1b[B','Left':'\x1b[D','Right':'\x1b[C','Up':'\x1b[A','Esc':'\x1b','Clear':'\x15'}[name])
     def close(self):
         self.p.close(force=True);self.reader.join(1)
 def main():
@@ -76,25 +76,23 @@ def main():
                     w.cmd('/help');w.has('Full help');w.has('/sessions')
                     assert not any('Click a tool' in r for r in w.grid())
                     w.key('F2');w.has('Quick help');w.key('F2');w.has('Full help')
-                    w.send('/');w.has('←→')
-                    w.wait(lambda g:any('/help' in r and '/new' in r for r in g), 'horizontal strip')
-                    w.key('Right');grid=w.has('start a new session')
-                    row=next(i for i,r in enumerate(grid) if '/help' in r and '/new' in r)
-                    assert 'start a' in grid[row+1] and any('browse' in r for r in grid[row+2:]), grid
-                    w.key('Left');w.has('commands and keys')
-                    w.key('Down');w.has('start a new session')
+                    w.send('/');w.has('\u2500 commands')
+                    w.wait(lambda g:any('/help' in g[i] and '/new' in g[i+1] and '\u2502' in g[i]
+                        for i in range(len(g)-1)), 'command list')
+                    w.key('Down');w.has('\u276f /new')
+                    w.key('Up');w.has('\u276f /help')
                     # A batch of characters can arrive as paste on ConPTY. Wait for the
                     # actual composer, then explicitly open the filtered menu (Tab).
                     # The quick-help transcript also contains this description, so require
-                    # the command-strip footer on the adjacent row before pressing Enter.
+                    # the list's keys below it before pressing Enter.
                     w.send('ses');w.wait(lambda g:any(r.strip() in ('> /ses', '\u276f /ses') for r in g),'filtered composer')
                     w.send('\t')
-                    w.wait(lambda g:any('/sessions' in g[i] and 'list recent sessions' in g[i+1]
-                        and any('Enter' in r and 'Esc' in r for r in g[i+2:i+4])
-                        for i in range(len(g)-2)), 'filtered command strip')
+                    w.wait(lambda g:any('\u276f /sessions' in g[i] and 'list recent sessions' in g[i]
+                        and any('Enter' in r and 'Esc' in r for r in g[i+1:i+4])
+                        for i in range(len(g))), 'filtered command list')
                     w.send('\r');w.has('no sessions yet')
-                    w.send('/');w.has('←→');w.key('Esc')
-                    w.wait(lambda g:not any('←→' in r for r in g) and any(r.strip() in ('> /', '\u276f /') for r in g), 'dismiss keeps draft')
+                    w.send('/');w.has('\u2500 commands');w.key('Esc')
+                    w.wait(lambda g:not any('\u2500 commands' in r for r in g) and any(r.strip() in ('> /', '\u276f /') for r in g), 'dismiss keeps draft')
                     w.key('Clear');time.sleep(.1)
                     assert Fixture.requests_seen==start,'a local control contacted the model fixture'
                     w.cmd('tool-check');w.has('thinking \u00b7');w.send('preserved draft');w.has('FIXTURE-ANSWER')
@@ -117,7 +115,7 @@ def main():
                             if action=='deny':assert not out.exists(),'F6 allowed a write'
                             else:assert out.read_text()=='fixture only','F5 did not allow fixture write'
                         print('Enter is inert on approval; F6 denied / F5 allowed a disposable local write.',flush=True)
-                    print(f'{cols} cols: real help toggle; horizontal command strip; draft while streaming; tool list; sessions; no provider for commands',flush=True)
+                    print(f'{cols} cols: real help toggle; command list; draft while streaming; tool list; sessions; no provider for commands',flush=True)
                 finally:w.close()
     finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':main()

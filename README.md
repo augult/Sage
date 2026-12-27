@@ -82,7 +82,7 @@ $ sage
 | `/update` | Check the latest stable official release. On recognized Windows portable CLI installs, `/update install v<version>` verifies and stages the exact release, and `/update cancel` discards it. Quit Sage normally to apply a staged update. Custom builds (including versioned <code>installed/&lt;hash&gt;</code> folders) use the official download page; Sage never overwrites these in place. |
 | `/permissions ask`, `/permissions auto` | Change the permission mode immediately, even during a reply, and save it for all chat folders. Auto continues ordinary waiting steps; steps that require approval in Auto still wait. Use `--ask` to ask for this launch only. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
-| Click a gray activity row | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
+| Click a reply’s tool count | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
 | `/tools compact` | Start collapsed. Each result previews five output lines. Click Show more for the rest. |
 | `/tools full` | Open the lists and result cards automatically. Both modes also update earlier replies and are saved per Sage profile. Use /tools to see the current mode. |
 | `/thinking [reply]` | Show recorded thinking separately for the latest or a numbered reply. |
@@ -91,7 +91,7 @@ $ sage
 | `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
 | `/copy [reply]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
-| `/` | Open the command strip. Type to filter, use Left/Right to browse, and read the selected command’s description below it. |
+| `/` | Open the command list. Type to filter, use Up/Down to browse, and press Enter to pick one. |
 | `/sessions`, `/resume <id>` | Browse recent sessions by local date. Use Up/Down to scroll, `/` to search titles and folders, Enter to resume, and Esc to close. Sessions survive restarts; `sage -c` continues the last one in a folder. |
 | `/rename <title>` | Set a title explicitly. New terminal sessions get a short local title from the first meaningful message, without a model request. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |

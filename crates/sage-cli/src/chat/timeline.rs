@@ -589,42 +589,93 @@ fn under_pointer(row: &str) -> String {
     )
 }
 
-/// The top of the screen: name, version and the folder being worked on.
-pub(super) fn header(version: &str, folder: &str, columns: usize, paint: &Paint) -> Vec<String> {
-    let grid = theme::grid(columns);
+/// The box at the top of the chat: the version, then the model the next
+/// message goes to and the folder it works in.
+pub(super) fn header(
+    version: &str,
+    model: Option<&str>,
+    folder: &str,
+    columns: usize,
+    paint: &Paint,
+) -> Vec<String> {
+    let clean = |text: &str| -> String {
+        markdown::clean(text)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect()
+    };
+    let indent = theme::indent(columns);
     let title = format!("sage  {version}");
-    let folder: String = markdown::clean(folder)
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    let mut row = if title.width() <= grid {
-        format!(
-            "{}{}  {}",
-            theme::indent(columns),
-            theme::strong(paint, theme::SAGE, "sage"),
-            theme::tint(paint, theme::DIM, version)
-        )
-    } else {
-        format!(
-            "{}{}",
-            theme::indent(columns),
-            theme::strong(paint, theme::SAGE, markdown::clip("sage", grid))
-        )
+    let fields = [
+        ("model   ", model.map(clean).unwrap_or_default()),
+        ("folder  ", clean(folder)),
+    ];
+    let fields = fields.into_iter().filter(|(_, value)| !value.is_empty());
+    let name = theme::strong(paint, theme::SAGE, "sage");
+    let number = theme::tint(paint, theme::DIM, version);
+    let label = |text: &str| theme::tint(paint, theme::MUTED, text);
+    let told = |value: &str| {
+        let tone = if value.starts_with("no key") {
+            theme::AMBER
+        } else {
+            theme::BODY
+        };
+        theme::tint(paint, tone, value)
     };
-    // A long folder keeps its last name; no room at all, and it is left out.
-    let room = grid.saturating_sub(title.width() + 2);
-    let folder = match folder.rsplit_once(std::path::MAIN_SEPARATOR) {
-        Some((_, last)) if folder.width() > room => {
-            format!("…{}{last}", std::path::MAIN_SEPARATOR)
+    // Outside the text: the margins, two borders, two cells of padding on each
+    // side and the last column of the terminal, which stays free.
+    let most = columns
+        .saturating_sub(2 * theme::margin(columns) + 7)
+        .min(70);
+    let mut rows = vec![String::new()];
+    if most >= 16 {
+        let fields = fields
+            .map(|(key, value)| {
+                let room = most - key.width();
+                // A long folder keeps its last name.
+                let value = match value.rsplit_once(std::path::MAIN_SEPARATOR) {
+                    Some((_, last)) if key.starts_with("folder") && value.width() > room => {
+                        format!("…{}{last}", std::path::MAIN_SEPARATOR)
+                    }
+                    _ => value,
+                };
+                (key, theme::fit(&value, room))
+            })
+            .collect::<Vec<_>>();
+        let inside = fields
+            .iter()
+            .map(|(key, value)| key.width() + value.width())
+            .fold(title.width(), usize::max);
+        let edge = |text: &str| theme::tint(paint, theme::SAGE, text);
+        let bar = "─".repeat(inside + 4);
+        let row = |width: usize, text: String| {
+            let pad = " ".repeat(inside.saturating_sub(width));
+            format!("{indent}{}  {text}{pad}  {}", edge("│"), edge("│"))
+        };
+        rows.push(format!("{indent}{}", edge(&format!("╭{bar}╮"))));
+        rows.push(row(title.width(), format!("{name}  {number}")));
+        for (key, value) in fields {
+            rows.push(row(
+                key.width() + value.width(),
+                format!("{}{}", label(key), told(&value)),
+            ));
         }
-        _ => folder,
-    };
-    let folder = theme::fit(&folder, room);
-    if room >= 4 && !folder.is_empty() {
-        row.push_str(&" ".repeat(grid - title.width() - folder.width()));
-        row.push_str(&theme::tint(paint, theme::MUTED, &folder));
+        rows.push(format!("{indent}{}", edge(&format!("╰{bar}╯"))));
+    } else {
+        // No room for a box: the same lines without one.
+        let width = columns.saturating_sub(theme::margin(columns) + 1);
+        rows.push(if title.width() <= width {
+            format!("{indent}{name}  {number}")
+        } else {
+            format!("{indent}{}", markdown::clip("sage", width))
+        });
+        for (key, value) in fields {
+            let line = theme::fit(&format!("{key}{value}"), width);
+            rows.push(format!("{indent}{}", label(&line)));
+        }
     }
-    vec![String::new(), row, String::new(), String::new()]
+    rows.push(String::new());
+    rows
 }
 
 #[cfg(test)]
@@ -634,26 +685,38 @@ mod tests {
     use sage_core::events::{EventKind, FinishStatus};
 
     #[test]
-    fn the_header_is_one_row_with_the_folder_at_the_right_edge() {
+    fn the_box_at_the_top_holds_the_version_model_and_folder() {
         let folder = "~/workspace/日本語/very-long-workspace-folder";
-        for columns in [6, 12, 21, 33, 48, 100, 220] {
+        let model = Some("deepseek-v4.1-flash via custom");
+        for columns in [6, 12, 21, 27, 33, 48, 100, 220] {
             for color in [false, true] {
-                let rows: Vec<_> = header("0.4.9", folder, columns, &Paint { on: color })
+                let rows: Vec<_> = header("0.4.9", model, folder, columns, &Paint { on: color })
                     .iter()
                     .map(|line| markdown::clean(line))
                     .collect();
-                assert_eq!(rows.len(), 4);
                 assert!(rows.iter().all(|row| row.width() < columns), "{rows:?}");
                 if columns >= 100 {
-                    assert!(rows[1].trim_start().starts_with("sage  0.4.9 "));
-                    assert!(rows[1].ends_with(folder), "{rows:?}");
-                    assert_eq!(
-                        rows[1].width(),
-                        theme::margin(columns) + theme::grid(columns)
+                    assert_eq!(rows.len(), 7, "{rows:?}");
+                    assert!(rows[1].trim_start().starts_with('╭'));
+                    assert!(rows[2].contains("sage  0.4.9"));
+                    assert!(rows[3].contains("model   deepseek-v4.1-flash via custom"));
+                    assert!(rows[4].contains("folder  ~/workspace/"));
+                    assert!(rows[5].trim_start().starts_with('╰'));
+                }
+                // Where there is a box, its right edge lines up.
+                if rows[1].contains('╭') {
+                    assert!(
+                        rows[1..rows.len() - 1]
+                            .iter()
+                            .all(|row| row.width() == rows[1].width()),
+                        "{rows:?}"
                     );
                 }
             }
         }
+        let paint = Paint { on: false };
+        let without = header("0.4.9", None, "~/a", 60, &paint).join("\n");
+        assert!(!without.contains("model"), "{without}");
     }
 
     fn hit(kind: MouseEventKind, row: usize) -> MouseEvent {

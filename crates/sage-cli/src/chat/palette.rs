@@ -1,46 +1,43 @@
 //! Own the cells we draw, but let Reedline accept completions and edit spans.
-use super::{ACCENT, MENU_ROWS, hint_keys, listing, markdown};
+use super::{MENU_ROWS, hint_keys, listing, markdown, theme};
 use reedline::{Completer, Editor, IdeMenu, Menu, MenuEvent, MenuSettings, Painter, Suggestion};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use unicode_width::UnicodeWidthStr;
+
+/// Commands shown at once; the rest scroll into view.
+const LIST_ROWS: usize = 8;
+/// The widest the inside of the list gets.
+const MAX_INSIDE: usize = 70;
+/// Narrower than this, the list goes without a border.
+const MIN_INSIDE: usize = 14;
 
 pub(super) struct Palette {
     inner: IdeMenu,
     selected: usize,
     columns: usize,
-    command_strip: Arc<AtomicBool>,
+    screen_rows: usize,
+    /// Completing a command name: the list gets a title and its own keys.
+    commands: bool,
 }
 impl Palette {
-    pub fn new(inner: IdeMenu, command_strip: Arc<AtomicBool>) -> Self {
+    pub fn new(inner: IdeMenu) -> Self {
         Self {
             inner,
             selected: 0,
             columns: 80,
-            command_strip,
+            screen_rows: 24,
+            commands: false,
         }
     }
-    fn visible(&self, n: usize) -> (usize, usize) {
-        let n = n.min(usize::from(MENU_ROWS)).min(self.get_values().len());
-        if n == 0 {
-            return (0, 0);
-        }
-        (self.selected.saturating_add(1).saturating_sub(n), n)
+    fn frame(&self, columns: usize, lines: u16) -> Frame {
+        Frame::new(
+            self.get_values().len(),
+            self.selected,
+            columns,
+            lines,
+            self.screen_rows,
+            self.commands,
+        )
     }
-}
-fn label_width(vals: &[Suggestion], stacked: bool, width: usize) -> usize {
-    vals.iter()
-        .map(|v| super::listing::inline(&v.value).width())
-        .max()
-        .unwrap_or(1)
-        .min(if stacked {
-            width.saturating_sub(4)
-        } else {
-            width.saturating_sub(6) / 2
-        })
-        .max(1)
 }
 impl Menu for Palette {
     fn settings(&self) -> &MenuSettings {
@@ -52,7 +49,7 @@ impl Menu for Palette {
     fn set_active(&mut self, a: bool) {
         self.inner.set_active(a);
         if !a {
-            self.command_strip.store(false, Ordering::Relaxed);
+            self.commands = false;
         }
     }
     fn clear_input(&mut self) {
@@ -72,7 +69,7 @@ impl Menu for Palette {
             _ => 0,
         };
         if matches!(event, MenuEvent::Deactivate) {
-            self.command_strip.store(false, Ordering::Relaxed);
+            self.commands = false;
         }
         self.inner.menu_event(event);
     }
@@ -92,24 +89,18 @@ impl Menu for Palette {
     fn update_working_details(&mut self, e: &mut Editor, c: &mut dyn Completer, p: &Painter) {
         self.inner.update_working_details(e, c, p);
         self.columns = usize::from(p.screen_width());
+        self.screen_rows = usize::from(p.screen_height());
         self.selected = self
             .selected
             .min(self.inner.get_values().len().saturating_sub(1));
         self.inner.set_selection(self.selected);
-        self.command_strip.store(
-            is_command_draft(e.get_buffer()) && !self.inner.get_values().is_empty(),
-            Ordering::Relaxed,
-        );
+        self.commands = is_command_draft(e.get_buffer());
     }
     fn replace_in_buffer(&self, e: &mut Editor) {
         self.inner.replace_in_buffer(e);
     }
-    fn menu_required_lines(&self, columns: u16) -> u16 {
-        if self.command_strip.load(Ordering::Relaxed) {
-            return STRIP_ROWS;
-        }
-        let n = self.get_values().len().min(usize::from(MENU_ROWS));
-        (n + usize::from(n > 0 && columns < 58)) as u16
+    fn menu_required_lines(&self, _columns: u16) -> u16 {
+        list_rows(self.get_values().len(), self.screen_rows, self.commands) as u16
     }
     fn get_values(&self) -> &[Suggestion] {
         self.inner.get_values()
@@ -133,243 +124,231 @@ impl Menu for Palette {
         self.inner.set_cursor_pos(p);
     }
     fn menu_string(&self, lines: u16, ansi: bool) -> String {
-        if self.command_strip.load(Ordering::Relaxed) {
-            return strip_text(self.get_values(), self.selected, self.columns, lines, ansi);
-        }
-        let room = usize::from(lines);
-        let width = self.columns.saturating_sub(1);
-        let stacked = self.columns < 58 && room >= 2;
-        let (start, n) = self.visible(room.saturating_sub(usize::from(stacked)));
-        let vals = &self.get_values()[start..start + n];
-        let title_width = label_width(vals, stacked, width);
-        let mut rows = vec![];
-        for (r, value) in vals.iter().enumerate() {
-            let sel = r + start == self.selected;
-            let name = super::listing::inline(&value.value);
-            let name = markdown::clip(&name, title_width);
-            let text = format!(
-                " {} {name}{}",
-                if sel { "›" } else { " " },
-                " ".repeat(title_width.saturating_sub(name.width()))
-            );
-            let text = markdown::clip(&text, width);
-            let mut row = if ansi {
-                format!(
-                    "\x1b[{}38;5;{ACCENT}m{text}\x1b[0m",
-                    if sel { "48;5;236;1;" } else { "" }
-                )
-            } else {
-                text.to_string()
-            };
-            if sel && let Some(note) = value.description.as_deref() {
-                let note = super::listing::inline(note);
-                let col = if stacked { 3 } else { text.width() + 3 };
-                if col < width {
-                    let note = markdown::clip(&note, width - col);
-                    let note = if ansi {
-                        format!("\x1b[38;5;249m{note}\x1b[0m")
-                    } else {
-                        note.to_string()
-                    };
-                    if stacked {
-                        rows.push(row);
-                        row = format!("   {note}");
-                    } else {
-                        row.push_str("   ");
-                        row.push_str(&note);
-                    }
-                }
-            }
-            rows.push(row);
-        }
-        rows.join("\r\n")
+        list_text(
+            self.get_values(),
+            self.selected,
+            &self.frame(self.columns, lines),
+            self.columns,
+            ansi,
+        )
     }
     fn selection_at(&self, column: u16, row: u16, columns: u16, lines: u16) -> Option<usize> {
-        if self.command_strip.load(Ordering::Relaxed) {
-            return strip_selection_at(
-                self.get_values(),
-                self.selected,
-                column,
-                row,
-                columns,
-                lines,
-            );
-        }
-        let stacked = columns < 58 && lines >= 2;
-        let (start, n) = self.visible(usize::from(lines).saturating_sub(usize::from(stacked)));
-        let mut r = usize::from(row);
-        let pos = self.selected.saturating_sub(start);
-        if stacked
-            && self
-                .get_values()
-                .get(self.selected)
-                .is_some_and(|s| s.description.is_some())
-            && r > pos
-        {
-            if r == pos + 1 {
-                return None;
-            }
-            r -= 1;
-        }
-        let v = self.get_values().get(start + r)?;
-        let width = usize::from(columns.saturating_sub(1));
-        let titles = label_width(&self.get_values()[start..start + n], stacked, width);
-        let size = super::listing::inline(&v.value).width().min(titles);
-        (r < n && (1..(3 + size).min(width)).contains(&usize::from(column))).then_some(start + r)
+        let columns = usize::from(columns);
+        self.frame(columns, lines)
+            .entry_at(usize::from(column), usize::from(row), columns)
     }
 }
-
-// Aligned to terminal cells, with Reedline still owning completion and focus.
-const STRIP_ROWS: u16 = 5;
-const TAB_GAP: usize = 2;
 
 pub(super) fn is_command_draft(line: &str) -> bool {
     line.strip_prefix('/')
         .is_some_and(|rest| !rest.starts_with('/') && !rest.contains(char::is_whitespace))
 }
-struct StripTab {
-    index: usize,
-    column: usize,
-    label: String,
-}
-fn strip_indent(width: usize) -> usize {
-    if width >= 18 {
-        4
-    } else if width >= 6 {
-        1
+
+/// Entries shown at once out of `count`. A short screen shows fewer commands,
+/// so that the conversation above stays in view.
+fn shown(count: usize, screen_rows: usize, commands: bool) -> usize {
+    let most = if commands {
+        screen_rows.saturating_sub(14).clamp(3, LIST_ROWS)
     } else {
-        0
+        usize::from(MENU_ROWS)
+    };
+    count.min(most)
+}
+
+/// Rows the list takes under the input: its entries, the border around them,
+/// and for commands the keys.
+pub(super) fn list_rows(count: usize, screen_rows: usize, commands: bool) -> usize {
+    match shown(count, screen_rows, commands) {
+        0 => 0,
+        entries => entries + 2 + usize::from(commands),
     }
 }
-fn strip_tabs(values: &[Suggestion], selected: usize, columns: usize) -> Vec<StripTab> {
-    let width = columns.saturating_sub(1);
-    let indent = strip_indent(width);
-    let budget = width.saturating_sub(indent);
-    if budget < 3 || selected >= values.len() {
-        return Vec::new();
+
+/// Where each part of the list goes in the rows Reedline gives it.
+struct Frame {
+    count: usize,
+    /// The first entry in view, and how many are.
+    start: usize,
+    entries: usize,
+    /// Whether there is room for a border, and the cells between its sides.
+    boxed: bool,
+    inside: usize,
+    commands: bool,
+    keys: bool,
+}
+
+impl Frame {
+    fn new(
+        count: usize,
+        selected: usize,
+        columns: usize,
+        lines: u16,
+        screen_rows: usize,
+        commands: bool,
+    ) -> Self {
+        let lines = usize::from(lines);
+        // The last column of the terminal stays free.
+        let free = columns.saturating_sub(theme::margin(columns) + 1);
+        let wanted = shown(count, screen_rows, commands);
+        let boxed = free >= MIN_INSIDE + 2 && lines >= 3 && wanted > 0;
+        let keys = boxed && commands && lines >= 4;
+        let entries = if boxed {
+            wanted.min(lines - 2 - usize::from(keys))
+        } else {
+            wanted.min(lines)
+        };
+        Self {
+            count,
+            start: (selected + 1).saturating_sub(entries),
+            entries,
+            boxed,
+            inside: if boxed {
+                (free - 2).min(MAX_INSIDE)
+            } else {
+                free
+            },
+            commands,
+            keys,
+        }
     }
+
+    /// The entry drawn at a cell of the list.
+    fn entry_at(&self, column: usize, row: usize, columns: usize) -> Option<usize> {
+        let border = usize::from(self.boxed);
+        let row = row.checked_sub(border)?;
+        let left = theme::margin(columns) + border;
+        (row < self.entries && (left..left + self.inside).contains(&column))
+            .then_some(self.start + row)
+    }
+}
+
+/// `<id>  continue a stored session` as what the command takes and what it does.
+fn split_note(note: &str) -> (&str, &str) {
+    match note.split_once("  ") {
+        Some((args, about)) if args.starts_with(['<', '[']) => (args, about),
+        _ => ("", note),
+    }
+}
+
+/// The completions, one to a row.
+fn list_text(
+    values: &[Suggestion],
+    selected: usize,
+    frame: &Frame,
+    columns: usize,
+    ansi: bool,
+) -> String {
+    if frame.entries == 0 {
+        return String::new();
+    }
+    let style = |code: &str, text: &str| {
+        if ansi && !code.is_empty() && !text.is_empty() {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    };
+    let edge = |text: &str| style(&theme::LINE.fg(), text);
+    let indent = theme::indent(columns);
+    let inside = frame.inside;
     let names = values
         .iter()
         .map(|value| listing::inline(&value.value))
         .collect::<Vec<_>>();
-    // Keep the first five on a wide terminal; as selection moves, slide them
-    // left. In a split pane, discard preceding tabs until the selection fits.
-    let mut start = selected.saturating_sub(usize::from(MENU_ROWS) - 2);
-    while start < selected
-        && names[start..=selected]
-            .iter()
-            .map(|name| name.width() + 2)
-            .sum::<usize>()
-            + (selected - start) * TAB_GAP
-            > budget
-    {
-        start += 1;
-    }
-    let mut column = indent;
-    let mut tabs = Vec::new();
-    for (index, name) in names
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(usize::from(MENU_ROWS))
-    {
-        let room = width.saturating_sub(column);
-        if room < 3 || (index != selected && name.width() + 2 > room) {
-            break;
-        }
-        let label = markdown::clip(name, room - 2).to_owned();
-        let size = label.width() + 2;
-        tabs.push(StripTab {
-            index,
-            column,
-            label,
-        });
-        column += size + TAB_GAP;
-    }
-    tabs
-}
-fn strip_text(
-    values: &[Suggestion],
-    selected: usize,
-    columns: usize,
-    lines: u16,
-    ansi: bool,
-) -> String {
-    if lines == 0 {
-        return String::new();
-    }
-    let tabs = strip_tabs(values, selected, columns);
-    let Some(active) = tabs.iter().find(|tab| tab.index == selected) else {
-        return String::new();
-    };
-    let width = columns.saturating_sub(1);
-    let mut commands = String::new();
-    let mut column = 0;
-    for tab in &tabs {
-        commands.push_str(&" ".repeat(tab.column - column));
-        let sel = tab.index == selected;
-        if ansi {
-            let paint = if sel { "48;5;236;1;" } else { "" };
-            commands.push_str(&format!("\x1b[{paint}38;5;{ACCENT}m {} \x1b[0m", tab.label));
-        } else {
-            let marker = if sel { ">" } else { " " };
-            commands.push_str(&format!("{marker}{} ", tab.label));
-        }
-        column = tab.column + tab.label.width() + 2;
-    }
+    // One column for every entry, so that scrolling does not move the notes.
+    let longest = names.iter().map(|name| name.width()).max().unwrap_or(0);
+    let name_room = longest.min(inside.saturating_sub(4));
+    let note_room = inside.saturating_sub(name_room + 7);
+
     let mut rows = Vec::new();
-    if lines >= STRIP_ROWS {
-        rows.push(String::new());
+    if frame.boxed {
+        let title = if frame.commands { " commands " } else { "" };
+        let bar = "─".repeat(inside.saturating_sub(title.width() + 1));
+        rows.push(format!(
+            "{indent}{}{}{}",
+            edge("╭─"),
+            style(&theme::MUTED.fg(), title),
+            edge(&format!("{bar}╮")),
+        ));
     }
-    rows.push(commands);
-    if lines >= 2
-        && let Some(note) = values[selected].description.as_deref()
-    {
-        let note = listing::inline(note);
-        // Prefer anchoring beneath the tab. Pull left only when the text
-        // would otherwise run off the right edge.
-        let min_room = note.width().min(width / 2);
-        let col = (active.column + 1).min(width - min_room);
-        let text = markdown::clip(&note, width - col);
-        let indent = " ".repeat(col);
-        rows.push(if ansi {
-            format!("{indent}\x1b[38;5;249m{text}\x1b[0m")
+    for index in frame.start..frame.start + frame.entries {
+        let chosen = index == selected;
+        // The chosen row is filled from border to border.
+        let paint = |code: &str, text: &str| {
+            if !chosen {
+                style(code, text)
+            } else if code.is_empty() {
+                style(&theme::SAGE_BACK.bg(), text)
+            } else {
+                style(&format!("{code};{}", theme::SAGE_BACK.bg()), text)
+            }
+        };
+        let mark = markdown::clip(if chosen { " ❯ " } else { "   " }, inside);
+        let name = markdown::clip(&names[index], name_room);
+        let mut row = paint(&format!("1;{}", theme::SAGE.fg()), mark);
+        row.push_str(&if chosen {
+            paint("1", name)
         } else {
-            format!("{indent}{text}")
+            paint(&theme::SAGE.fg(), name)
+        });
+        let mut used = mark.width() + name.width();
+        if note_room >= 8
+            && let Some(note) = values[index].description.as_deref()
+        {
+            let (args, about) = split_note(note);
+            let (about_tone, args_tone) = if chosen {
+                (theme::BODY, theme::MUTED)
+            } else {
+                (theme::MUTED, theme::DIM)
+            };
+            let gap = name_room - name.width() + 3;
+            row.push_str(&paint("", &" ".repeat(gap)));
+            let about = theme::fit(&listing::inline(about), note_room);
+            row.push_str(&paint(&about_tone.fg(), &about));
+            used += gap + about.width();
+            // What it takes trails behind, where it fits.
+            let args = listing::inline(args);
+            if !args.is_empty() && about.width() + args.width() + 2 <= note_room {
+                let args = format!("  {args}");
+                row.push_str(&paint(&args_tone.fg(), &args));
+                used += args.width();
+            }
+        }
+        row.push_str(&paint("", &" ".repeat(inside.saturating_sub(used))));
+        rows.push(if frame.boxed {
+            format!("{indent}{}{row}{}", edge("│"), edge("│"))
+        } else {
+            format!("{indent}{row}")
         });
     }
-    if lines >= 3 {
-        let inset = strip_indent(width);
+    if frame.boxed {
+        let place = if frame.count > frame.entries {
+            format!(" {} of {} ", selected + 1, frame.count)
+        } else {
+            String::new()
+        };
+        let place = if place.width() < inside {
+            place
+        } else {
+            String::new()
+        };
+        let bar = "─".repeat(inside.saturating_sub(place.width() + 1));
+        rows.push(format!(
+            "{indent}{}{}{}",
+            edge(&format!("╰{bar}")),
+            style(&theme::DIM.fg(), &place),
+            edge("─╯"),
+        ));
+    }
+    if frame.keys {
         let keys = hint_keys::fit(
-            &[("←→", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
-            width.saturating_sub(inset),
+            &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
+            inside,
             ansi,
         );
-        if !keys.is_empty() {
-            if lines >= 4 {
-                rows.push(String::new());
-            }
-            rows.push(format!("{}{keys}", " ".repeat(inset)));
-        }
+        rows.push(format!("{indent} {keys}"));
     }
     rows.join("\r\n")
-}
-fn strip_selection_at(
-    values: &[Suggestion],
-    selected: usize,
-    column: u16,
-    row: u16,
-    columns: u16,
-    lines: u16,
-) -> Option<usize> {
-    if lines == 0 || row != u16::from(lines >= STRIP_ROWS) {
-        return None;
-    }
-    let x = usize::from(column);
-    strip_tabs(values, selected, usize::from(columns))
-        .iter()
-        .find(|tab| (tab.column..tab.column + tab.label.width() + 2).contains(&x))
-        .map(|tab| tab.index)
 }
 
 #[cfg(test)]
@@ -379,11 +358,14 @@ mod tests {
         [
             ("/help", "commands and keys"),
             ("/new", "start a new session"),
-            ("/clear", "clear screen"),
+            ("/clear", "clear the screen and start a new session"),
             ("/sessions", "list recent sessions"),
             ("/resume", "<id>  continue a stored session"),
-            ("/effort", "set reasoning effort"),
-            ("/permissions", "show permissions"),
+            ("/effort", "[auto|low|high|max]  how hard the model thinks"),
+            (
+                "/permissions",
+                "[auto|ask]  act freely, or ask before every change",
+            ),
         ]
         .into_iter()
         .map(|(value, description)| Suggestion {
@@ -393,16 +375,25 @@ mod tests {
         })
         .collect()
     }
-    #[test]
-    fn no_completions_draws_nothing() {
-        let palette = Palette::new(IdeMenu::default(), Arc::new(AtomicBool::new(false)));
-        assert_eq!(palette.menu_string(5, true), "");
-        assert_eq!(palette.menu_string(1, false), "");
-        assert_eq!(palette.selection_at(4, 0, 42, 5), None);
+
+    fn draw(selected: usize, columns: usize, lines: u16, ansi: bool) -> (Frame, String) {
+        let options = commands();
+        let frame = Frame::new(options.len(), selected, columns, lines, 40, true);
+        let text = list_text(&options, selected, &frame, columns, ansi);
+        (frame, text)
     }
 
     #[test]
-    fn strip_is_for_command_names_only() {
+    fn no_completions_draws_nothing() {
+        let palette = Palette::new(IdeMenu::default());
+        assert_eq!(palette.menu_string(5, true), "");
+        assert_eq!(palette.menu_string(1, false), "");
+        assert_eq!(palette.selection_at(4, 0, 42, 5), None);
+        assert_eq!(list_rows(0, 40, true), 0);
+    }
+
+    #[test]
+    fn the_list_is_for_command_names_only() {
         for d in ["/", "/se", "/sessions"] {
             assert!(is_command_draft(d));
         }
@@ -420,62 +411,78 @@ mod tests {
     }
 
     #[test]
-    fn strip_description_stays_below_selected_tab_and_hints_stay_at_bottom() {
-        let options = commands();
-        let painted = strip_text(&options, 3, 82, STRIP_ROWS, true);
-        let text = markdown::clean(&painted);
-        let rows: Vec<_> = text.lines().collect();
-        assert_eq!(rows.len(), usize::from(STRIP_ROWS));
-        assert_eq!(rows[0], "");
-        assert!(rows[1].contains("/help"));
-        assert!(rows[1].contains("/resume"));
-        assert_eq!(
-            rows[1].find("/sessions"),
-            rows[2].find("list recent sessions")
-        );
-        assert!(painted.contains("\x1b[48;5;236;1;38;5;108m /sessions "));
-        assert!(rows[4].contains("←→  browse"));
-        assert!(rows[4].contains("Esc"));
+    fn a_short_screen_shows_fewer_commands() {
+        assert_eq!(list_rows(24, 40, true), LIST_ROWS + 3);
+        assert_eq!(list_rows(24, 20, true), 6 + 3);
+        assert_eq!(list_rows(24, 10, true), 3 + 3);
+        assert_eq!(list_rows(2, 40, true), 2 + 3);
+        assert_eq!(list_rows(24, 40, false), usize::from(MENU_ROWS) + 2);
     }
 
     #[test]
-    fn strip_keeps_selected_tab_visible_and_clickable_without_wrapping() {
-        let options = commands();
-        for columns in 4..=82 {
-            for selected in 0..options.len() {
-                let tabs = strip_tabs(&options, selected, columns);
-                let active = tabs.iter().find(|t| t.index == selected).unwrap();
-                for room in 1..=STRIP_ROWS {
-                    let rendered = strip_text(&options, selected, columns, room, false);
-                    assert!(rendered.contains('>'));
-                    assert!(rendered.lines().count() <= usize::from(room));
-                    assert!(rendered.lines().all(|l| l.width() < columns));
-                    let row = u16::from(room >= STRIP_ROWS);
-                    assert_eq!(
-                        strip_selection_at(
-                            &options,
-                            selected,
-                            active.column as u16,
-                            row,
-                            columns as u16,
-                            room
-                        ),
-                        Some(selected)
+    fn commands_go_down_a_box_with_the_chosen_one_marked() {
+        let (frame, painted) = draw(4, 100, 11, true);
+        let text = markdown::clean(&painted);
+        let rows: Vec<_> = text.lines().collect();
+        assert_eq!(rows.len(), 10);
+        assert!(rows[0].starts_with("   ╭─ commands ─"), "{rows:?}");
+        for (row, name) in rows[1..8].iter().zip([
+            "/help",
+            "/new",
+            "/clear",
+            "/sessions",
+            "/resume",
+            "/effort",
+            "/permissions",
+        ]) {
+            assert!(row.contains(name), "{rows:?}");
+        }
+        assert!(rows[5].contains("❯ /resume"));
+        assert!(rows[5].contains("continue a stored session  <id>"));
+        assert_eq!(text.matches('❯').count(), 1);
+        // The notes start in one column, and the right edge lines up.
+        let column = |row: &str, part: &str| row[..row.find(part).unwrap()].width();
+        assert_eq!(
+            column(rows[1], "commands and keys"),
+            column(rows[5], "continue a stored session")
+        );
+        assert!(rows[..9].iter().all(|row| row.width() == rows[0].width()));
+        assert!(rows[8].starts_with("   ╰") && rows[8].ends_with("─╯"));
+        assert!(rows[9].contains("↑↓") && rows[9].contains("Esc"));
+        assert!(painted.contains(&theme::SAGE_BACK.bg()));
+        assert_eq!(frame.entry_at(5, 5, 100), Some(4));
+        assert_eq!(frame.entry_at(5, 0, 100), None);
+        assert_eq!(frame.entry_at(5, 8, 100), None);
+        assert_eq!(frame.entry_at(1, 5, 100), None);
+        // With less room than entries, the list says where it is.
+        let (_, few) = draw(5, 100, 6, false);
+        assert!(few.contains("6 of 7") && few.contains("❯ /effort"), "{few}");
+        assert!(!few.contains("/help") && !few.contains('\x1b'));
+    }
+
+    #[test]
+    fn the_chosen_command_stays_in_view_and_clickable_without_wrapping() {
+        let count = commands().len();
+        for columns in 4..=100 {
+            for selected in 0..count {
+                for lines in 1..=12 {
+                    let (frame, painted) = draw(selected, columns, lines, true);
+                    let text = markdown::clean(&painted);
+                    let rows: Vec<_> = text.lines().collect();
+                    assert!(
+                        rows.len() <= usize::from(lines),
+                        "{columns} {lines}: {rows:?}"
                     );
-                    assert_eq!(
-                        strip_selection_at(
-                            &options,
-                            selected,
-                            active.column as u16,
-                            row + 1,
-                            columns as u16,
-                            room
-                        ),
-                        None
+                    assert!(
+                        rows.iter().all(|row| row.width() < columns),
+                        "{columns} {lines}: {rows:?}"
                     );
+                    let at = usize::from(frame.boxed) + selected - frame.start;
+                    assert!(rows[at].contains('❯'), "{columns} {lines}: {rows:?}");
+                    let column = theme::margin(columns) + usize::from(frame.boxed);
+                    assert_eq!(frame.entry_at(column, at, columns), Some(selected));
                 }
             }
         }
-        assert_eq!(strip_tabs(&options, 3, 42).last().unwrap().index, 3);
     }
 }

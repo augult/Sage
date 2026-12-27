@@ -40,10 +40,7 @@ use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -636,7 +633,11 @@ impl Line {
             .split('\n')
             .map(|s| 1 + (prompt + s.width()) / columns)
             .sum();
-        let menu = if view.draft.starts_with('/') || view.draft.contains('@') {
+        let menu = if palette::is_command_draft(&view.draft) {
+            let typed = &view.draft[1..];
+            let found = COMMANDS.iter().filter(|c| c.name.starts_with(typed));
+            palette::list_rows(found.count(), rows, true)
+        } else if view.draft.starts_with('/') || view.draft.contains('@') {
             usize::from(MENU_ROWS) + 2
         } else {
             0
@@ -654,7 +655,13 @@ impl Line {
             .map(|run| run.draw(columns, room, queued, paused, &paint))
             .unwrap_or_default();
         let folder = tilde(&view.cwd);
-        let header = timeline::header(env!("CARGO_PKG_VERSION"), &folder, columns, &paint);
+        let header = timeline::header(
+            env!("CARGO_PKG_VERSION"),
+            view.footer.first().map(String::as_str),
+            &folder,
+            columns,
+            &paint,
+        );
         let mut block = view.timeline.render(
             &header,
             columns,
@@ -758,25 +765,28 @@ impl StatusLine for Footer {
         if columns < 8 {
             return String::new();
         }
-        // The command strip draws its own shortcuts below the choices.
+        // The command list draws its own keys below the choices.
         if palette::is_command_draft(line) {
             return String::new();
         }
         // Argument completion keeps its existing footer.
         if line.starts_with('/') && !line.starts_with("//") {
+            let indent = theme::indent(columns);
             if let Some((name, _)) = line[1..].split_once(' ')
                 && let Some(cmd) = COMMANDS
                     .iter()
                     .find(|c| c.name == name && !c.args.is_empty())
             {
                 let hint = format!("  {}  {}", cmd.args, cmd.about);
-                return Paint { on: self.color }.dim(markdown::clip(&hint, columns - 1));
+                let hint = markdown::clip(&hint, columns - 1 - indent.len());
+                return format!("{indent}{}", Paint { on: self.color }.dim(hint));
             }
-            return hint_keys::fit(
+            let keys = hint_keys::fit(
                 &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
-                columns - 1,
+                columns - 1 - indent.len(),
                 self.color && _ansi,
             );
+            return format!("{indent}{keys}");
         }
         let indent = theme::indent(columns);
         let available = theme::grid(columns);
@@ -1018,7 +1028,6 @@ fn paste_into_draft(text: &str) -> ReedlineEvent {
 struct Keys {
     inner: Emacs,
     view: Shared,
-    command_strip: Arc<AtomicBool>,
 }
 
 impl EditMode for Keys {
@@ -1069,16 +1078,6 @@ impl EditMode for Keys {
         {
             let view = self.view.lock().unwrap();
             let running = view.running.is_some();
-            if key.modifiers.is_empty()
-                && self.command_strip.load(Ordering::Relaxed)
-                && palette::is_command_draft(&view.draft)
-            {
-                match key.code {
-                    KeyCode::Left => return ReedlineEvent::MenuLeft,
-                    KeyCode::Right => return ReedlineEvent::MenuRight,
-                    _ => {}
-                }
-            }
             if running && key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
                 return live_enter_for(&view.typed);
             }
@@ -1221,7 +1220,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
         );
     }
-    // Outside the command strip, Left/Right still edit the input. Pin the
+    // Left/Right edit the input, also while a list is open. Pin the
     // completer at column zero rather than moving it with the caret.
     keys.add_binding(
         KeyModifiers::NONE,
@@ -1273,17 +1272,15 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         Ok(file) => Box::new(file),
         Err(_) => Box::new(FileBackedHistory::new(1000).expect("an in-memory history")),
     };
-    let command_strip = Arc::new(AtomicBool::new(false));
     Reedline::create()
         .with_mouse_click(reedline::MouseClickMode::Enabled)
         .with_edit_mode(Box::new(Keys {
             inner: Emacs::new(keys),
             view: view.clone(),
-            command_strip: command_strip.clone(),
         }))
         .with_completer(Box::new(Complete { view: view.clone() }))
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            palette::Palette::new(menu, command_strip),
+            palette::Palette::new(menu),
         )))
         .with_history(Box::new(private_history::PrivateHistory(*history)))
         .with_history_exclusion_prefix(Some(" ".into()))
