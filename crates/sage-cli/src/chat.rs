@@ -55,11 +55,22 @@ struct Command {
     about: &'static str,
 }
 
+impl Command {
+    /// What the command list says beside the name.
+    fn note(&self) -> String {
+        if self.args.is_empty() {
+            self.about.to_owned()
+        } else {
+            format!("{}  {}", self.args, self.about)
+        }
+    }
+}
+
 const COMMANDS: &[Command] = &[
     Command {
         name: "help",
         args: "",
-        about: "commands and keys",
+        about: "list commands and keys",
     },
     Command {
         name: "new",
@@ -69,17 +80,17 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "clear",
         args: "",
-        about: "clear the screen and start a new session",
+        about: "clear the screen and start over",
     },
     Command {
         name: "sessions",
         args: "",
-        about: "list recent sessions",
+        about: "browse sessions",
     },
     Command {
         name: "resume",
         args: "<id>",
-        about: "continue a stored session",
+        about: "reopen a session",
     },
     Command {
         name: "rename",
@@ -89,42 +100,42 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "connect",
         args: "<provider|url>",
-        about: "add an API key, or an endpoint of your own",
+        about: "add a provider or its API key",
     },
     Command {
         name: "provider",
         args: "[id]",
-        about: "show or switch the provider",
+        about: "switch provider",
     },
     Command {
         name: "model",
         args: "[name]",
-        about: "show or switch the model",
+        about: "switch model",
     },
     Command {
         name: "effort",
         args: "[auto|low|high|max]",
-        about: "how hard the model thinks",
+        about: "set how hard it thinks",
     },
     Command {
         name: "update",
-        args: "[install <version>|cancel]",
-        about: "check for an official Sage update",
+        args: "[install|cancel]",
+        about: "check for updates",
     },
     Command {
         name: "permissions",
         args: "[auto|ask]",
-        about: "act freely, or ask before every change",
+        about: "act freely or ask first",
     },
     Command {
         name: "skills",
         args: "[name]",
-        about: "list skills, or switch one on",
+        about: "list skills or turn one on",
     },
     Command {
         name: "goal",
         args: "[condition|clear]",
-        about: "keep working until a check agrees",
+        about: "work until a goal is met",
     },
     Command {
         name: "init",
@@ -134,57 +145,57 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "cd",
         args: "<dir>",
-        about: "folder for new sessions",
+        about: "change folder",
     },
     Command {
         name: "diff",
         args: "",
-        about: "what changed in the folder (git)",
+        about: "show changed files",
     },
     Command {
         name: "status",
         args: "",
-        about: "provider, model, folder and session",
+        about: "show model, folder and session",
     },
     Command {
         name: "cost",
         args: "",
-        about: "tokens, cost and time of this session",
+        about: "show tokens, cost and time",
     },
     Command {
         name: "reply",
-        args: "[reply]",
-        about: "reread the latest or a numbered answer",
+        args: "[number]",
+        about: "show an answer again",
     },
     Command {
         name: "copy",
-        args: "[reply]",
-        about: "copy the latest or a numbered question as plain text",
+        args: "[number]",
+        about: "copy a message you sent",
     },
     Command {
         name: "tools",
         args: "[compact|full]",
-        about: "set the tool view for this profile",
+        about: "show less or more tool detail",
     },
     Command {
         name: "thinking",
-        args: "[reply]",
-        about: "show saved thinking for a reply",
+        args: "[number]",
+        about: "show the model's thinking",
     },
     Command {
         name: "progress",
         args: "[on|off]",
-        about: "toggle midway messages while Sage works",
+        about: "show updates while Sage works",
     },
     Command {
         name: "verbose",
         args: "",
-        about: "show reasoning and every observation",
+        about: "show thinking and all tool output",
     },
     Command {
         name: "exit",
         args: "",
-        about: "quit (also Ctrl-D)",
+        about: "quit",
     },
 ];
 
@@ -208,6 +219,8 @@ struct View {
     providers: Vec<(String, String)>,
     models: Vec<String>,
     disk_menu: Option<DiskMenu>,
+    /// Where the list of completions goes.
+    place: palette::Place,
 }
 
 type Candidates = Vec<(String, String)>;
@@ -522,14 +535,9 @@ impl Completer for Complete {
                 .iter()
                 .filter(|c| c.name.starts_with(rest))
                 .map(|c| {
-                    let shown = if c.args.is_empty() {
-                        c.about.to_string()
-                    } else {
-                        format!("{}  {}", c.args, c.about)
-                    };
                     suggestion(
                         format!("/{}", c.name),
-                        shown,
+                        c.note(),
                         Span::new(0, end),
                         !c.args.is_empty() && end == line.len(),
                     )
@@ -625,27 +633,27 @@ impl Line {
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
         let (queued, paused) = (view.queued, view.queue_paused);
-        // Keep the entire input, status line and any open completion menu
-        // inside the viewport. The highlighter sees the actual draft first.
+        // Keep the entire input and status line inside the viewport. The
+        // highlighter sees the actual draft first.
         let prompt = theme::margin(columns) + 2;
         let input: usize = view
             .draft
             .split('\n')
             .map(|s| 1 + (prompt + s.width()) / columns)
             .sum();
-        let menu = if palette::is_command_draft(&view.draft) {
-            let typed = &view.draft[1..];
-            let found = COMMANDS.iter().filter(|c| c.name.starts_with(typed));
-            palette::list_rows(found.count(), rows, true)
-        } else if view.draft.starts_with('/') || view.draft.contains('@') {
-            usize::from(MENU_ROWS) + 2
-        } else {
-            0
-        };
-        // A blank row sets the input apart from the conversation above it.
-        let spacer = rows >= 20 && menu == 0 && !view.timeline.is_empty();
+        // The most a list of completions takes, with the status line over it.
+        let listing = view.draft.starts_with('/') || view.draft.contains('@');
+        let most = palette::list_rows(COMMANDS.len(), rows, true).max(usize::from(MENU_ROWS) + 4);
+        // The list never moves the conversation, but it may cover the end of
+        // it. A request waiting for approval must stay in view, and without
+        // escape codes nothing can be drawn over: then the list takes its rows.
+        let asking = view.running.as_ref().is_some_and(|r| r.approval.is_some());
+        let covers = self.1 && !asking;
+        let menu = if listing && !covers { most } else { 0 };
+        // One blank row sets the input apart from the conversation above it,
+        // whether or not the command list is open.
+        let spacer = rows >= 20 && !view.timeline.is_empty();
         let room = rows.saturating_sub(input + 3 + menu + usize::from(spacer));
-        let gap = spacer && room > 5 && view.running.is_none() && view.timeline.composer_gap();
         let run = view
             .running
             .as_mut()
@@ -662,20 +670,23 @@ impl Line {
         let mut block = view.timeline.render(
             &header,
             columns,
-            room.saturating_sub(run.below.len() + usize::from(gap)),
+            room.saturating_sub(run.below.len()),
             &paint,
             run.phase.as_deref(),
+            spacer && run.below.is_empty(),
         );
         for line in run.below {
             block.push_str(&line);
             block.push_str("\r\n");
         }
-        if gap {
-            block.push_str("\r\n");
-        }
+        // Under the input where the list always fits, else over the conversation.
+        let end = block.matches('\n').count();
         if spacer {
             block.push_str("\r\n");
         }
+        let used = end + usize::from(spacer) + input;
+        view.place
+            .put((listing && covers && used + most >= rows).then_some(end));
         block
     }
 }
@@ -762,12 +773,21 @@ impl StatusLine for Footer {
         if columns < 8 {
             return String::new();
         }
-        // The command list draws its own keys below the choices.
-        if palette::is_command_draft(line) {
+        let (open, over) = {
+            let place = &self.view.lock().unwrap().place;
+            (place.open, place.over())
+        };
+        // Under the input, the command list draws its own keys.
+        if open && !over && palette::is_command_draft(line) {
             return String::new();
         }
+        // Over the conversation, the status line keeps its row.
+        let above = if over { "\n" } else { "" };
         // Argument completion keeps its existing footer.
-        if line.starts_with('/') && !line.starts_with("//") {
+        if line.starts_with('/')
+            && !line.starts_with("//")
+            && (open || !palette::is_command_draft(line))
+        {
             let indent = theme::indent(columns);
             if let Some((name, _)) = line[1..].split_once(' ')
                 && let Some(cmd) = COMMANDS
@@ -776,14 +796,14 @@ impl StatusLine for Footer {
             {
                 let hint = format!("  {}  {}", cmd.args, cmd.about);
                 let hint = markdown::clip(&hint, columns - 1 - indent.len());
-                return format!("{indent}{}", Paint { on: self.color }.dim(hint));
+                return format!("{above}{indent}{}", Paint { on: self.color }.dim(hint));
             }
             let keys = hint_keys::fit(
                 &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
                 columns - 1 - indent.len(),
                 self.color && _ansi,
             );
-            return format!("{indent}{keys}");
+            return format!("{above}{indent}{keys}");
         }
         let indent = theme::indent(columns);
         let available = theme::grid(columns);
@@ -1038,11 +1058,20 @@ impl EditMode for Keys {
         }
         if let TermEvent::Mouse(mouse) = event {
             let mut view = self.view.lock().unwrap();
+            let pressed = mouse.kind == term::MouseEventKind::Down(term::MouseButton::Left);
+            // The list is in front of the conversation it covers.
+            if pressed && let Some(on_entry) = view.place.press(mouse.column, mouse.row) {
+                return if on_entry {
+                    palette::PRESSED
+                } else {
+                    ReedlineEvent::None
+                };
+            }
             return if view.timeline.mouse(mouse) {
                 ReedlineEvent::Repaint
             } else if mouse.modifiers.is_empty()
                 && (view.draft.starts_with('/') || view.draft.contains('@'))
-                && mouse.kind == term::MouseEventKind::Down(term::MouseButton::Left)
+                && pressed
             {
                 ReedlineEvent::Mouse {
                     column: mouse.column,
@@ -1277,7 +1306,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         }))
         .with_completer(Box::new(Complete { view: view.clone() }))
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            palette::Palette::new(menu),
+            palette::Palette::new(menu, view.clone()),
         )))
         .with_history(Box::new(private_history::PrivateHistory(*history)))
         .with_history_exclusion_prefix(Some(" ".into()))
@@ -1452,7 +1481,7 @@ impl Chat {
             .lock()
             .unwrap()
             .timeline
-            .composer_notice(listing::Listing::Field {
+            .list_row(listing::Listing::Field {
                 label: self.paint.red("✗"),
                 value: text.to_owned(),
                 column: 4,
@@ -1553,6 +1582,8 @@ impl Chat {
                 h: self.h.clone(),
                 rows: None,
             }),
+            // An open list stays open.
+            place: std::mem::take(&mut view.place),
         };
     }
 
@@ -1573,46 +1604,28 @@ impl Chat {
             self.output(String::new());
         }
         for (key, about) in [
-            ("@path", "attach a file to the message (Tab completes)"),
-            (
-                "!command",
-                "run a shell command yourself; the model does not see it",
-            ),
-            ("Tab", "complete a command, an argument or a path"),
-            (
-                "Click activity",
-                "expand a live tool list or revisit an earlier reply",
-            ),
-            (
-                "Click a tool",
-                "see its input while running, then its output and result",
-            ),
-            ("Wheel, PgUp, PgDn", "scroll the conversation"),
-            ("Ctrl-End", "return to the latest message"),
-            ("Shift-drag", "select text in Windows Terminal"),
-            (
-                "F2",
-                "toggle the focused reply or inspect a pending command",
-            ),
-            (
-                "Shift-F2",
-                "focus the next visible disclosure; F2 opens or closes it",
-            ),
-            ("Ctrl-O", "inspect a pending command"),
-            ("Ctrl-R", "search earlier messages"),
-            ("Alt-Enter, \\", "new line"),
-            ("Enter while working", "run a lookup or queue a draft"),
-            (
-                "F3 while working",
-                "stop the run and send the draft once it is idle",
-            ),
-            ("F5 / F6", "allow or deny an approval request while working"),
-            ("F7", "resume a paused queue"),
-            ("Ctrl-A", "select the whole draft"),
+            ("@path", "attach a file"),
+            ("!command", "run a command the model won't see"),
+            ("Tab", "complete a command or path"),
+            ("Click activity", "open or close the tool list"),
+            ("Click a tool", "show its input and output"),
+            ("Wheel, PgUp, PgDn", "scroll"),
+            ("Ctrl+End", "jump to the latest message"),
+            ("Shift+drag", "select text"),
+            ("F2", "open or close the selected item"),
+            ("Shift+F2", "select the next item"),
+            ("Ctrl+O", "inspect a command before you allow it"),
+            ("Ctrl+R", "search your messages"),
+            ("Alt+Enter, \\", "new line"),
+            ("Enter while working", "queue your message"),
+            ("F3 while working", "stop and send your message"),
+            ("F5 / F6", "allow / deny a request"),
+            ("F7", "resume the queue"),
+            ("Ctrl+A", "select all you typed"),
             #[cfg(windows)]
-            ("Alt-V", "paste the Windows clipboard without sending"),
-            ("Ctrl-C", "stop a run; twice at an empty prompt quits"),
-            ("Ctrl-D", "quit"),
+            ("Alt+V", "paste"),
+            ("Ctrl+C", "stop; press twice to quit"),
+            ("Ctrl+D", "quit"),
         ] {
             add(key, about);
         }
@@ -3008,7 +3021,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
                         break true;
                     }
                     chat.quitting = true;
-                    chat.note("Ctrl-C again (or Ctrl-D) quits");
+                    chat.note("Ctrl+C again (or Ctrl+D) quits");
                 }
                 continue;
             }

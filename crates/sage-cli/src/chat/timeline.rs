@@ -14,7 +14,6 @@ enum Content {
     Message(String),
     Output(String),
     ListRow(Listing),
-    ComposerNotice(Listing),
     Command(Card),
     Reply(activity::Reply),
 }
@@ -43,7 +42,7 @@ impl Block {
         self.rows = match &mut self.content {
             Content::Message(text) => sent_rows(text, inner, paint),
             Content::Reply(reply) => reply.rows(inner, paint, &mut self.buttons),
-            Content::ListRow(row) | Content::ComposerNotice(row) => row.rows(inner, paint),
+            Content::ListRow(row) => row.rows(inner, paint),
             Content::Command(card) => card.layout(inner, paint),
             Content::Output(text) => {
                 let mut rows = vec![];
@@ -168,21 +167,6 @@ impl Timeline {
         true
     }
 
-    pub fn composer_notice(&mut self, row: Listing) {
-        self.push(Content::ComposerNotice(row));
-    }
-
-    /// The composer can add breathing room at the bottom, not in scrollback.
-    /// The gap is only drawn when this notice is the last transcript block.
-    pub fn composer_gap(&self) -> bool {
-        self.top.is_none()
-            && self.reveal.is_none()
-            && self
-                .blocks
-                .last()
-                .is_some_and(|block| matches!(block.content, Content::ComposerNotice(_)))
-    }
-
     /// A blank row before the next message or command, unless there is one.
     fn separate(&mut self) {
         if self
@@ -193,7 +177,7 @@ impl Timeline {
                     .rsplit('\n')
                     .next()
                     .is_some_and(|line| !markdown::clean(line).trim().is_empty()),
-                Content::ListRow(_) | Content::ComposerNotice(_) | Content::Command(_) => true,
+                Content::ListRow(_) | Content::Command(_) => true,
                 _ => false,
             })
         {
@@ -441,6 +425,7 @@ impl Timeline {
         room: usize,
         paint: &Paint,
         active_phase: Option<&str>,
+        flush: bool,
     ) -> String {
         self.height = room;
         self.targets.clear();
@@ -488,6 +473,15 @@ impl Timeline {
             phase_range = Some(total..total + 1);
             total += 1;
         }
+        // `flush` ends on text: the caller draws the blank row that follows.
+        if flush {
+            total -= self.blocks[phase_block.unwrap_or(0)..]
+                .iter()
+                .rev()
+                .flat_map(|block| block.rows.iter().rev())
+                .take_while(|row| markdown::clean(row).trim().is_empty())
+                .count();
+        }
         self.max_start = total.saturating_sub(room);
         let mut start = first
             .or(self.top)
@@ -521,7 +515,7 @@ impl Timeline {
                 .as_ref()
                 .is_some_and(|range| start == range.start + 1);
         let clip = start + usize::from(pinned && !keep_summary);
-        let end = start + room - usize::from(keep_summary);
+        let end = (start + room).min(total) - usize::from(keep_summary);
         // None uses a normal row slice; a separate one-row block owns the
         // borrowed phase only for this paint, without invalidating layout.
         let phase_rows = active_phase.map(str::to_owned).map(|row| [row]);
@@ -761,7 +755,7 @@ mod tests {
         ]
     }
     fn view(t: &mut Timeline, cols: usize, rows: usize) -> String {
-        t.render(&[], cols, rows, &Paint { on: true }, None)
+        t.render(&[], cols, rows, &Paint { on: true }, None, false)
     }
     /// The rows as a reader sees them.
     fn seen(t: &mut Timeline, cols: usize, rows: usize) -> String {
@@ -802,35 +796,41 @@ mod tests {
     }
 
     #[test]
-    fn composer_notice_gap_only_applies_while_following_a_final_notice() {
-        let notice = || Listing::Field {
-            label: "x".into(),
-            value: "usage: !<command>".into(),
-            column: 4,
-            dim: false,
-        };
+    fn a_flush_view_ends_on_text_and_can_still_scroll() {
+        let p = Paint { on: true };
+        let blank = |shown: &str| shown.lines().last().unwrap().trim().is_empty();
         let mut t = Timeline::default();
+        t.message("Hello");
+        for rows in [4, 30] {
+            assert!(blank(&markdown::clean(&t.render(
+                &[],
+                60,
+                rows,
+                &p,
+                None,
+                false
+            ))));
+            let shown = markdown::clean(&t.render(&[], 60, rows, &p, None, true));
+            assert!(shown.lines().last().unwrap().ends_with("Hello"), "{shown}");
+        }
         for _ in 0..15 {
             t.message("Earlier message");
         }
-        t.composer_notice(notice());
-        assert!(t.composer_gap());
-        let shown = view(&mut t, 60, 10);
-        assert!(shown.lines().last().unwrap().ends_with("usage: !<command>"));
+        t.render(&[], 60, 10, &p, None, true);
+        assert_eq!(t.remaining(), 0);
         t.scroll(false, 3);
-        assert!(!t.composer_gap());
+        t.render(&[], 60, 10, &p, None, true);
+        assert_eq!(t.remaining(), 3);
         t.follow();
-        assert!(t.composer_gap());
-        t.output("A later local result".into());
-        assert!(!t.composer_gap());
-        t.composer_notice(notice());
-        t.output(String::new());
-        assert!(!t.composer_gap());
-        t.composer_notice(notice());
-        t.message("Next message");
-        assert!(!t.composer_gap());
-        let shown = view(&mut t, 64, 30);
-        assert!(shown.lines().last().unwrap().trim().is_empty());
+        // What a run is doing stays in view, before and after its first step.
+        for started in [false, true] {
+            if started {
+                t.record(step(0, None));
+            }
+            let shown = t.render(&[], 60, 10, &p, Some("  Thinking"), true);
+            let shown = markdown::clean(&shown);
+            assert!(shown.contains("Thinking") && !blank(&shown), "{shown}");
+        }
     }
 
     #[test]
@@ -839,20 +839,23 @@ mod tests {
         t.reply(reply("previous"));
         t.record(step(0, None));
         let p = Paint { on: false };
-        let thinking = t.render(&[], 48, 20, &p, Some("  ⠋  Thinking · 1s"));
+        let thinking = t.render(&[], 48, 20, &p, Some("  ⠋  Thinking · 1s"), false);
         let targets = t.targets.clone();
-        let spinning = t.render(&[], 48, 20, &p, Some("  ⠙  Thinking · 1s"));
+        let spinning = t.render(&[], 48, 20, &p, Some("  ⠙  Thinking · 1s"), false);
         assert!(thinking.find("Thinking").unwrap() < thinking.find("1 tool · live").unwrap());
         assert_eq!(spinning, thinking.replace('⠋', "⠙"));
         assert!(t.targets == targets);
         assert!(spinning.contains("answer previous"));
-        assert!(t.render(&[], 48, 20, &p, None).contains("1 tool · live"));
-        let narrow = t.render(&[], 23, 2, &p, Some("  ⠋  Thinking · 1s"));
+        assert!(
+            t.render(&[], 48, 20, &p, None, false)
+                .contains("1 tool · live")
+        );
+        let narrow = t.render(&[], 23, 2, &p, Some("  ⠋  Thinking · 1s"), false);
         assert!(narrow.find("Thinking").unwrap() < narrow.find("1 tool").unwrap());
         assert_eq!(t.targets[0].row, 1);
         t.record(step(0, Some(sage_core::tools::StepStatus::Ok)));
         t.finish_live();
-        let done = t.render(&[], 48, 20, &p, None);
+        let done = t.render(&[], 48, 20, &p, None, false);
         assert!(done.contains("▶  1 tool") && !done.contains("Thinking"));
     }
 

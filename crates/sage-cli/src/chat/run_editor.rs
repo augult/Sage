@@ -106,7 +106,7 @@ impl Running {
         }
         let limit = columns.saturating_sub(1);
         if let Some(approval) = self.approval.as_mut().filter(|_| !self.stopping) {
-            let available = rows.saturating_sub(usize::from(queued > 0) + usize::from(rows >= 14));
+            let available = rows.saturating_sub(usize::from(queued > 0));
             // The request keeps its own margin of two cells.
             let shift = " ".repeat(theme::margin(columns).saturating_sub(2));
             lines.extend(
@@ -139,9 +139,6 @@ impl Running {
         {
             let note = markdown::clip(note.trim_start(), room);
             lines.push(format!("{under}{}", theme::tint(paint, theme::DIM, note)));
-        }
-        if rows >= 14 {
-            lines.push(String::new());
         }
         display
     }

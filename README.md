@@ -85,11 +85,11 @@ $ sage
 | Click a reply’s tool count | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
 | `/tools compact` | Start collapsed. Each result previews five output lines. Click Show more for the rest. |
 | `/tools full` | Open the lists and result cards automatically. Both modes also update earlier replies and are saved per Sage profile. Use /tools to see the current mode. |
-| `/thinking [reply]` | Show recorded thinking separately for the latest or a numbered reply. |
+| `/thinking [number]` | Show recorded thinking separately for the latest or a numbered reply. |
 | Wheel / PgUp / PgDn | Scroll the conversation. Ctrl+End jumps to the latest message. Hold Shift while dragging to select text in Windows Terminal. |
 | F2 / Shift+F2 | Open or close the focused disclosure / focus the next visible one. With a pending approval, F2 or Ctrl+O inspects but never approves. |
-| `/reply [reply]` | Reread a complete answer, including after resizing the terminal. |
-| `/copy [reply]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
+| `/reply [number]` | Reread a complete answer, including after resizing the terminal. |
+| `/copy [number]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
 | `/` | Open the command list. Type to filter, use Up/Down to browse, and press Enter to pick one. |
 | `/sessions`, `/resume <id>` | Browse recent sessions by local date. Use Up/Down to scroll, `/` to search titles and folders, Enter to resume, and Esc to close. Sessions survive restarts; `sage -c` continues the last one in a folder. |

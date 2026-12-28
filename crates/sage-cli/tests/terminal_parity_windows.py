@@ -79,7 +79,7 @@ def main():
                     # The whole list at once, from its top; the keys are further down.
                     w.cmd('/help');w.has('/sessions');w.has('more lines')
                     assert not any('Full help' in r for r in w.grid()),w.grid()
-                    w.send('\x1b[1;5F');w.has('Ctrl-C')
+                    w.send('\x1b[1;5F');w.has('Ctrl+C')
                     w.send('/');w.has('\u2500 commands')
                     w.wait(lambda g:any('/help' in g[i] and '/new' in g[i+1] and '\u2502' in g[i]
                         for i in range(len(g)-1)), 'command list')
@@ -91,8 +91,8 @@ def main():
                     # the list's keys below it before pressing Enter.
                     w.send('ses');w.wait(lambda g:any(r.strip() in ('> /ses', '\u276f /ses') for r in g),'filtered composer')
                     w.send('\t')
-                    w.wait(lambda g:any('\u276f /sessions' in g[i] and 'list recent sessions' in g[i]
-                        and any('Enter' in r and 'Esc' in r for r in g[i+1:i+4])
+                    w.wait(lambda g:any('\u276f /sessions' in g[i] and 'browse sessions' in g[i]
+                        and any('Enter' in r and 'Esc' in r for r in g[i+1:i+8])
                         for i in range(len(g))), 'filtered command list')
                     w.send('\r');w.has('no sessions yet')
                     w.send('/');w.has('\u2500 commands');w.key('Esc')

@@ -1,6 +1,9 @@
 //! Own the cells we draw, but let Reedline accept completions and edit spans.
-use super::{MENU_ROWS, hint_keys, listing, markdown, theme};
-use reedline::{Completer, Editor, IdeMenu, Menu, MenuEvent, MenuSettings, Painter, Suggestion};
+use super::{COMMANDS, MENU_ROWS, Shared, hint_keys, listing, markdown, theme};
+use reedline::{
+    Completer, Editor, IdeMenu, Menu, MenuEvent, MenuSettings, MouseButton, Painter, ReedlineEvent,
+    Suggestion,
+};
 use unicode_width::UnicodeWidthStr;
 
 /// Commands shown at once; the rest scroll into view.
@@ -10,8 +13,52 @@ const MAX_INSIDE: usize = 80;
 /// Narrower than this, the list goes without a border.
 const MIN_INSIDE: usize = 14;
 
+/// Where the list goes. Under the input while the screen has free rows there.
+/// Otherwise it covers the end of the conversation, so that opening it moves
+/// neither the conversation nor the input.
+#[derive(Default)]
+pub(super) struct Place {
+    pub open: bool,
+    /// The conversation's rows, when the list covers the last of them.
+    over: Option<usize>,
+    /// The list as drawn there, and the row of the screen it starts on.
+    drawn: Option<(usize, usize, Frame)>,
+    pressed: Option<usize>,
+}
+
+/// Has Reedline take the entry that `Place::press` found.
+pub(super) const PRESSED: ReedlineEvent = ReedlineEvent::Mouse {
+    column: 0,
+    row: u16::MAX,
+    button: MouseButton::Left,
+};
+
+impl Place {
+    /// Set as the conversation is drawn, before the list is.
+    pub fn put(&mut self, over: Option<usize>) {
+        self.over = over;
+        self.drawn = None;
+    }
+
+    pub fn over(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// A press on the rows the list covers, and whether it hit an entry.
+    pub fn press(&mut self, column: u16, row: u16) -> Option<bool> {
+        let (top, columns, frame) = self.drawn.as_ref()?;
+        let row = usize::from(row).checked_sub(*top)?;
+        if row >= frame.entries + 2 * usize::from(frame.boxed) {
+            return None;
+        }
+        self.pressed = frame.entry_at(usize::from(column), row, *columns);
+        Some(self.pressed.is_some())
+    }
+}
+
 pub(super) struct Palette {
     inner: IdeMenu,
+    view: Shared,
     selected: usize,
     columns: usize,
     screen_rows: usize,
@@ -19,16 +66,17 @@ pub(super) struct Palette {
     commands: bool,
 }
 impl Palette {
-    pub fn new(inner: IdeMenu) -> Self {
+    pub fn new(inner: IdeMenu, view: Shared) -> Self {
         Self {
             inner,
+            view,
             selected: 0,
             columns: 80,
             screen_rows: 24,
             commands: false,
         }
     }
-    fn frame(&self, columns: usize, lines: u16) -> Frame {
+    fn frame(&self, columns: usize, lines: u16, keys: bool) -> Frame {
         Frame::new(
             self.get_values(),
             self.selected,
@@ -36,7 +84,33 @@ impl Palette {
             lines,
             self.screen_rows,
             self.commands,
+            keys,
         )
+    }
+
+    fn sync(&self) {
+        self.view.lock().unwrap().place.open = self.inner.is_active();
+    }
+
+    /// The list on the last of the conversation's `end` rows, with a blank row
+    /// above it.
+    fn over_text(&self, end: usize, ansi: bool) -> String {
+        let room = u16::try_from(end.saturating_sub(1)).unwrap_or(u16::MAX);
+        let frame = self.frame(self.columns, room, false);
+        let text = list_text(self.get_values(), self.selected, &frame, self.columns, ansi);
+        if text.is_empty() {
+            return text;
+        }
+        let rows: Vec<_> = std::iter::once("").chain(text.split("\r\n")).collect();
+        let top = end.saturating_sub(rows.len());
+        // Rows of the screen count from one. Each is cleared to its end.
+        let drawn = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| format!("\x1b[{};1H\x1b[2K{row}", top + i + 1))
+            .collect();
+        self.view.lock().unwrap().place.drawn = Some((top + 1, self.columns, frame));
+        drawn
     }
 }
 impl Menu for Palette {
@@ -51,6 +125,7 @@ impl Menu for Palette {
         if !a {
             self.commands = false;
         }
+        self.sync();
     }
     fn clear_input(&mut self) {
         self.inner.clear_input();
@@ -72,6 +147,7 @@ impl Menu for Palette {
             self.commands = false;
         }
         self.inner.menu_event(event);
+        self.sync();
     }
     fn can_quick_complete(&self) -> bool {
         self.inner.can_quick_complete()
@@ -100,6 +176,9 @@ impl Menu for Palette {
         self.inner.replace_in_buffer(e);
     }
     fn menu_required_lines(&self, _columns: u16) -> u16 {
+        if self.view.lock().unwrap().place.over() {
+            return 0;
+        }
         list_rows(self.get_values().len(), self.screen_rows, self.commands) as u16
     }
     fn get_values(&self) -> &[Suggestion] {
@@ -124,18 +203,31 @@ impl Menu for Palette {
         self.inner.set_cursor_pos(p);
     }
     fn menu_string(&self, lines: u16, ansi: bool) -> String {
+        let over = self.view.lock().unwrap().place.over;
+        if let Some(end) = over {
+            return self.over_text(end, ansi);
+        }
         list_text(
             self.get_values(),
             self.selected,
-            &self.frame(self.columns, lines),
+            &self.frame(self.columns, lines, self.commands),
             self.columns,
             ansi,
         )
     }
     fn selection_at(&self, column: u16, row: u16, columns: u16, lines: u16) -> Option<usize> {
+        {
+            let place = &mut self.view.lock().unwrap().place;
+            if place.over() {
+                return place.pressed.take();
+            }
+        }
         let columns = usize::from(columns);
-        self.frame(columns, lines)
-            .entry_at(usize::from(column), usize::from(row), columns)
+        self.frame(columns, lines, self.commands).entry_at(
+            usize::from(column),
+            usize::from(row),
+            columns,
+        )
     }
 }
 
@@ -190,6 +282,7 @@ impl Frame {
         lines: u16,
         screen_rows: usize,
         commands: bool,
+        keys: bool,
     ) -> Self {
         let count = values.len();
         let lines = usize::from(lines);
@@ -197,7 +290,7 @@ impl Frame {
         let free = columns.saturating_sub(theme::margin(columns) + 1);
         let wanted = shown(count, screen_rows, commands);
         let boxed = free >= MIN_INSIDE + 2 && lines >= 3 && wanted > 0;
-        let keys = boxed && commands && lines >= 4;
+        let keys = boxed && keys && lines >= 4;
         let entries = if boxed {
             wanted.min(lines - 2 - usize::from(keys))
         } else {
@@ -210,17 +303,27 @@ impl Frame {
         } else {
             free
         };
-        // One column for every entry, so that scrolling does not move the notes.
-        let name = |value: &Suggestion| listing::inline(&value.value).width();
-        let longest = values.iter().map(name).max().unwrap_or(0);
+        // The box fits its widest row, with one free cell at the right like the
+        // one at the left. That counts every row there can be, so that neither
+        // scrolling nor typing changes how the list looks.
+        let all: Vec<(String, String)> = if commands {
+            let row = |c: &super::Command| (format!("/{}", c.name), c.note());
+            COMMANDS.iter().map(row).collect()
+        } else {
+            let row = |v: &Suggestion| (v.value.clone(), v.description.clone().unwrap_or_default());
+            values.iter().map(row).collect()
+        };
+        let longest = all
+            .iter()
+            .map(|(name, _)| listing::inline(name).width())
+            .max()
+            .unwrap_or(0);
         let name_room = longest.min(most.saturating_sub(4));
         let note_room = most.saturating_sub(name_room + 7);
-        // The box hugs what is in view: its widest row, with one free cell at
-        // the right like the one at the left.
-        let in_view = || values.iter().skip(start).take(entries);
-        let note = in_view()
-            .filter_map(|value| value.description.as_deref())
-            .map(|note| {
+        let note = all
+            .iter()
+            .filter(|(_, note)| !note.is_empty())
+            .map(|(_, note)| {
                 let (about, args) = note_parts(note, note_room);
                 about.width() + args.width()
             })
@@ -229,7 +332,7 @@ impl Frame {
         let inside = match note {
             _ if !boxed => free,
             Some(note) => (name_room + note + 7).clamp(MIN_INSIDE, most),
-            None => (in_view().map(name).max().unwrap_or(0) + 4).clamp(MIN_INSIDE, most),
+            None => (name_room + 4).clamp(MIN_INSIDE, most),
         };
         Self {
             count,
@@ -395,38 +498,29 @@ fn list_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn commands() -> Vec<Suggestion> {
-        [
-            ("/help", "commands and keys"),
-            ("/new", "start a new session"),
-            ("/clear", "clear the screen and start a new session"),
-            ("/sessions", "list recent sessions"),
-            ("/resume", "<id>  continue a stored session"),
-            ("/effort", "[auto|low|high|max]  how hard the model thinks"),
-            (
-                "/permissions",
-                "[auto|ask]  act freely, or ask before every change",
-            ),
-        ]
-        .into_iter()
-        .map(|(value, description)| Suggestion {
-            value: value.to_owned(),
-            description: Some(description.to_owned()),
-            ..Suggestion::default()
-        })
-        .collect()
+    /// Every command the list has, or the first few.
+    fn commands(count: usize) -> Vec<Suggestion> {
+        COMMANDS
+            .iter()
+            .take(count)
+            .map(|c| Suggestion {
+                value: format!("/{}", c.name),
+                description: Some(c.note()),
+                ..Suggestion::default()
+            })
+            .collect()
     }
 
     fn draw(selected: usize, columns: usize, lines: u16, ansi: bool) -> (Frame, String) {
-        let options = commands();
-        let frame = Frame::new(&options, selected, columns, lines, 40, true);
+        let options = commands(7);
+        let frame = Frame::new(&options, selected, columns, lines, 40, true, true);
         let text = list_text(&options, selected, &frame, columns, ansi);
         (frame, text)
     }
 
     #[test]
     fn no_completions_draws_nothing() {
-        let palette = Palette::new(IdeMenu::default());
+        let palette = Palette::new(IdeMenu::default(), Shared::default());
         assert_eq!(palette.menu_string(5, true), "");
         assert_eq!(palette.menu_string(1, false), "");
         assert_eq!(palette.selection_at(4, 0, 42, 5), None);
@@ -473,30 +567,24 @@ mod tests {
             "/clear",
             "/sessions",
             "/resume",
-            "/effort",
-            "/permissions",
+            "/rename",
+            "/connect",
         ]) {
             assert!(row.contains(name), "{rows:?}");
         }
         assert!(rows[5].contains("❯ /resume"));
-        assert!(rows[5].contains("continue a stored session  <id>"));
+        assert!(rows[5].contains("reopen a session  <id>"));
         assert_eq!(text.matches('❯').count(), 1);
         // The notes start in one column, and the right edge lines up.
         let column = |row: &str, part: &str| row[..row.find(part).unwrap()].width();
         assert_eq!(
-            column(rows[1], "commands and keys"),
-            column(rows[5], "continue a stored session")
+            column(rows[1], "list commands and keys"),
+            column(rows[5], "reopen a session")
         );
         assert!(rows[..9].iter().all(|row| row.width() == rows[0].width()));
         // The widest entry has one space beside each border, and no more.
-        assert!(rows[7].ends_with("[auto|ask] │"), "{rows:?}");
+        assert!(rows[7].ends_with("<provider|url> │"), "{rows:?}");
         assert!(rows[1].starts_with("   │   /help"), "{rows:?}");
-        // Only what is in view counts.
-        let (_, top) = draw(0, 100, 6, false);
-        assert!(
-            top.lines().any(|row| row.ends_with("a new session │")),
-            "{top}"
-        );
         assert!(rows[8].starts_with("   ╰") && rows[8].ends_with("─╯"));
         assert!(rows[9].contains("↑↓") && rows[9].contains("Esc"));
         assert!(painted.contains(&theme::SAGE_BACK.bg()));
@@ -506,13 +594,48 @@ mod tests {
         assert_eq!(frame.entry_at(1, 5, 100), None);
         // With less room than entries, the list says where it is.
         let (_, few) = draw(5, 100, 6, false);
-        assert!(few.contains("6 of 7") && few.contains("❯ /effort"), "{few}");
+        assert!(few.contains("6 of 7") && few.contains("❯ /rename"), "{few}");
         assert!(!few.contains("/help") && !few.contains('\x1b'));
     }
 
     #[test]
+    fn typing_and_scrolling_leave_the_list_as_wide_as_it_was() {
+        let all = commands(COMMANDS.len());
+        let wide = |values: &[Suggestion], selected| {
+            let frame = Frame::new(values, selected, 100, 11, 40, true, true);
+            (frame.inside, frame.name_room)
+        };
+        let first = wide(&all, 0);
+        for selected in 0..all.len() {
+            assert_eq!(wide(&all, selected), first);
+            assert_eq!(wide(&all[selected..=selected], 0), first);
+        }
+        // The first page has a row that fills the box.
+        let frame = Frame::new(&all, 0, 100, 11, 40, true, true);
+        let text = list_text(&all, 0, &frame, 100, false);
+        assert!(text.lines().any(|row| row.ends_with("<provider|url> │")));
+    }
+
+    #[test]
+    fn a_press_on_a_list_over_the_conversation_picks_what_is_drawn_there() {
+        let values = commands(7);
+        let mut place = Place::default();
+        assert_eq!(place.press(5, 5), None);
+        place.put(Some(20));
+        let frame = Frame::new(&values, 0, 100, 19, 40, true, false);
+        place.drawn = Some((11, 100, frame));
+        assert_eq!(place.press(5, 10), None);
+        assert_eq!(place.press(5, 11), Some(false));
+        assert_eq!(place.press(5, 13), Some(true));
+        assert_eq!(place.pressed, Some(1));
+        assert_eq!(place.press(5, 20), None);
+        place.put(None);
+        assert_eq!(place.press(5, 13), None);
+    }
+
+    #[test]
     fn the_chosen_command_stays_in_view_and_clickable_without_wrapping() {
-        let count = commands().len();
+        let count = commands(7).len();
         for columns in 4..=100 {
             for selected in 0..count {
                 for lines in 1..=12 {

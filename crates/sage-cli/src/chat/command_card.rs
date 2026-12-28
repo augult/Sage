@@ -46,6 +46,9 @@ fn outdent(row: String) -> String {
     row.strip_prefix("  ").map(str::to_owned).unwrap_or(row)
 }
 
+/// The fewest dots between a name in the help and what it does.
+const LEADER: usize = 4;
+
 /// `column` is where the descriptions of the help start.
 fn result_rows(
     line: &ResultLine,
@@ -58,6 +61,7 @@ fn result_rows(
     let name = safe(&line.label);
     let accent = |s: &str| theme::tint(paint, theme::SAGE, s);
     let muted = |s: &str| theme::tint(paint, theme::MUTED, s);
+    let dots = |n: usize| theme::tint(paint, theme::DIM, &".".repeat(n));
     if line.kind == Kind::Effort {
         if 9 + text.width() <= room {
             let badge = paint.wrap("48;2;36;46;37;38;2;182;203;182", &format!(" {text} "));
@@ -70,7 +74,7 @@ fn result_rows(
     if line.kind == Kind::Help && !name.is_empty() {
         if room.saturating_sub(column) >= 24 {
             // A name too long for its column gets a line to itself.
-            let alone = name.width() + 2 > column;
+            let alone = name.width() + LEADER > column;
             if alone {
                 rows.push(accent(&name));
             }
@@ -79,7 +83,7 @@ fn result_rows(
                 .enumerate()
             {
                 let head = if i == 0 && !alone {
-                    format!("{}{}", accent(&name), " ".repeat(column - name.width()))
+                    format!("{}{}", accent(&name), dots(column - name.width()))
                 } else {
                     " ".repeat(column)
                 };
@@ -137,13 +141,13 @@ impl Card {
             .iter()
             .filter_map(|item| match item {
                 Item::Result(line) if line.kind == Kind::Help => {
-                    Some(safe(&line.label).width() + 2)
+                    Some(safe(&line.label).width() + LEADER)
                 }
                 _ => None,
             })
             .max()
             .unwrap_or_default()
-            .clamp(23, 30);
+            .min(34);
         let mut rows = vec![];
         for item in &self.items {
             match item {
@@ -332,6 +336,7 @@ mod tests {
         for name in [
             "/cd <dir>",
             "/effort [auto|low|high|max]",
+            "/connect <provider|url>",
             "/a-name-far-too-long-to-share-a-line-with [anything]",
         ] {
             card.items.push(Item::Result(ResultLine {
@@ -345,8 +350,14 @@ mod tests {
             .iter()
             .filter_map(|row| row.find("what it does").map(|i| row[..i].width()))
             .collect();
-        assert_eq!(at.len(), 3, "{rows:?}");
+        assert_eq!(at.len(), 4, "{rows:?}");
         assert!(at.iter().all(|&column| column == at[0]), "{rows:?}");
+        // Dots lead from a name to what it does.
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("/effort [auto|low|high|max].......what it does")),
+            "{rows:?}"
+        );
         assert!(
             rows.iter()
                 .any(|row| row.contains("[anything]") && !row.contains("what"))
