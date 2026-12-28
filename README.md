@@ -77,27 +77,27 @@ $ sage
 
 | Command | |
 |---|---|
-| `/connect <provider>` | Store an API key. `/connect <url> <model>` adds any OpenAI-compatible endpoint, such as Ollama or LM Studio. |
-| `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
+| `/connect` | Pick a provider and store its API key. `/connect <url> <model>` adds any OpenAI-compatible endpoint, such as Ollama or LM Studio, or changes its address. |
+| `/model`, `/provider`, `/effort` | Switch what runs, and how hard it thinks. `/model` and `/provider` alone open a list to pick from; type to search it. `auto`, the default, is the recommended effort: it starts low and rises by itself when the task needs it. |
 | `/update` | Check the latest stable official release. On recognized Windows portable CLI installs, `/update install v<version>` verifies and stages the exact release, and `/update cancel` discards it. Quit Sage normally to apply a staged update. Custom builds (including versioned <code>installed/&lt;hash&gt;</code> folders) use the official download page; Sage never overwrites these in place. |
 | `/permissions ask`, `/permissions auto` | Change the permission mode immediately, even during a reply, and save it for all chat folders. Auto continues ordinary waiting steps; steps that require approval in Auto still wait. Use `--ask` to ask for this launch only. |
 | `/progress [on\|off]` | Toggle midway messages or explicitly enable or disable them. Updates fold into activity after the answer. |
 | Click a reply’s tool count | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
-| `/tools compact` | Start collapsed. Each result previews five output lines. Click Show more for the rest. |
+| `/tools compact` | Start collapsed. Each result previews five output lines, and a failed one those that end on its error. Click Show more for the rest. |
 | `/tools full` | Open the lists and result cards automatically. Both modes also update earlier replies and are saved per Sage profile. Use /tools to see the current mode. |
 | `/thinking [number]` | Show recorded thinking separately for the latest or a numbered reply. |
 | Wheel / PgUp / PgDn | Scroll the conversation. Ctrl+End jumps to the latest message. Hold Shift while dragging to select text in Windows Terminal. |
-| F2 / Shift+F2 | Open or close the focused disclosure / focus the next visible one. With a pending approval, F2 or Ctrl+O inspects but never approves. |
+| F2 / Shift+F2 | Open or close the focused disclosure / focus the next visible one. With a pending approval, F2 or Ctrl+O shows all of a long request but never approves it. |
 | `/reply [number]` | Reread a complete answer, including after resizing the terminal. |
 | `/copy [number]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |
 | `/` | Open the command list. Type to filter, use Up/Down to browse, and press Enter to pick one. |
-| `/sessions`, `/resume <id>` | Browse recent sessions by local date. Use Up/Down to scroll, `/` to search titles and folders, Enter to resume, and Esc to close. Sessions survive restarts; `sage -c` continues the last one in a folder. |
+| `/sessions`, `/resume <id>` | Browse recent sessions, with how each one ended. Type to search titles and folders, use Up/Down to browse, Enter to open, and Esc to close. Sessions survive restarts; `sage -c` continues the last one in a folder. |
 | `/rename <title>` | Set a title explicitly. New terminal sessions get a short local title from the first meaningful message, without a model request. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
 | `/init`, `/diff`, `/cost`, `/status` | Write an `AGENTS.md`; see what changed, what it cost and what is set. |
 
-`@file` attaches a file. Use `@"file with spaces"` for a path with spaces. Tab fills in the chosen entry, for commands too;
+`@file` attaches a file; the list also finds files in folders further down. A line under your message says which files went along and which were not found. Use `@"file with spaces"` for a path with spaces. Tab fills in the chosen entry, for commands too;
 Enter accepts an attachment suggestion. `!command` runs one yourself and Ctrl-C stops a run.
 Ctrl+A selects the whole draft; Backspace removes the selection. A bracketed terminal paste
 keeps all text in the draft until you press Enter. In native Windows terminals, use **Alt+V**
@@ -107,12 +107,12 @@ While Sage works, keep typing. **Enter** applies `/permissions ask` or `/permiss
 lookups like `/status` immediately. It queues follow-ups and settings such as `/effort high` for after the reply. Shell commands,
 sign-in, and session-changing commands stay in the draft until you press Enter when idle.
 **F3** stops the
-current run and sends the draft as soon as the session is idle; it doesn't inject text into
+current run and sends the draft as soon as the session is idle. Queued messages stand above the input. Steering doesn't inject text into
 an in-flight model request. **Ctrl+C** stops the run and pauses the queue without clearing your
 draft, and **F7** resumes that queue once idle. Use **F5** to allow or **F6** to deny a displayed
-approval; typing and Enter never approve it. Commands start collapsed. **Ctrl+O** (or **F2**)
-shows the pending operation without approving it; **PgUp/PgDn** page through long requests.
-Afterward the decision stays in Activity, not in a second command transcript. Jobs explicitly started in the background
+approval; typing and Enter never approve it. The request shows what would run; **Ctrl+O** (or **F2**)
+opens a long one in full, and **PgUp/PgDn** page through it.
+What you deny stays in the tool list. Afterward the decision stays in Activity, not in a second command transcript. Jobs explicitly started in the background
 keep their usual lifecycle; stopping the turn does not kill those jobs.
 `/help` lists every command and key. Local commands such as `/cd` keep their result with the command; model and shell output remain separate. Completed reasoning appears as one “Thought for…” heading, with the tool list inside it when available.
 

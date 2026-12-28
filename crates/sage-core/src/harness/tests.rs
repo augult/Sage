@@ -796,6 +796,7 @@ fn what_was_stored_before_there_were_skills_still_loads() {
         status: SessionStatus::Idle,
         outcome: None,
         verified: None,
+        ending: Ending::Plain,
         stats: Stats::default(),
         skills: vec!["ui".into()],
         goal: None,
@@ -1215,6 +1216,7 @@ fn logs_and_metas_that_hold_what_was_retired_still_open() {
         status: SessionStatus::Idle,
         outcome: Some(FinishStatus::Done),
         verified: Some(true),
+        ending: Ending::Plain,
         stats: Stats {
             turns: 7,
             ..Stats::default()

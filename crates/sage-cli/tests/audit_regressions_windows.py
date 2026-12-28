@@ -48,7 +48,7 @@ def main():
                         submit(w, "show this fixture")
                         w.has("FIXTURE-ANSWER")
                     submit(w, "/sessions")
-                    w.has("Today")
+                    w.has("\u2500 sessions")
                     w.key("Esc")
                     time.sleep(.2)
                     w.send(r"@sample\ExAm")

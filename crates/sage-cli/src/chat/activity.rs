@@ -46,7 +46,11 @@ fn end(events: &[Event]) -> Option<(FinishStatus, &str, bool, &str)> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
-    Checked { partial: bool },
+    Checked {
+        partial: bool,
+    },
+    /// The checks that fail on the files as they are now, by their commands.
+    Failed(Vec<String>),
     NotChecked(String),
 }
 
@@ -58,6 +62,28 @@ fn changes_a_file(event: &Event) -> bool {
             ..
         }
     )
+}
+
+/// The commands of the checks that failed when they last ran, unless a file has
+/// changed since then.
+fn failing_checks(events: &[Event]) -> Vec<String> {
+    let mut states = BTreeMap::new();
+    for event in events {
+        match &event.kind {
+            EventKind::Watch {
+                name, cmd, state, ..
+            } => {
+                states.insert(name.as_str(), (cmd, *state));
+            }
+            _ if changes_a_file(event) => states.clear(),
+            _ => {}
+        }
+    }
+    states
+        .into_values()
+        .filter(|(_, state)| *state == WatchState::Fail)
+        .map(|(cmd, _)| one_row(cmd))
+        .collect()
 }
 
 /// Only what the harness itself established is called checked. Nothing is said
@@ -74,6 +100,10 @@ fn verdict(events: &[Event]) -> Option<Verdict> {
             .then(|| Verdict::Checked {
                 partial: evidence.contains("too large to see"),
             });
+    }
+    let failing = failing_checks(events);
+    if !failing.is_empty() && events.iter().any(changes_a_file) {
+        return Some(Verdict::Failed(failing));
     }
     let unchanged = evidence.is_empty() || evidence.starts_with("no changes were made");
     if status == FinishStatus::Yielded && unchanged {
@@ -160,6 +190,14 @@ fn stats(events: &[Event]) -> Vec<String> {
 /// The line under the answer: whether it was checked, then what it took.
 fn verdict_rows(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
     let (text, tone) = match verdict(events) {
+        Some(Verdict::Failed(commands)) => {
+            let what = if commands.len() == 1 {
+                "check failed"
+            } else {
+                "checks failed"
+            };
+            (format!("! {what}: {}", commands.join(", ")), theme::AMBER)
+        }
         Some(Verdict::Checked { partial: false }) => ("✓ checked".to_owned(), theme::SAGE),
         Some(Verdict::Checked { partial: true }) => {
             ("✓ checked (partial view)".to_owned(), theme::SAGE)
@@ -196,6 +234,118 @@ fn verdict_rows(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
             .map(|row| theme::tint(p, theme::DIM, row)),
     );
     rows
+}
+
+/// An error of the provider in plain words: what happened, what the provider
+/// said about it, and what to do now.
+struct Trouble {
+    what: String,
+    said: String,
+    next: &'static str,
+}
+
+fn trouble(error: &str) -> Option<Trouble> {
+    if let Some(rest) = error.strip_prefix("network error: ") {
+        return Some(Trouble {
+            what: match host(rest) {
+                Some(host) => format!("Sage cannot reach {host}"),
+                None => "The connection to the provider failed".into(),
+            },
+            said: if host(rest).is_some() {
+                String::new()
+            } else {
+                rest.to_owned()
+            },
+            next: "Check that you are online and that the provider's server is running. Then send your message again.",
+        });
+    }
+    let (status, said) = error
+        .strip_prefix("provider returned HTTP ")?
+        .split_once(':')?;
+    let status: u16 = status.parse().ok()?;
+    let said = match said.trim().strip_prefix("no details from ") {
+        Some(address) => format!("The address is {address}. It gave no details."),
+        None => said.trim().to_owned(),
+    };
+    let (what, next) = match status {
+        _ if said.contains(" has moved to ") => (
+            "The provider's address has moved",
+            "Add the new address with /connect <url> <model>.",
+        ),
+        401 | 403 => (
+            "The provider did not accept your API key",
+            "/connect <provider> stores a new key.",
+        ),
+        402 => (
+            "Your account with the provider has run out of credit",
+            "Add credit there, or pick another provider with /provider.",
+        ),
+        404 => (
+            "The provider does not know this model or address",
+            "/model picks another model. /connect <url> <model> sets the address.",
+        ),
+        405 => (
+            "This address does not take chat requests",
+            "Check that it starts with https:// and ends the way your provider says, often in /v1. Then add it again with /connect <url> <model>.",
+        ),
+        408 | 429 => (
+            "The provider is limiting how much you can ask",
+            "Wait a little and send your message again, or pick another model with /model.",
+        ),
+        500..=599 => (
+            "The provider has a problem of its own",
+            "Send your message again in a moment, or pick another provider with /provider.",
+        ),
+        _ => return None,
+    };
+    Some(Trouble {
+        what: format!("{what} (HTTP {status})"),
+        said,
+        next,
+    })
+}
+
+/// The server in the text of a connection that never came to be.
+fn host(error: &str) -> Option<&str> {
+    let url = error.split_once("error sending request for url (")?.1;
+    let rest = url.split_once("://")?.1;
+    rest.split(['/', ')'])
+        .next()
+        .filter(|host| !host.is_empty())
+}
+
+/// Why a request is being sent again, in a few words.
+pub(super) fn retry_reason(error: &str) -> String {
+    if let Some(rest) = error.strip_prefix("network error: ") {
+        return match host(rest) {
+            Some(host) => format!("cannot reach {host}"),
+            None if rest.starts_with("no answer") || rest.starts_with("no data") => {
+                "the provider has gone quiet".into()
+            }
+            None => "the connection dropped".into(),
+        };
+    }
+    let status = error
+        .strip_prefix("provider returned HTTP ")
+        .and_then(|rest| rest.split(':').next()?.parse::<u16>().ok());
+    match status {
+        Some(429) => "the provider asks to slow down".into(),
+        Some(status) => format!("the provider has a problem (HTTP {status})"),
+        None => "the reply was cut off".into(),
+    }
+}
+
+/// Commands in a hint stand out from the words around them.
+fn hint_text(row: &str, p: &Paint) -> String {
+    let mut out = String::new();
+    let mut command = false;
+    for word in row.split_inclusive(' ') {
+        command = word.starts_with('/') && word.len() > 2 && !word.starts_with("/v1")
+            || command && word.starts_with('<');
+        let tone = if command { theme::SAGE } else { theme::MUTED };
+        out.push_str(&theme::tint(p, tone, word));
+    }
+    out
 }
 
 fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
@@ -239,7 +389,16 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
         (FinishStatus::Error, reason) => Some(format!("Stopped due to an error: {reason}")),
         _ => None,
     };
-    if let Some(reason) = &stopped {
+    let trouble = trouble(summary).filter(|_| status == FinishStatus::Error);
+    if let Some(trouble) = &trouble {
+        let mut add = |text: &str, paint: &dyn Fn(&str) -> String| {
+            let text = super::listing::inline(text);
+            lines.extend(markdown::literal(&text, width).iter().map(|row| paint(row)));
+        };
+        add(&trouble.what, &|row| theme::tint(p, theme::RED, row));
+        add(&trouble.said, &|row| theme::tint(p, theme::BODY, row));
+        add(trouble.next, &|row| hint_text(row, p));
+    } else if let Some(reason) = &stopped {
         let reason = super::listing::inline(reason);
         let tone = if status == FinishStatus::Error {
             theme::RED
@@ -397,7 +556,7 @@ impl Reply {
             EventKind::StepEnd { status, .. } => {
                 let pending = step_start(&self.events, index)
                     .and_then(|start| self.tools.iter().rposition(|t| t.index == start));
-                if matches!(status, StepStatus::Skipped | StepStatus::Denied) {
+                if *status == StepStatus::Skipped {
                     if let Some(pos) = pending {
                         self.tools.remove(pos);
                     }
@@ -480,6 +639,28 @@ impl Reply {
         }
     }
 
+    /// What the folded list must not hide: checks that fail on the files as
+    /// they are, and what was not allowed to run.
+    fn setbacks(&self) -> [(usize, &'static str, Tone); 2] {
+        let denied = self.tools.iter().filter(|t| {
+            matches!(
+                self.events[t.index].kind,
+                EventKind::StepEnd {
+                    status: StepStatus::Denied,
+                    ..
+                }
+            )
+        });
+        let failed = match verdict(&self.events) {
+            Some(Verdict::Failed(commands)) => commands.len(),
+            _ => 0,
+        };
+        [
+            (failed, "failed", theme::AMBER),
+            (denied.count(), "denied", theme::RED),
+        ]
+    }
+
     pub fn rows(
         &self,
         columns: usize,
@@ -491,13 +672,22 @@ impl Reply {
         let mut rows = vec![];
         if !self.tools.is_empty() {
             let arrow = if self.tools_open { "▼" } else { "▶" };
-            let live = if self.live { " · live" } else { "" };
-            let title = format!("{arrow} {}{live}", count(self.tools.len(), "tool"));
+            let title = theme::fit(
+                &format!("{arrow} {}", count(self.tools.len(), "tool")),
+                grid,
+            );
+            let mut used = title.width();
+            let mut title = theme::tint(paint, theme::MUTED, &title);
+            for (n, what, tone) in self.setbacks() {
+                let text = format!("{n} {what}");
+                if n > 0 && used + 3 + text.width() <= grid {
+                    used += 3 + text.width();
+                    title.push_str(&theme::tint(paint, theme::DIM, " · "));
+                    title.push_str(&theme::tint(paint, tone, &text));
+                }
+            }
             buttons.push((rows.len(), Action::Tools));
-            rows.push(format!(
-                "{indent}{}",
-                theme::tint(paint, theme::MUTED, &theme::fit(&title, grid))
-            ));
+            rows.push(format!("{indent}{title}"));
             if self.tools_open {
                 // Below a row, a rail in the margin ties its details to it.
                 let room = grid.saturating_sub(2).max(1);
@@ -535,12 +725,18 @@ impl Reply {
         }
         // In one column with your messages.
         let width = grid.saturating_sub(2).clamp(1, 84);
-        let margin = format!("{indent}  ");
+        let failed = matches!(end(&self.events), Some((FinishStatus::Error, ..)));
         rows.extend(
             answer(&self.events, width, paint)
                 .into_iter()
                 .chain(verdict_rows(&self.events, width, paint))
-                .map(|line| format!("{margin}{line}")),
+                .enumerate()
+                .map(|(i, line)| match i {
+                    0 if failed && grid > 4 => {
+                        format!("{indent}{} {line}", theme::tint(paint, theme::RED, "×"))
+                    }
+                    _ => format!("{indent}  {line}"),
+                }),
         );
         if !rows.is_empty() {
             rows.push(String::new());
@@ -620,6 +816,35 @@ fn verb(tool: &str, active: bool, summary: &str) -> String {
         other => return theme::fit(&one_row(other), 7),
     };
     (if active { running } else { done }).into()
+}
+
+/// What a step that never ran would have done.
+fn wish(tool: &str, summary: &str) -> String {
+    match tool {
+        "shell" => "run".into(),
+        "read" | "edit" | "write" | "watch" => tool.into(),
+        "search" if summary.starts_with("files") => "list".into(),
+        "search" => "grep".into(),
+        other => theme::fit(&one_row(other), 7),
+    }
+}
+
+/// What the running step does, for the line that says Sage is at work.
+pub(super) fn doing(events: &[Event]) -> Option<(String, String)> {
+    let at = events.iter().rposition(|e| {
+        matches!(
+            e.kind,
+            EventKind::StepStart { .. } | EventKind::StepEnd { .. }
+        )
+    })?;
+    let EventKind::StepStart { tool, .. } = &events[at].kind else {
+        return None;
+    };
+    if matches!(tool.as_str(), "ask" | "finish") {
+        return None;
+    }
+    let step = describe(events, at);
+    Some((step.verb, step.target))
 }
 
 /// The changed line a reader would jump to, numbered as the file is now.
@@ -745,13 +970,17 @@ fn describe(events: &[Event], i: usize) -> Step {
         None if waiting(events, i) => set("?", theme::AMBER, "needs approval", theme::AMBER),
         None => set("◇", theme::MUTED, "", theme::MUTED),
         Some((StepStatus::Error, ..)) => set("×", theme::RED, "error", theme::RED),
-        Some((StepStatus::Denied, ..)) => set("×", theme::RED, "denied", theme::RED),
+        Some((StepStatus::Denied, ..)) => {
+            set("×", theme::RED, "denied", theme::RED);
+            step.verb = wish(tool, &summary);
+        }
         Some((StepStatus::Running, ..)) => set("◇", theme::MUTED, "running", theme::MUTED),
         Some((StepStatus::Skipped, ..)) => set("◇", theme::MUTED, "skipped", theme::MUTED),
-        Some((StepStatus::Surprise, _, explicit, _)) => {
-            // Without a prediction there was nothing to be surprised about.
-            let note = if explicit || tool != "shell" {
-                "surprise"
+        Some((StepStatus::Surprise, observation, explicit, _)) => {
+            // A command can end well and still not do what was predicted.
+            let failed = exit_code(observation).is_some_and(|code| code != 0);
+            let note = if tool == "shell" && explicit && !failed {
+                "unexpected"
             } else {
                 "failed"
             };
@@ -1227,6 +1456,50 @@ fn surprise_rows(
     (rows, note)
 }
 
+/// Lines of a long output in view before all of it is asked for.
+const PREVIEW: usize = 5;
+
+/// The first line of a shell result is written for the model. Of it, only what
+/// the rows around the output do not say is kept.
+fn shell_output(observation: &str) -> (Vec<String>, &str) {
+    let (head, rest) = observation.split_once('\n').unwrap_or((observation, ""));
+    if !["[ok] ", "[FAILED] ", "[SURPRISE] "]
+        .iter()
+        .any(|mark| head.starts_with(mark))
+    {
+        return (Vec::new(), observation);
+    }
+    let mut kept = Vec::new();
+    if let Some(at) = head.find(" lines not shown") {
+        let count = head[..at].rsplit(' ').next().unwrap_or_default();
+        kept.push(format!("{count} lines not shown"));
+    } else if rest.trim().is_empty() || rest.trim() == "(no output)" {
+        return (vec!["No output".into()], "");
+    }
+    (kept, rest)
+}
+
+/// The line that says what went wrong: the error a traceback ends with, or else
+/// the first line that speaks of one.
+fn key_line(output: &[String]) -> Option<usize> {
+    let lines: Vec<String> = output.iter().map(|line| markdown::clean(line)).collect();
+    let end = lines
+        .iter()
+        .position(|line| line.starts_with("--- where ("))
+        .unwrap_or(lines.len());
+    let names_error = |line: &String| {
+        let word = line.split([':', ' ']).next().unwrap_or_default();
+        word.len() > 5 && (word.ends_with("Error") || word.ends_with("Exception"))
+    };
+    lines[..end].iter().rposition(names_error).or_else(|| {
+        lines[..end].iter().position(|line| {
+            ["error", "Error", "FAIL", "panicked", "assert"]
+                .iter()
+                .any(|word| line.contains(word))
+        })
+    })
+}
+
 /// Everything recorded about one step, opened by a click on its row. Also
 /// returns which of the lines shows and hides the rest of a long output.
 fn details_rows(
@@ -1266,6 +1539,9 @@ fn details_rows(
     let i = entry.index;
     let mut output = Vec::new();
     let mut footer = None;
+    // The last line of the output that a preview shows, where that is not
+    // simply the fifth: the one that says what went wrong.
+    let mut preview_end = None;
     let mut warnings = Vec::new();
     match &events[i].kind {
         EventKind::Watch { cmd, detail, .. } => {
@@ -1274,6 +1550,7 @@ fn details_rows(
         }
         EventKind::StepStart { turn, tool, .. } | EventKind::StepEnd { turn, tool, .. } => {
             let running = matches!(events[i].kind, EventKind::StepStart { .. });
+            let mut explained = false;
             if let Some(start) = step_start(events, i)
                 && let EventKind::StepStart {
                     summary, expect, ..
@@ -1290,10 +1567,47 @@ fn details_rows(
                     Some(command) => format!("$ {command}"),
                     None => command,
                 };
-                push(&mut rows, &command, theme::BODY);
+                // The row above says it already where it had room for all of it.
+                if running || command.contains('\n') || command.width() + 32 > width {
+                    push(&mut rows, &command, theme::BODY);
+                    rows.push(String::new());
+                }
+                let mut field = |name: &str, value: &str| {
+                    const LABEL: usize = 10;
+                    let room = width.saturating_sub(LABEL).max(1);
+                    for (n, line) in markdown::literal(value, room).iter().enumerate() {
+                        let name = if n == 0 { name } else { "" };
+                        let name = markdown::clip(name, width.saturating_sub(1).min(LABEL));
+                        rows.push(theme::fit_painted(
+                            &format!(
+                                "{}{}",
+                                theme::tint(p, theme::MUTED, &format!("{name:<LABEL$}")),
+                                theme::tint(p, theme::BODY, line)
+                            ),
+                            width,
+                        ));
+                    }
+                };
                 if let Some(expect) = expect {
-                    let expect = format!("expected {}", expected_text(expect));
-                    push(&mut rows, &expect, theme::MUTED);
+                    let expect = expected_text(expect);
+                    if !expect.is_empty() {
+                        field("expected", &expect);
+                    }
+                    if let EventKind::StepEnd {
+                        status: StepStatus::Surprise,
+                        observation,
+                        violations,
+                        ms,
+                        ..
+                    } = &events[i].kind
+                    {
+                        let got = match exit_code(observation) {
+                            Some(code) => format!("exit {code}"),
+                            None => one_row(&violations.join("; ")),
+                        };
+                        field("got", &format!("{got} after {}", fmt_duration(*ms)));
+                        explained = true;
+                    }
                 }
             }
             if let EventKind::StepEnd {
@@ -1323,16 +1637,36 @@ fn details_rows(
                     _ if observation.trim().is_empty() => {
                         vec![theme::tint(p, theme::MUTED, "No output")]
                     }
+                    _ if tool == "shell" => {
+                        // How it ended is said around the output, in words for people.
+                        let (head, rest) = shell_output(observation);
+                        head.iter()
+                            .map(|line| theme::tint(p, theme::DIM, &theme::fit(line, width)))
+                            .chain(if rest.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                verbatim(rest, theme::MUTED)
+                            })
+                            .collect()
+                    }
                     _ => verbatim(observation, theme::MUTED),
                 };
+                if matches!(status, StepStatus::Surprise | StepStatus::Error) {
+                    preview_end = key_line(&output);
+                    if let Some(at) = preview_end {
+                        output[at] = theme::tint(p, theme::BODY, &markdown::clean(&output[at]));
+                    }
+                }
                 if *hidden_bytes > 0 {
                     warnings.push((
                         format!("{hidden_bytes} bytes omitted from the recorded result"),
                         theme::DIM,
                     ));
                 }
-                warnings.extend(violations.iter().map(|v| (v.clone(), theme::AMBER)));
-                footer = Some(format!("{} · {}", fmt_duration(*ms), word(*status)));
+                if !explained {
+                    warnings.extend(violations.iter().map(|v| (v.clone(), theme::AMBER)));
+                    footer = Some(format!("{} · {}", fmt_duration(*ms), word(*status)));
+                }
             } else {
                 footer = Some(if waiting(events, i) {
                     "waiting for approval".into()
@@ -1345,12 +1679,14 @@ fn details_rows(
     }
     let mut more = None;
     if !output.is_empty() {
-        if rows.len() > 1 {
+        if rows.last().is_some_and(|row| !row.is_empty()) {
             rows.push(String::new());
         }
-        let hidden = output.len().saturating_sub(5);
+        let hidden = output.len().saturating_sub(PREVIEW);
         if hidden > 0 && !entry.show_all {
-            output.truncate(5);
+            let end = preview_end.map_or(PREVIEW, |at| (at + 1).max(PREVIEW));
+            output.truncate(end);
+            output.drain(..end - PREVIEW);
         }
         rows.extend(output);
         if hidden > 0 {
@@ -1383,7 +1719,7 @@ fn push_one(rows: &mut Vec<String>, text: &str, tone: Tone, width: usize, p: &Pa
 fn word(status: StepStatus) -> &'static str {
     match status {
         StepStatus::Ok => "ok",
-        StepStatus::Surprise => "surprise",
+        StepStatus::Surprise => "failed",
         StepStatus::Error => "error",
         StepStatus::Running => "running",
         StepStatus::Denied => "denied",
@@ -1780,6 +2116,139 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_error_says_what_happened_and_what_to_do() {
+        let p = Paint { on: false };
+        let text = |message: &str| {
+            let failed = Event {
+                seq: 2,
+                ts: 2,
+                kind: EventKind::Finish {
+                    status: FinishStatus::Error,
+                    summary: message.into(),
+                    verified: false,
+                    evidence: String::new(),
+                },
+            };
+            let rows = Reply::new(vec![failed], ToolView::Compact).rows(100, &p, &mut vec![]);
+            rows.join("\n")
+        };
+        for (message, parts) in [
+            (
+                "provider returned HTTP 405: no details from http://x.test/v1",
+                [
+                    "   × This address does not take chat requests (HTTP 405)",
+                    "     The address is http://x.test/v1. It gave no details.",
+                    "/connect <url> <model>",
+                ],
+            ),
+            (
+                "provider returned HTTP 401: Incorrect API key provided.",
+                [
+                    "did not accept your API key (HTTP 401)",
+                    "Incorrect API key provided.",
+                    "/connect <provider> stores a new key",
+                ],
+            ),
+            (
+                "provider returned HTTP 301: http://x.test/v1 has moved to https://x.test/v1",
+                [
+                    "address has moved (HTTP 301)",
+                    "moved to https://x.test/v1",
+                    "/connect <url> <model>",
+                ],
+            ),
+            (
+                "network error: error sending request for url (http://127.0.0.1:9/v1/chat/completions)",
+                [
+                    "× Sage cannot reach 127.0.0.1:9",
+                    "Check that you are online",
+                    "Then send your",
+                ],
+            ),
+        ] {
+            let shown = text(message);
+            for part in parts {
+                assert!(shown.contains(part), "{part:?} is missing from\n{shown}");
+            }
+        }
+        // What has no better words keeps its own.
+        assert!(
+            text("provider returned HTTP 418: teapot")
+                .contains("× Stopped due to an error: provider returned HTTP 418: teapot")
+        );
+        assert_eq!(
+            retry_reason(
+                "network error: error sending request for url (http://a.test:1/v1/chat/completions)"
+            ),
+            "cannot reach a.test:1"
+        );
+        assert_eq!(
+            retry_reason("provider returned HTTP 503: busy"),
+            "the provider has a problem (HTTP 503)"
+        );
+    }
+
+    #[test]
+    fn a_failing_check_is_named_and_shows_on_the_folded_list() {
+        let mut events = story();
+        // The story up to the failed check, then the end.
+        events.truncate(5);
+        events.push(finish(
+            FinishStatus::Done,
+            false,
+            "watch tests has no passing result for the current files",
+        ));
+        let p = Paint { on: false };
+        let mut reply = Reply::new(events, ToolView::Compact);
+        let text = reply.rows(88, &p, &mut vec![]).join("\n");
+        assert!(text.contains("▶ 2 tools · 1 failed"), "{text}");
+        assert!(text.contains("! check failed: sh check.sh"), "{text}");
+        assert!(
+            !text.contains("not checked") && !text.contains("watch"),
+            "{text}"
+        );
+        reply.activate(Action::Tools);
+        reply.activate(Action::Tool(1));
+        let text = reply.rows(88, &p, &mut vec![]).join("\n");
+        for part in [
+            "│ expected  exit 0, PASS",
+            "│ got       exit 1 after 0.1s",
+            "│ FAIL: expected 60, got 29",
+        ] {
+            assert!(text.contains(part), "{part:?} is missing from\n{text}");
+        }
+        assert!(
+            !text.contains("SURPRISE") && !text.contains("$ sh"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_preview_ends_on_the_line_that_says_what_went_wrong() {
+        let trace = "[SURPRISE] expected exit 0, got exit 1 · 0.1s\n=====\nFAIL: test_discount\n-----\nTraceback (most recent call last):\n  File \"t.py\", line 14, in test\n    self.assertEqual(a, 180)\nAssertionError: -1800 != 180\n\nRan 3 tests\n\nFAILED (failures=1)";
+        let events = vec![
+            step_start_event(0, "shell", "python3 -m unittest", Some("exit 0")),
+            step_end(0, "shell", StepStatus::Surprise, trace, None),
+        ];
+        let p = Paint { on: false };
+        let mut reply = Reply::new(events, ToolView::Compact);
+        reply.activate(Action::Tools);
+        reply.activate(Action::Tool(0));
+        let text = reply.rows(88, &p, &mut vec![]).join("\n");
+        assert!(
+            text.contains("AssertionError: -1800 != 180\n   │ show 6 more lines"),
+            "{text}"
+        );
+        assert!(!text.contains("====="), "{text}");
+        reply.activate(Action::Output(0));
+        let text = reply.rows(88, &p, &mut vec![]).join("\n");
+        assert!(
+            text.contains("=====") && text.contains("FAILED (failures=1)"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn only_what_was_established_is_called_checked() {
         use FinishStatus::{Done, Stopped, Yielded};
         let of = |status, verified, evidence| verdict(&[finish(status, verified, evidence)]);
@@ -1968,7 +2437,7 @@ mod tests {
         let closed = markdown::clean(&reply.rows(88, &p, &mut vec![]).join("\n"));
         assert!(closed.contains("▶ 4 tools"), "{closed}");
         assert!(closed.contains("✓ checked · "), "{closed}");
-        assert!(!closed.contains("surprise"), "{closed}");
+        assert!(!closed.contains("failed"), "it was put right: {closed}");
         reply.activate(Action::Tools);
         let rows = reply.rows(88, &p, &mut vec![]);
         let open = markdown::clean(&rows.join("\n"));
@@ -1977,7 +2446,7 @@ mod tests {
             "● edited  report.sh:3",
             "+1 −1",
             "◆ ran     sh check.sh",
-            "surprise",
+            "failed",
             "│ expected   exit 0, PASS",
             "│ got        exit 1, FAIL: expected 60, got 29",
             "│ report.sh",
@@ -2073,14 +2542,18 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            assert!(render(&r).contains("▶ 2 tools") && !render(&r).contains("ran "));
+            assert!(render(&r).contains("▶ 3 tools · 1 denied") && !render(&r).contains("ran "));
             r.activate(Action::Tools);
             let list = render(&r);
             assert_eq!(list.matches("ran ").count(), 2);
+            assert!(
+                list.contains("× read ") && !list.contains("command-3"),
+                "{list}"
+            );
             assert!(!list.contains("row-0") && !list.contains("notice"));
             r.activate(Action::Tool(0));
             let one = render(&r);
-            assert!(one.contains("surprise") && one.contains("row-0") && !one.contains("row-1"));
+            assert!(one.contains("· failed") && one.contains("row-0") && !one.contains("row-1"));
             r.activate(Action::Tool(1));
             let preview = render(&r);
             assert!(preview.matches("output").count() < 180);
@@ -2088,8 +2561,11 @@ mod tests {
             r.activate(Action::Output(0));
             r.activate(Action::Output(1));
             let both = render(&r);
-            assert!(both.contains("· ok") && both.contains("· surprise"));
+            assert!(both.contains("· ok") && both.contains("· failed"));
             assert_eq!(both.matches("output").count(), 180);
+            r.activate(Action::Tool(2));
+            r.activate(Action::Output(2));
+            let both = render(&r);
             assert_eq!(render(&Reply::new(events.clone(), ToolView::Full)), both);
             r.set_mode(ToolView::Compact);
             assert_eq!(

@@ -1,15 +1,17 @@
 use super::approval::{Approval, operation};
-use super::{Paint, Shared, markdown, theme};
+use super::{Paint, Shared, activity, listing, markdown, theme};
 use crate::{Printer, goal_line};
 use reedline::RepaintSignal;
 use sage_core::events::{Channel, EventKind, FinishStatus, GoalState};
 use sage_core::harness::Harness;
+use sage_core::provider::openai::MAX_RETRIES;
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 // A Braille cell is tall and occupies one terminal column in every frame.
 const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -34,6 +36,33 @@ pub(super) struct RunRows {
     pub below: Vec<String>,
 }
 
+/// A request that failed and will be sent again.
+pub(super) struct Retry {
+    pub reason: String,
+    pub attempt: u32,
+    /// None where Sage was told to never give up.
+    pub most: Option<u32>,
+    pub at: Instant,
+}
+
+impl Retry {
+    fn text(&self) -> String {
+        let wait = self.at.saturating_duration_since(Instant::now());
+        let when = if wait.is_zero() {
+            "trying again now".to_owned()
+        } else {
+            format!("trying again in {}s", wait.as_millis().div_ceil(1000))
+        };
+        match self.most {
+            Some(most) if self.attempt <= most => format!("{when} · {} of {most}", self.attempt),
+            _ => when,
+        }
+    }
+}
+
+/// Queued messages in view; the rest are counted.
+const QUEUE_ROWS: usize = 3;
+
 pub(super) struct Running {
     pub approval: Option<Approval>,
     pub stopping: bool,
@@ -41,6 +70,9 @@ pub(super) struct Running {
     pub note: Option<String>,
     pub warning: Option<String>,
     pub phase: &'static str,
+    /// The step at work: what it does, and with what.
+    pub doing: Option<(String, String)>,
+    pub retry: Option<Retry>,
     elapsed: Duration,
 }
 
@@ -53,6 +85,8 @@ impl Running {
             note: None,
             warning: None,
             phase: "Starting",
+            doing: None,
+            retry: None,
             elapsed: Duration::ZERO,
         }
     }
@@ -72,64 +106,64 @@ impl Running {
         self.spinner() != old_frame || (self.approval.is_none() && !same_second)
     }
 
-    pub fn draw(
-        &mut self,
-        columns: usize,
-        rows: usize,
-        queued: usize,
-        paused: bool,
-        paint: &Paint,
-    ) -> RunRows {
-        let mut display = RunRows::default();
-        let lines = &mut display.below;
-        let phase = if self.steering {
-            "stopping to steer".to_owned()
-        } else if self.stopping {
-            "stopping".to_owned()
-        } else if self.approval.is_some() {
-            "waiting for approval".to_owned()
-        } else {
-            self.phase.to_lowercase()
-        };
+    /// The line that says what Sage is at.
+    fn at_work(&self, columns: usize, paint: &Paint) -> String {
         let indent = theme::indent(columns);
-        // Text under the list lines up with the answer.
-        let under = format!("{indent}  ");
-        let queue = if paused && queued > 0 {
-            format!("{queued} queued (paused)")
-        } else {
-            format!("{queued} queued")
-        };
-        let marker = self.spinner().unwrap_or('…');
-        let mut label = format!(" {phase} · {}s", self.elapsed.as_secs());
-        if queued > 0 {
-            label.push_str(&format!(" · {queue}"));
-        }
-        let limit = columns.saturating_sub(1);
-        if let Some(approval) = self.approval.as_mut().filter(|_| !self.stopping) {
-            let available = rows.saturating_sub(usize::from(queued > 0));
-            // The request keeps its own margin of two cells.
-            let shift = " ".repeat(theme::margin(columns).saturating_sub(2));
-            lines.extend(
-                approval
-                    .render(columns - shift.len(), available, paint)
-                    .into_iter()
-                    .map(|line| format!("{shift}{line}")),
-            );
-            if queued > 0 {
-                lines.push(format!("{indent}{}", paint.dim(&queue)));
+        let room = columns.saturating_sub(indent.len() + 3);
+        let marker = self.spinner().unwrap_or('…').to_string();
+        let marker = theme::tint(paint, theme::SAGE, &marker);
+        let time = format!(" · {}s", self.elapsed.as_secs());
+        let text = if self.stopping {
+            let what = if self.steering {
+                "stopping to steer"
+            } else {
+                "stopping"
+            };
+            let label = format!("{what}{time}");
+            theme::tint(paint, theme::DIM, markdown::clip(&label, room))
+        } else if let Some(retry) = &self.retry {
+            let when = format!(" · {}", retry.text());
+            if retry.reason.width() + when.width() <= room {
+                format!(
+                    "{}{}",
+                    theme::tint(paint, theme::AMBER, &retry.reason),
+                    theme::tint(paint, theme::DIM, &when)
+                )
+            } else {
+                theme::tint(paint, theme::AMBER, &theme::fit(&retry.reason, room))
             }
+        } else if let Some((verb, target)) = self
+            .doing
+            .as_ref()
+            .filter(|(verb, _)| verb.width() + time.width() + 12 <= room)
+        {
+            let target = theme::fit(target, room - verb.width() - time.width() - 1);
+            format!(
+                "{} {}{}",
+                theme::tint(paint, theme::BODY, verb),
+                theme::tint(paint, theme::MUTED, &target),
+                theme::tint(paint, theme::DIM, &time)
+            )
         } else {
-            let room = limit.saturating_sub(indent.len() + 1);
-            display.phase = Some(format!(
-                "{indent}{}{}",
-                theme::tint(paint, theme::SAGE, &marker.to_string()),
-                theme::tint(paint, theme::DIM, markdown::clip(&label, room))
-            ));
+            let label = format!("{}{time}", self.phase.to_lowercase());
+            theme::tint(paint, theme::DIM, markdown::clip(&label, room))
+        };
+        format!("{indent}{marker} {text}")
+    }
+
+    pub fn draw(&mut self, columns: usize, rows: usize, paint: &Paint) -> RunRows {
+        let mut display = RunRows::default();
+        // Text under the list lines up with the answer.
+        let under = format!("{}  ", theme::indent(columns));
+        if let Some(approval) = self.approval.as_mut().filter(|_| !self.stopping) {
+            display.below.extend(approval.render(columns, rows, paint));
+        } else {
+            display.phase = Some(self.at_work(columns, paint));
         }
-        let room = limit.saturating_sub(under.len());
+        let room = columns.saturating_sub(under.len() + 1);
         if let Some(warning) = &self.warning {
             let warning = markdown::clip(warning.trim_start(), room);
-            lines.push(format!(
+            display.below.push(format!(
                 "{under}{}",
                 theme::tint(paint, theme::AMBER, warning)
             ));
@@ -137,11 +171,71 @@ impl Running {
             && rows >= 15
             && self.approval.is_none()
         {
-            let note = markdown::clip(note.trim_start(), room);
-            lines.push(format!("{under}{}", theme::tint(paint, theme::DIM, note)));
+            let note = theme::fit(note.trim_start(), room);
+            display
+                .below
+                .push(format!("{under}{}", theme::tint(paint, theme::DIM, &note)));
         }
         display
     }
+}
+
+/// The messages that wait for the run to end, in the order they will be sent.
+pub(super) fn queue_rows(
+    queue: &[String],
+    paused: bool,
+    columns: usize,
+    most: usize,
+    paint: &Paint,
+) -> Vec<String> {
+    let most = most.min(QUEUE_ROWS);
+    if queue.is_empty() || most == 0 {
+        return Vec::new();
+    }
+    let indent = theme::indent(columns);
+    let bar = theme::tint(paint, theme::DIM, "▎");
+    let room = columns.saturating_sub(indent.len() + 3).max(1);
+    let shown = if queue.len() > most {
+        most - 1
+    } else {
+        queue.len()
+    };
+    let mut rows: Vec<String> = queue[..shown]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let state = match (paused, i) {
+                (true, _) => "paused",
+                (_, 0) => "next",
+                _ => "queued",
+            };
+            let text = listing::inline(text);
+            let noted = room >= state.len() + 15;
+            let text = theme::fit(&text, room - if noted { state.len() + 3 } else { 0 });
+            let state = if noted {
+                format!("   {state}")
+            } else {
+                String::new()
+            };
+            format!(
+                "{indent}{bar} {}{}",
+                theme::tint(paint, theme::MUTED, &text),
+                theme::tint(paint, theme::DIM, &state)
+            )
+        })
+        .collect();
+    if queue.len() > shown {
+        let more = if shown == 0 {
+            format!("{} queued", queue.len())
+        } else {
+            format!("{} more queued", queue.len() - shown)
+        };
+        rows.push(format!(
+            "{indent}{bar} {}",
+            theme::tint(paint, theme::DIM, &theme::fit(&more, room))
+        ));
+    }
+    rows
 }
 
 /// The run is not eligible for a follow-up until the harness has persisted idle
@@ -197,6 +291,7 @@ async fn follow(
         pending: None,
         width: 0,
     };
+    let endless = h.state().auto_retry;
     let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(FRAME_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -227,6 +322,32 @@ async fn follow(
                 if run.phase != phase {
                     run.phase = phase;
                     changed = true;
+                }
+                match &ev.kind {
+                    EventKind::Retry {
+                        attempt,
+                        wait_ms,
+                        reason,
+                        ..
+                    } => {
+                        run.retry = Some(Retry {
+                            reason: activity::retry_reason(reason),
+                            attempt: *attempt,
+                            most: (!endless).then_some(MAX_RETRIES),
+                            at: Instant::now() + Duration::from_millis(*wait_ms),
+                        });
+                        changed = true;
+                    }
+                    EventKind::TurnStart { .. }
+                    | EventKind::Delta { .. }
+                    | EventKind::Model { .. }
+                    | EventKind::StepStart { .. }
+                        if run.retry.is_some() =>
+                    {
+                        run.retry = None;
+                        changed = true;
+                    }
+                    _ => {}
                 }
                 match &ev.kind {
                     EventKind::ApprovalResolved { id, .. }
@@ -303,7 +424,13 @@ async fn follow(
                 _ => {}
             }
             if !ev.kind.transient() {
-                changed |= ui.view.lock().unwrap().timeline.record(ev);
+                let mut view = ui.view.lock().unwrap();
+                changed |= view.timeline.record(ev);
+                let doing = activity::doing(view.timeline.live_events());
+                if let Some(run) = &mut view.running {
+                    changed |= run.doing != doing;
+                    run.doing = doing;
+                }
             }
             if changed {
                 ui.changed();
@@ -346,6 +473,16 @@ pub(super) struct FollowUps {
 impl FollowUps {
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    /// What waits, in the order it will be sent.
+    pub fn texts(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .map(|(item, _)| match item {
+                Queued::Message(text) | Queued::Command(text) => text.clone(),
+            })
+            .collect()
     }
 
     pub fn push(&mut self, item: Queued, steer: bool) {
@@ -405,10 +542,10 @@ mod tests {
         assert_eq!(run.spinner(), None);
         assert!(!run.tick(Duration::from_secs(3)));
         assert!(
-            run.draw(48, 16, 0, false, &Paint { on: false })
+            run.draw(48, 16, &Paint { on: false })
                 .below
                 .join(" ")
-                .contains("F5 allow")
+                .contains("[F5] allow")
         );
 
         run.approval = None;
@@ -417,11 +554,65 @@ mod tests {
         assert!(!run.tick(Duration::from_millis(3300)));
         assert!(run.tick(Duration::from_secs(4)));
         assert!(
-            run.draw(48, 16, 0, false, &Paint { on: false })
+            run.draw(48, 16, &Paint { on: false })
                 .phase
                 .unwrap()
                 .contains("… stopping · 4s")
         );
+    }
+
+    #[test]
+    fn the_busy_line_names_the_step_and_a_retry_its_reason() {
+        let p = Paint { on: false };
+        let mut run = Running::new();
+        run.tick(Duration::from_secs(5));
+        run.phase = "Working";
+        run.doing = Some(("running".into(), "python3 -m unittest -q".into()));
+        assert!(
+            run.at_work(88, &p)
+                .ends_with("running python3 -m unittest -q · 5s")
+        );
+        for columns in 4..88 {
+            assert!(run.at_work(columns, &p).width() < columns);
+        }
+        run.retry = Some(Retry {
+            reason: "cannot reach 127.0.0.1:8799".into(),
+            attempt: 3,
+            most: Some(8),
+            at: Instant::now() + Duration::from_millis(3500),
+        });
+        assert!(
+            run.at_work(88, &p)
+                .ends_with("cannot reach 127.0.0.1:8799 · trying again in 4s · 3 of 8")
+        );
+        for columns in 4..88 {
+            assert!(run.at_work(columns, &p).width() < columns);
+        }
+    }
+
+    #[test]
+    fn queued_messages_are_listed_in_the_order_they_go() {
+        let p = Paint { on: false };
+        let queue: Vec<String> = ["Check the README", "And the\ndocs", "third", "fourth"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            queue_rows(&queue[..2], false, 88, 9, &p),
+            ["   ▎ Check the README   next", "   ▎ And the docs   queued"]
+        );
+        assert_eq!(
+            queue_rows(&queue, true, 88, 9, &p),
+            [
+                "   ▎ Check the README   paused",
+                "   ▎ And the docs   paused",
+                "   ▎ 2 more queued"
+            ]
+        );
+        assert_eq!(queue_rows(&queue, false, 88, 1, &p), ["   ▎ 4 queued"]);
+        for columns in 4..60 {
+            let rows = queue_rows(&queue, false, columns, 9, &p);
+            assert!(rows.iter().all(|row| row.width() < columns), "{rows:?}");
+        }
     }
 
     #[test]

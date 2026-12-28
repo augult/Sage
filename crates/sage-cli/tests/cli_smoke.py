@@ -188,7 +188,7 @@ def live_draft(binary, env, work, home, size):
             pump_until(lambda: (home / "cli-permissions.txt").read_text() == "ask")
             assert not LocalModel.release.is_set(), "permission command waited for the model"
             os.write(master, b"queued PTY follow-up\r")
-            pump_until(lambda: b"1 queued" in screen)
+            pump_until(lambda: b"queued PTY follow-up   next" in screen)
             os.write(master, b"unsubmitted draft")
             pump_until(lambda: b"unsubmitted draft" in screen)
             queued_users = [ev["text"] for ev in events() if ev["type"] == "user"]
@@ -243,7 +243,7 @@ def paused_command(binary, env, work, home, *, fail):
         os.write(master, b"Hold before queueing a command\r")
         until(b"[Enter] queue")
         os.write(master, b"/progress off\r")
-        until(b"1 queued")
+        until(b"/progress off   next")
         assert not applied.exists()
         os.write(master, b"saved draft")
         until(b"saved draft")
@@ -253,7 +253,7 @@ def paused_command(binary, env, work, home, *, fail):
             os.write(master, b"\x03")
             until(b"1 queued (paused)")
             LocalModel.release.set()
-        until(b"F7 resume")
+        until(b"[F7] resume")
         assert not applied.exists()
         # A session change must not replay the former session's commands.
         os.write(master, b"\x01\x7f/new\r")
@@ -263,7 +263,7 @@ def paused_command(binary, env, work, home, *, fail):
         assert not applied.exists()
         offset = len(screen)
         os.write(master, b"/resume\r")
-        until(b"F7 resume", after=offset)
+        until(b"[F7] resume", after=offset)
         os.write(master, b"\x1b[18~")
         until(b"Midway messages off")
         assert applied.read_text() == "off"
@@ -305,7 +305,7 @@ def live_approval(binary, env, work, home):
         ]
 
     try:
-        until(lambda: b"F5 allow" in screen)
+        until(lambda: b"[F5] allow" in screen)
         os.write(master, b"\r")  # Ordinary Enter cannot approve.
         os.write(master, b"\x1b[200~/permissions auto\nMore text\x1b[201~")
         until(lambda: b"More text" in screen)

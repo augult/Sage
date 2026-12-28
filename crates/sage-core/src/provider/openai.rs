@@ -179,6 +179,8 @@ pub struct OpenAiProvider {
     extras: Mutex<HashMap<String, Value>>,
 }
 
+/// How often a request is sent again before the run stops with the error.
+pub const MAX_RETRIES: u32 = 8;
 const MAX_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -224,13 +226,24 @@ impl OpenAiProvider {
             .user_agent(concat!("sage/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(20))
             .tcp_keepalive(Duration::from_secs(30))
+            // A client answers these redirects with a GET and drops the request's body, so the
+            // server at the new address refuses it with a bare 405. Report the redirect instead.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if matches!(attempt.status().as_u16(), 301..=303) {
+                    attempt.stop()
+                } else if attempt.previous().len() > 5 {
+                    attempt.error("too many redirects")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             dialect,
-            max_retries: 8,
+            max_retries: MAX_RETRIES,
             keep_retrying: Arc::default(),
             idle_timeout: Duration::from_secs(SILENT_THINKING_SECS),
             api_key: api_key.to_string(),
@@ -530,6 +543,13 @@ impl OpenAiProvider {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| retry_after(v, std::time::SystemTime::now()));
+            let address = shown_address(resp.url());
+            let moved = status
+                .is_redirection()
+                .then(|| resp.headers().get("location")?.to_str().ok())
+                .flatten()
+                .and_then(|to| resp.url().join(to).ok())
+                .map(|to| shown_address(&to));
             let text = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -548,7 +568,12 @@ impl OpenAiProvider {
             };
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                message: error_message(&text),
+                message: match (moved, error_message(&text)) {
+                    (Some(to), _) => format!("{address} has moved to {to}"),
+                    // Some servers refuse without a word: say at least who did.
+                    (None, said) if said.is_empty() => format!("no details from {address}"),
+                    (None, said) => said,
+                },
                 retry_after_secs,
             });
         }
@@ -623,6 +648,21 @@ impl OpenAiProvider {
         }
         Ok(response)
     }
+}
+
+/// The provider's address as its user typed it: without the path every request adds, and without
+/// anything in it that could be a secret.
+fn shown_address(url: &reqwest::Url) -> String {
+    let mut url = url.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    let text = url.to_string();
+    let text = text.trim_end_matches('/');
+    text.strip_suffix("/chat/completions")
+        .unwrap_or(text)
+        .to_owned()
 }
 
 fn error_message(body: &str) -> String {
@@ -1337,6 +1377,41 @@ mod tests {
                 Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
                 _ => break,
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_refusal_names_the_address_and_a_redirect_where_it_goes() {
+        for (status, wanted) in [
+            ("405 Method Not Allowed", "HTTP 405: no details from {}"),
+            // Followed, this would come back as a GET without a body.
+            (
+                "301 Moved Permanently\r\nlocation: https://user:secret@example.com/v1/chat/completions?key=secret",
+                "HTTP 301: {} has moved to https://example.com/v1",
+            ),
+        ] {
+            let base = failing_endpoint(9, status, "").await;
+            let mut p = OpenAiProvider::new(&base, "key", "model", Dialect::OpenAi).unwrap();
+            p.max_retries = 0;
+            let error = p
+                .chat(
+                    ChatRequest {
+                        messages: &[Message::user("hi")],
+                        tools: &json!([]),
+                        effort: Effort::High,
+                        max_tokens: 64,
+                        reasoning_cap: 0,
+                    },
+                    &mut |_| {},
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!("provider returned {}", wanted.replace("{}", &base))
+            );
         }
     }
 

@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// A colour, with the nearest entry of the 256-colour palette for terminals
 /// without true colour.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Tone {
     rgb: (u8, u8, u8),
     index: u8,
@@ -29,6 +29,10 @@ pub(super) const RED: Tone = tone(224, 108, 117, 168);
 pub(super) const MARK: Tone = tone(246, 205, 145, 222);
 pub(super) const MARK_BACK: Tone = tone(67, 50, 26, 58);
 pub(super) const HOVER_BACK: Tone = tone(33, 35, 40, 235);
+/// Behind code in an answer.
+pub(super) const CODE_BACK: Tone = tone(25, 27, 31, 234);
+/// Text in quotes, in code.
+pub(super) const SAND: Tone = tone(183, 169, 138, 180);
 pub(super) const SAGE_BACK: Tone = tone(37, 49, 40, 236);
 
 /// Set the window's ink, ground and cursor while the chat is open.
@@ -124,4 +128,15 @@ pub(super) fn fit(text: &str, width: usize) -> String {
         "{}…",
         super::markdown::clip(text, width.saturating_sub(1)).trim_end()
     )
+}
+
+/// The same for text that is painted already: cut rather than wrapped, it loses
+/// its colours.
+pub(super) fn fit_painted(text: &str, width: usize) -> String {
+    let plain = super::markdown::clean(text);
+    if plain.width() <= width {
+        text.to_owned()
+    } else {
+        fit(&plain, width)
+    }
 }

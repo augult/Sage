@@ -6,11 +6,14 @@
 
 mod activity;
 mod approval;
+mod code;
 mod command_card;
+mod frame;
 mod hint_keys;
 mod listing;
 mod markdown;
 mod palette;
+mod picker;
 mod private_history;
 mod run_editor;
 mod session_picker;
@@ -34,7 +37,7 @@ use reedline::{
 };
 use run_editor::{Controls, FollowUps, Outcome, Queued, Running};
 use sage_core::events::{Event, EventKind, FinishStatus};
-use sage_core::harness::{Changes, Harness, SessionMeta, SessionStatus, StartRequest};
+use sage_core::harness::{Changes, Ending, Harness, SessionMeta, SessionStatus, StartRequest};
 use sage_core::util::one_line;
 use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
@@ -213,12 +216,19 @@ struct View {
     draft: String,
     timeline: timeline::Timeline,
     running: Option<Running>,
-    queued: usize,
+    /// The messages and commands that wait for the run to end.
+    queue: Vec<String>,
     queue_paused: bool,
+    /// Ctrl+C was pressed at an empty prompt.
+    quitting: bool,
     footer: Vec<String>,
+    /// On the start screen: the session this folder was left with.
+    last: Option<String>,
     providers: Vec<(String, String)>,
     models: Vec<String>,
     disk_menu: Option<DiskMenu>,
+    /// Every file under a folder, for the names typed after `@`.
+    files: Option<(PathBuf, Vec<String>)>,
     /// Where the list of completions goes.
     place: palette::Place,
 }
@@ -254,6 +264,17 @@ impl DiskMenu {
         &self.rows.as_ref().expect("set above").1
     }
 }
+
+impl View {
+    fn no_provider(&self) -> bool {
+        self.footer
+            .first()
+            .is_some_and(|part| part.starts_with(NO_PROVIDER))
+    }
+}
+
+/// How the header and the status line begin where no provider has a key.
+const NO_PROVIDER: &str = "no key yet";
 
 type Shared = Arc<Mutex<View>>;
 
@@ -370,6 +391,48 @@ fn attachment_tokens(text: &str) -> impl Iterator<Item = AttachmentToken<'_>> {
     })
 }
 
+/// Whether the cursor is at the end of a file's name being typed.
+fn typing_file(before: &str) -> bool {
+    attachment_tokens(before)
+        .last()
+        .is_some_and(|token| token.end == before.len() && (!token.quoted || !token.closed))
+}
+
+/// What became of the attachment tokens in a message, for the rows under it.
+fn attachment_notes(text: &str, cwd: &Path, p: &Paint) -> Vec<String> {
+    let mut attached = Vec::new();
+    let mut problems = Vec::new();
+    for token in attachment_tokens(text).filter(|token| token.closed) {
+        let name = if token.quoted {
+            &token.path
+        } else {
+            token.path.trim_end_matches(ATTACHMENT_PUNCTUATION)
+        };
+        let path = expand(cwd, name);
+        let shown = listing::inline(name);
+        if path.is_file() {
+            attached.push(shown);
+        } else if name.is_empty() {
+        } else if path.is_dir() {
+            problems.push(format!("{shown} is a folder, so it was not attached"));
+        } else if token.quoted || Path::new(name).extension().is_some() {
+            // `@someone` and `@types/node` are no misspelled files.
+            problems.push(format!("{shown} was not found, so it was not attached"));
+        }
+    }
+    let mut rows = Vec::new();
+    if !attached.is_empty() {
+        let text = format!("attached {}", attached.join(", "));
+        rows.push(format!("  {}", theme::tint(p, theme::DIM, &text)));
+    }
+    rows.extend(
+        problems
+            .iter()
+            .map(|text| theme::tint(p, theme::AMBER, &format!("! {text}"))),
+    );
+    rows
+}
+
 /// What attachment tokens in a message name that are files.
 fn attachments(text: &str, cwd: &Path) -> Vec<String> {
     attachment_tokens(text)
@@ -389,11 +452,14 @@ fn attachments(text: &str, cwd: &Path) -> Vec<String> {
 
 /// A finished run's state, in a word or two.
 fn state_word(m: &SessionMeta) -> &'static str {
-    match (m.status, m.outcome, m.verified) {
-        (SessionStatus::Running, _, _) => "running",
-        (_, Some(FinishStatus::Done), Some(true)) => "done ✓",
-        (_, Some(FinishStatus::Done), _) => "done",
-        (_, Some(FinishStatus::Yielded), _) => "waiting",
+    use FinishStatus::{Done, Yielded};
+    match (m.status, m.outcome, m.ending) {
+        (SessionStatus::Running, ..) => "running",
+        (_, Some(Done | Yielded), Ending::CheckFailing) => "check failing",
+        (_, Some(Done | Yielded), Ending::Asked) => "asked you",
+        (_, Some(Done | Yielded), Ending::Checked) => "✓ checked",
+        (_, Some(Done), _) => "done",
+        (_, Some(Yielded), _) => "answered",
         (_, Some(FinishStatus::Stopped), _) => "stopped",
         (_, Some(FinishStatus::Budget), _) => "out of budget",
         (_, Some(FinishStatus::Incomplete), _) => "incomplete",
@@ -458,7 +524,11 @@ impl Complete {
             })
             .collect();
         found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        found
+        let mut nested = Vec::new();
+        if prefix == "@" && dir.is_empty() && !stem.is_empty() && !stem.starts_with('.') {
+            nested = self.nested_files(&cwd, stem, 40usize.saturating_sub(found.len()));
+        }
+        let near: Vec<_> = found
             .into_iter()
             .take(40)
             .map(|(is_dir, name)| {
@@ -482,9 +552,61 @@ impl Complete {
                 } else {
                     format!("{prefix}{path}")
                 };
-                suggestion(value, String::new(), Span::new(start, end), !is_dir)
+                (value, path, is_dir)
+            })
+            .collect();
+        near.into_iter()
+            .chain(
+                nested
+                    .into_iter()
+                    .map(|path| (quoted_path(&path, quoted), path, false)),
+            )
+            .map(|(value, path, is_dir)| Suggestion {
+                // The list shows names as they are, without the marks they need here.
+                display_override: (prefix == "@").then_some(path),
+                ..suggestion(value, String::new(), Span::new(start, end), !is_dir)
             })
             .collect()
+    }
+
+    /// Files further down whose names begin with `stem`, then those that contain it.
+    fn nested_files(&self, cwd: &Path, stem: &str, most: usize) -> Vec<String> {
+        let mut view = self.view.lock().unwrap();
+        if view.files.as_ref().is_none_or(|(root, _)| root != cwd) {
+            let budget = std::time::Duration::from_millis(150);
+            let files = sage_core::workspace::files_under(cwd, 20_000, budget);
+            view.files = Some((cwd.to_owned(), files));
+        }
+        let stem = stem.to_lowercase();
+        let files = view.files.iter().flat_map(|(_, files)| files);
+        let mut found: Vec<(bool, &String)> = files
+            .filter_map(|path| {
+                let (_, name) = path.rsplit_once('/')?;
+                let name = name.to_lowercase();
+                name.contains(&stem)
+                    .then(|| (!name.starts_with(&stem), path))
+            })
+            .collect();
+        found.sort();
+        found
+            .into_iter()
+            .take(most)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+}
+
+/// `@path`, in quotes where the path would not end by itself.
+fn quoted_path(path: &str, quoted: bool) -> String {
+    if quoted
+        || path.contains(char::is_whitespace)
+        || path.contains('"')
+        || path.ends_with(ATTACHMENT_PUNCTUATION)
+    {
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("@\"{escaped}\"")
+    } else {
+        format!("@{path}")
     }
 }
 
@@ -619,6 +741,54 @@ fn sent_rows(text: &str, columns: usize, paint: &Paint) -> Vec<String> {
         .collect()
 }
 
+/// Where the input breaks into rows of whole words. A break takes the place of the space at the
+/// byte offset it names, so that the text drawn stays as long as the text typed and the cursor
+/// stays right. Also returns the rows the text takes. A word longer than a row is left to the
+/// terminal, which cuts it at its edge.
+fn wrap_input(text: &str, columns: usize) -> (Vec<usize>, usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let columns = columns.max(1);
+    let begin = theme::margin(columns) + 2;
+    let end = (begin + theme::grid(columns).saturating_sub(2).max(1))
+        .min(columns.saturating_sub(1))
+        .max(begin + 1);
+    let mut breaks = Vec::new();
+    let mut rows = 1;
+    let mut x = begin;
+    // The last space of this row, and the column after it.
+    let mut space: Option<(usize, usize)> = None;
+    for (at, g) in text.grapheme_indices(true) {
+        if g.contains('\n') {
+            (x, space) = (begin, None);
+            rows += 1;
+            continue;
+        }
+        let width = g.width();
+        if x + width > end {
+            if g == " " {
+                breaks.push(at);
+                (x, space) = (begin, None);
+                rows += 1;
+                continue;
+            }
+            if let Some((from, after)) = space.take() {
+                breaks.push(from);
+                x = begin + x - after;
+                rows += 1;
+            } else if x + width > columns {
+                x = 0;
+                rows += 1;
+            }
+        }
+        x += width;
+        if g == " " {
+            space = Some((at, x));
+        }
+    }
+    // The cursor after a row that is full to its edge stands on the next one.
+    (breaks, rows + usize::from(x >= columns))
+}
+
 struct ActivityData {
     events: Vec<Event>,
     reply: usize,
@@ -632,18 +802,12 @@ impl Line {
         let mut view = self.0.lock().unwrap();
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
-        let (queued, paused) = (view.queued, view.queue_paused);
         // Keep the entire input and status line inside the viewport. The
         // highlighter sees the actual draft first.
-        let prompt = theme::margin(columns) + 2;
-        let input: usize = view
-            .draft
-            .split('\n')
-            .map(|s| 1 + (prompt + s.width()) / columns)
-            .sum();
+        let (_, input) = wrap_input(&view.draft, columns);
         // The most a list of completions takes, with the status line over it.
         let listing = view.draft.starts_with('/') || view.draft.contains('@');
-        let most = palette::list_rows(COMMANDS.len(), rows, true).max(usize::from(MENU_ROWS) + 4);
+        let most = palette::most_rows(rows);
         // The list never moves the conversation, but it may cover the end of
         // it. A request waiting for approval must stay in view, and without
         // escape codes nothing can be drawn over: then the list takes its rows.
@@ -654,11 +818,32 @@ impl Line {
         // whether or not the command list is open.
         let spacer = rows >= 20 && !view.timeline.is_empty();
         let room = rows.saturating_sub(input + 3 + menu + usize::from(spacer));
-        let run = view
+        // What waits to be sent stands right above the input. A request that needs an answer
+        // comes first where rows are short.
+        let waiting = if asking {
+            room.saturating_sub(12)
+        } else {
+            room / 4
+        };
+        let queue = run_editor::queue_rows(
+            &view.queue,
+            view.queue_paused,
+            columns,
+            waiting.max(usize::from(room >= 3)),
+            &paint,
+        );
+        let room = room.saturating_sub(queue.len());
+        let mut run = view
             .running
             .as_mut()
-            .map(|run| run.draw(columns, room, queued, paused, &paint))
+            .map(|run| run.draw(columns, room, &paint))
             .unwrap_or_default();
+        if !queue.is_empty() {
+            if !run.below.is_empty() && spacer {
+                run.below.push(String::new());
+            }
+            run.below.extend(queue);
+        }
         let folder = tilde(&view.cwd);
         let header = timeline::header(
             env!("CARGO_PKG_VERSION"),
@@ -734,7 +919,7 @@ fn prompt_mark(columns: usize, color: bool) -> String {
 }
 
 /// Shown in the empty input. It is never part of the line.
-struct Placeholder(bool);
+struct Placeholder(bool, Shared);
 
 impl Hinter for Placeholder {
     fn handle(
@@ -750,7 +935,17 @@ impl Hinter for Placeholder {
         }
         let columns = usize::from(terminal_dimensions().0);
         let room = columns.saturating_sub(theme::margin(columns) + 3);
-        let text = theme::fit("Ask anything, or / for commands", room);
+        let text = {
+            let view = self.1.lock().unwrap();
+            if view.running.is_some() {
+                "Type to queue a message"
+            } else if view.no_provider() {
+                "Type /connect to add a provider"
+            } else {
+                "Ask anything, or / for commands"
+            }
+        };
+        let text = theme::fit(text, room);
         theme::tint(&Paint { on: true }, theme::DIM, &text)
     }
     fn complete_hint(&self) -> String {
@@ -768,7 +963,7 @@ struct Footer {
 }
 
 impl StatusLine for Footer {
-    fn status(&mut self, line: &str, _pos: usize, columns: u16, _ansi: bool) -> String {
+    fn status(&mut self, line: &str, pos: usize, columns: u16, ansi: bool) -> String {
         let columns = usize::from(columns);
         if columns < 8 {
             return String::new();
@@ -777,18 +972,23 @@ impl StatusLine for Footer {
             let place = &self.view.lock().unwrap().place;
             (place.open, place.over())
         };
-        // Under the input, the command list draws its own keys.
-        if open && !over && palette::is_command_draft(line) {
+        let command = palette::is_command_draft(line);
+        let file = typing_file(&line[..line.floor_char_boundary(pos.min(line.len()))]);
+        // Under the input, the lists of commands and files draw their own keys.
+        if open && !over && (command || file) {
             return String::new();
         }
+        let color = self.color && ansi;
+        let p = Paint { on: self.color };
+        let indent = theme::indent(columns);
         // Over the conversation, the status line keeps its row.
         let above = if over { "\n" } else { "" };
+        if open && file {
+            let keys = hint_keys::fit(palette::FILE_KEYS, columns - 1 - indent.len(), color);
+            return format!("{above}{indent}{keys}");
+        }
         // Argument completion keeps its existing footer.
-        if line.starts_with('/')
-            && !line.starts_with("//")
-            && (open || !palette::is_command_draft(line))
-        {
-            let indent = theme::indent(columns);
+        if line.starts_with('/') && !line.starts_with("//") && (open || !command) {
             if let Some((name, _)) = line[1..].split_once(' ')
                 && let Some(cmd) = COMMANDS
                     .iter()
@@ -796,105 +996,99 @@ impl StatusLine for Footer {
             {
                 let hint = format!("  {}  {}", cmd.args, cmd.about);
                 let hint = markdown::clip(&hint, columns - 1 - indent.len());
-                return format!("{above}{indent}{}", Paint { on: self.color }.dim(hint));
+                return format!("{above}{indent}{}", theme::tint(&p, theme::DIM, hint));
             }
-            let keys = hint_keys::fit(
-                &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
-                columns - 1 - indent.len(),
-                self.color && _ansi,
-            );
+            let keys = hint_keys::fit(palette::KEYS, columns - 1 - indent.len(), color);
             return format!("{above}{indent}{keys}");
         }
-        let indent = theme::indent(columns);
         let available = theme::grid(columns);
         let view = self.view.lock().unwrap();
-        let distance = view.timeline.remaining();
-        let p = Paint { on: self.color };
+        // A line of state with the key that changes it. The key alone goes first.
+        let with_key = |text: &str, key: (&str, &str)| {
+            let room = available.saturating_sub(text.width() + 3);
+            let keys = hint_keys::fit(&[key], room, color);
+            let text = theme::tint(&p, theme::MUTED, markdown::clip(text, available));
+            let gap = if keys.is_empty() { "" } else { "   " };
+            format!("\n{indent}{text}{gap}{keys}")
+        };
         // A blank row keeps this line clear of the input.
         if view
             .running
             .as_ref()
             .is_some_and(|r| r.approval.is_none() && !r.stopping)
         {
-            let queue = if view.queued > 0 {
-                format!(" · {} queued", view.queued)
-            } else {
-                String::new()
-            };
-            let hints = hint_keys::fit(
+            let keys = hint_keys::fit(
                 &[("Enter", "queue"), ("F3", "steer"), ("Ctrl+C", "stop")],
-                available.saturating_sub(queue.width()),
-                self.color && _ansi,
-            );
-            let queue = markdown::clip(&queue, available);
-            return format!("\n{indent}{hints}{queue}");
-        }
-        let info = if view.running.is_none() && view.queued > 0 {
-            format!("{} queued (paused) · F7 resume", view.queued)
-        } else if distance > 0 {
-            format!("↓ {distance} more lines   ·   Ctrl+End to return")
-        } else {
-            let checks = view.timeline.checks();
-            return format!(
-                "\n{indent}{}",
-                status_row(checks, &view.footer, available, &p)
-            );
-        };
-        let base = theme::MUTED.fg();
-        if let Some(keys) = hint_keys::marked(
-            &info,
-            &[hint_keys::Key::CtrlEnd],
-            available,
-            self.color && _ansi,
-            &base,
-        )
-        .or_else(|| {
-            hint_keys::marked(
-                &info,
-                &[hint_keys::Key::F7],
                 available,
-                self.color && _ansi,
-                &base,
-            )
-        }) {
+                color,
+            );
             return format!("\n{indent}{keys}");
         }
-        format!(
-            "\n{indent}{}",
-            theme::tint(&p, theme::MUTED, markdown::clip(&info, available))
-        )
+        if view.quitting && line.is_empty() {
+            let keys = hint_keys::fit(&[("Ctrl+C", "again to quit")], available, color);
+            return format!("\n{indent}{keys}");
+        }
+        if view.running.is_none() && !view.queue.is_empty() {
+            let text = format!("{} queued (paused)", view.queue.len());
+            return with_key(&text, ("F7", "resume"));
+        }
+        let distance = view.timeline.remaining();
+        if distance > 0 {
+            return with_key(&format!("↓ {distance} more lines"), ("Ctrl+End", "latest"));
+        }
+        let row = if view.no_provider() {
+            let left = theme::tint(&p, theme::AMBER, "no provider yet");
+            split_row(&left, &view.footer[1..], available, &p)
+        } else if let Some(last) = view.last.as_ref().filter(|_| view.timeline.is_empty()) {
+            // The header above names the model already.
+            let title = theme::fit(last, 40);
+            let left = format!(
+                "{}{}  {}",
+                theme::tint(&p, theme::DIM, "last: "),
+                theme::tint(&p, theme::MUTED, &title),
+                theme::tint(&p, theme::SAGE, "/resume")
+            );
+            split_row(&left, &view.footer[1..], available, &p)
+        } else {
+            status_row(view.timeline.checks(), &view.footer, available, &p)
+        };
+        format!("\n{indent}{row}")
     }
+}
+
+/// `left` at the left edge and `parts` at the right one. What is at the left
+/// goes first where both do not fit.
+fn split_row(left: &str, parts: &[String], width: usize, p: &Paint) -> String {
+    let taken = markdown::clean(left).width();
+    let (left, taken) = if taken + 24 <= width {
+        (left, taken)
+    } else {
+        ("", 0)
+    };
+    let info = footer_text(parts, width - taken - if taken > 0 { 3 } else { 0 });
+    format!(
+        "{left}{}{}",
+        " ".repeat(width.saturating_sub(taken + info.width())),
+        theme::tint(p, theme::DIM, &info)
+    )
 }
 
 /// The light for the checks at the left edge, and the model, effort and
 /// permissions at the right one.
 fn status_row(checks: Option<bool>, parts: &[String], width: usize, p: &Paint) -> String {
     let light = checks.map(|passing| {
-        if passing {
+        let (tone, text) = if passing {
             (theme::SAGE, "check passing")
         } else {
             (theme::AMBER, "check failing")
-        }
+        };
+        format!(
+            "{} {}",
+            theme::tint(p, tone, "●"),
+            theme::tint(p, theme::MUTED, text)
+        )
     });
-    let taken = light.map_or(0, |(_, text)| text.width() + 2);
-    // The light goes first where both do not fit.
-    let light = light.filter(|_| taken + 24 <= width);
-    let taken = if light.is_some() { taken } else { 0 };
-    let info = footer_text(parts, width - taken - if taken > 0 { 3 } else { 0 });
-    let mut row = String::new();
-    if let Some((tone, text)) = light {
-        row.push_str(&theme::tint(p, tone, "●"));
-        row.push(' ');
-        row.push_str(&theme::tint(p, theme::MUTED, text));
-    }
-    row.push_str(&" ".repeat(width.saturating_sub(taken + info.width())));
-    let tone = if info.starts_with("no key") {
-        theme::AMBER
-    } else {
-        theme::DIM
-    };
-    row.push_str(&theme::tint(p, tone, &info));
-    row
+    split_row(&light.unwrap_or_default(), parts, width, p)
 }
 
 fn footer_text(parts: &[String], available: usize) -> String {
@@ -1069,10 +1263,7 @@ impl EditMode for Keys {
             }
             return if view.timeline.mouse(mouse) {
                 ReedlineEvent::Repaint
-            } else if mouse.modifiers.is_empty()
-                && (view.draft.starts_with('/') || view.draft.contains('@'))
-                && pressed
-            {
+            } else if mouse.modifiers.is_empty() && view.place.open && pressed {
                 ReedlineEvent::Mouse {
                     column: mouse.column,
                     row: mouse.row,
@@ -1194,7 +1385,17 @@ struct SentHighlight(Shared, ExampleHighlighter);
 impl Highlighter for SentHighlight {
     fn highlight(&self, line: &str, cursor: usize) -> StyledText {
         line.clone_into(&mut self.0.lock().unwrap().draft);
-        self.1.highlight(line, cursor)
+        let mut styled = self.1.highlight(line, cursor);
+        let (breaks, _) = wrap_input(line, usize::from(terminal_dimensions().0));
+        let mut from = 0;
+        for (_, text) in &mut styled.buffer {
+            let to = from + text.len();
+            for &at in breaks.iter().filter(|at| (from..to).contains(at)) {
+                text.replace_range(at - from..=at - from, "\n");
+            }
+            from = to;
+        }
+        styled
     }
 }
 
@@ -1319,7 +1520,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
             view.clone(),
             ExampleHighlighter::new(vec![]),
         )))
-        .with_hinter(Box::new(Placeholder(color)))
+        .with_hinter(Box::new(Placeholder(color, view.clone())))
         .with_cursor_config(CursorConfig {
             emacs: color.then_some(SetCursorStyle::BlinkingBar),
             ..CursorConfig::default()
@@ -1403,6 +1604,10 @@ struct Chat {
     choices: Vec<String>,
     /// Ctrl-C pressed at an empty prompt: a second one quits.
     quitting: bool,
+    /// A message there was no provider for. It comes back once there is one.
+    unsent: Option<String>,
+    /// Text to put into the input before the next line is read.
+    draft: Option<String>,
     updater: crate::update::Updater,
 }
 
@@ -1486,7 +1691,7 @@ impl Chat {
             .unwrap()
             .timeline
             .list_row(listing::Listing::Field {
-                label: self.paint.red("✗"),
+                label: theme::tint(&self.paint, theme::RED, "×"),
                 value: text.to_owned(),
                 column: 4,
                 dim: false,
@@ -1550,7 +1755,7 @@ impl Chat {
         match (&provider, &model) {
             (Some(p), Some(m)) => parts.push(format!("{m} via {p}")),
             (Some(p), None) => parts.push(format!("via {p}")),
-            _ => parts.push("no key yet: /connect".into()),
+            _ => parts.push(format!("{NO_PROVIDER}: /connect")),
         }
         parts.push(format!("effort {}", self.effort_label()));
         parts.push(format!("permissions {}", self.autonomy));
@@ -1568,13 +1773,22 @@ impl Chat {
                 (p.id.clone(), format!("{} · {key}", p.name))
             })
             .collect();
+        let start = self.session.is_none() && self.view.lock().unwrap().timeline.is_empty();
+        let last = start.then(|| self.h.list()).and_then(|all| {
+            session_picker::latest_in_folder(&all, &self.cwd)
+                .map(|meta| listing::inline(&meta.title))
+                .filter(|title| !title.is_empty())
+        });
         let mut view = self.view.lock().unwrap();
         let timeline = std::mem::take(&mut view.timeline);
         let running = view.running.take();
         *view = View {
             running,
-            queued: self.follow_ups.len(),
+            queue: self.follow_ups.texts(),
             queue_paused: self.follow_ups.paused,
+            quitting: self.quitting,
+            last,
+            files: None,
             timeline,
             cwd: self.cwd.clone(),
             typed: String::new(),
@@ -1644,7 +1858,7 @@ impl Chat {
         // A goal is sent as a message of its own, which already shows it.
         if names_a_key(text)
             || live_input(text) == LiveInput::SetPermissions
-            || text.split_whitespace().next() == Some("/goal")
+            || (text.split_whitespace().next() == Some("/goal") && !asks_about_goal(text))
         {
             return;
         }
@@ -1671,7 +1885,7 @@ impl Chat {
                 self.end_command_echo();
                 return Flow::Go;
             }
-            if is_session_picker_command(text) {
+            if opens_a_list(text) {
                 return self.command(text);
             }
             if text.starts_with('/') && !text.starts_with("//") {
@@ -1738,6 +1952,15 @@ impl Chat {
                 }
             }
             "skills" | "skill" => self.skills(arg),
+            "goal" if asks_about_goal(text) => {
+                if self.session.is_none() {
+                    self.fail("no goal yet: /goal <condition> sets one");
+                } else {
+                    // The answer goes into the box of this command once it is there.
+                    self.end_command_echo();
+                    self.message(text, false);
+                }
+            }
             "goal" => {
                 self.message(text, false);
             }
@@ -1854,7 +2077,7 @@ impl Chat {
     fn sessions(&mut self) {
         let all = self.h.list();
         if all.is_empty() {
-            self.note("no sessions yet");
+            self.under_command("/sessions", |chat| chat.note("no sessions yet"));
             return;
         }
         if self.active.is_none()
@@ -1863,16 +2086,64 @@ impl Chat {
         {
             // Render the same idle chat behind the modal, without the submitted draft.
             self.refresh();
-            match session_picker::pick(&all, self.session.as_deref(), &self.view, self.color) {
+            let picked = tokio::task::block_in_place(|| {
+                session_picker::pick(&all, self.session.as_deref(), &self.view, self.color)
+            });
+            match picked {
                 Ok(Some(id)) => self.resume(&id),
                 Ok(None) => {}
                 Err(error) => {
-                    self.fail(&format!("Could not open session picker: {error}"));
+                    self.fail(&format!("Could not open the list of sessions: {error}"));
                     self.session_listing(&all);
                 }
             }
         } else {
             self.session_listing(&all);
+        }
+    }
+
+    /// Shows `command` as if it had been typed, with what `run` prints in its box.
+    fn under_command(&mut self, command: &str, run: impl FnOnce(&mut Self)) {
+        let open = self.view.lock().unwrap().timeline.in_command();
+        if open {
+            return run(self);
+        }
+        self.begin_command_echo(command);
+        run(self);
+        self.end_command_echo();
+    }
+
+    /// Whether a list can take over the input: not while a run is drawn above it.
+    fn can_pick(&self) -> bool {
+        self.active.is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    }
+
+    fn pick(&mut self, list: picker::List<'_>) -> Option<picker::Choice> {
+        // The same idle chat, without the submitted draft.
+        self.refresh();
+        match tokio::task::block_in_place(|| picker::pick(list, &self.view, self.color)) {
+            Ok(choice) => choice,
+            Err(error) => {
+                self.fail(&format!("Could not open the list: {error}"));
+                None
+            }
+        }
+    }
+
+    fn fill(
+        &mut self,
+        title: &str,
+        fields: Vec<picker::Field<'_>>,
+        note: &str,
+    ) -> Option<Vec<String>> {
+        self.refresh();
+        let form = || picker::fill(title, fields, note, &self.view, self.color);
+        match tokio::task::block_in_place(form) {
+            Ok(filled) => filled,
+            Err(error) => {
+                self.fail(&format!("Could not ask for it: {error}"));
+                None
+            }
         }
     }
 
@@ -2021,7 +2292,7 @@ impl Chat {
 
     fn show_queue(&self) {
         let mut view = self.view.lock().unwrap();
-        view.queued = self.follow_ups.len();
+        view.queue = self.follow_ups.texts();
         view.queue_paused = self.follow_ups.paused;
         self.terminal_ui.changed();
     }
@@ -2103,7 +2374,7 @@ impl Chat {
                 }
             }
             Outcome::Goal(message) => {
-                self.output(format!("  {message}"));
+                self.view.lock().unwrap().timeline.command_answer(&message);
             }
             Outcome::Closed => {
                 self.follow_ups.hold();
@@ -2249,46 +2520,11 @@ impl Chat {
         let state = self.h.state();
         let mut words = arg.split_whitespace();
         let Some(first) = words.next() else {
-            for p in &state.providers {
-                let key = if p.has_key {
-                    self.accent("key set")
-                } else {
-                    self.paint.dim("no key ")
-                };
-                self.field(
-                    format!("{:<12} {key}", listing::inline(&p.id)),
-                    &format!("{} · {}", p.name, p.key_env),
-                    24,
-                    true,
-                );
-            }
-            self.note("/connect <provider> stores a key · /connect <base-url> <model> adds an OpenAI-compatible endpoint (Ollama, vLLM, LM Studio)");
-            return;
+            return self.connect_list(&state);
         };
         if first.starts_with("http://") || first.starts_with("https://") {
             let models: Vec<String> = words.map(String::from).collect();
-            if models.is_empty() {
-                return self
-                    .fail("name the model too: /connect http://localhost:11434/v1 qwen3-coder");
-            }
-            let name = first
-                .split("://")
-                .nth(1)
-                .and_then(|rest| rest.split(['/', ':']).next())
-                .unwrap_or("custom")
-                .to_string();
-            eprint!("  API key for {name} (hidden; Enter for none): ");
-            let Some(key) = tokio::task::block_in_place(read_secret) else {
-                return self.note("cancelled");
-            };
-            match self.h.add_provider(&name, first, &models, &key) {
-                Ok(id) => {
-                    self.use_provider(&id, Some(models[0].clone()));
-                    self.ok(&format!("added {id}: {} via {first}", models[0]));
-                }
-                Err(e) => self.fail(&e),
-            }
-            return;
+            return self.connect_address(first, &models);
         }
         if words.next().is_some() {
             return self.fail(&format!(
@@ -2306,13 +2542,14 @@ impl Chat {
                     .join(", ")
             ));
         };
-        eprint!(
-            "  API key for {} (hidden; Enter on nothing cancels): ",
-            info.name
-        );
-        let key = match tokio::task::block_in_place(read_secret) {
-            Some(key) if !key.is_empty() => key,
-            _ => return self.note("nothing changed"),
+        let mut key = picker::Field::new("API key", "paste it here");
+        key.secret = true;
+        let note = "Saved on this computer. Only you can read it.";
+        let Some(key) = self
+            .fill(&info.name, vec![key], note)
+            .and_then(|filled| filled.into_iter().next())
+        else {
+            return self.note("nothing changed");
         };
         match self.h.set_key(&info.id, &key) {
             Ok(()) => {
@@ -2342,6 +2579,94 @@ impl Chat {
         }
     }
 
+    /// Every provider, and an address of one's own, to pick from.
+    fn connect_list(&mut self, state: &sage_core::harness::AppState) {
+        if !self.can_pick() {
+            for p in &state.providers {
+                self.field(listing::inline(&p.id), key_state(p).0, 18, true);
+            }
+            self.note("/connect <provider> stores a key · /connect <url> <model> adds an address");
+            return;
+        }
+        let own = state.providers.iter().filter(|p| !p.custom);
+        let own: Vec<_> = own.collect();
+        let mut entries: Vec<_> = own
+            .iter()
+            .map(|p| {
+                let (text, tone) = key_state(p);
+                provider_entry(p).state(text, tone)
+            })
+            .collect();
+        entries.push(picker::Entry::new(
+            "Other address",
+            "Ollama, LM Studio, vLLM and the like",
+        ));
+        let list = picker::List {
+            title: "connect",
+            enter: "add its key",
+            entries,
+            selected: 0,
+            other: None,
+        };
+        match self.pick(list) {
+            Some(picker::Choice::Entry(i)) if i < own.len() => {
+                let id = own[i].id.clone();
+                self.under_command(&format!("/connect {id}"), |chat| chat.connect(&id));
+            }
+            Some(_) => self.under_command("/connect", |chat| chat.connect_address("", &[])),
+            None => {}
+        }
+    }
+
+    /// Adds an OpenAI-compatible endpoint, asking for what was not typed. One
+    /// that is there already gets the new address.
+    fn connect_address(&mut self, address: &str, models: &[String]) {
+        let field = |label, hint, text: String| {
+            let mut field = picker::Field::new(label, hint);
+            field.text = text;
+            field
+        };
+        let mut key = picker::Field::new("API key", "none needed on your own computer");
+        (key.secret, key.optional) = (true, true);
+        let fields = vec![
+            field("address", "http://localhost:11434/v1", address.to_owned()),
+            field("model", "qwen3-coder", models.join(" ")),
+            key,
+        ];
+        let Some(filled) = self.fill("your own address", fields, "") else {
+            return self.note("nothing changed");
+        };
+        let [address, models, key] = filled.as_slice() else {
+            return;
+        };
+        let models: Vec<String> = models.split_whitespace().map(String::from).collect();
+        let name = address
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split(['/', ':']).next())
+            .filter(|host| !host.is_empty())
+            .unwrap_or("custom")
+            .to_string();
+        if !address.starts_with("http://") && !address.starts_with("https://") {
+            return self.fail("the address has to start with http:// or https://");
+        }
+        let state = self.h.state();
+        let old = state.providers.iter().find(|p| p.custom && p.name == name);
+        if let Some(old) = old
+            && let Err(problem) = self.h.remove_provider(&old.id)
+        {
+            return self.fail(&problem);
+        }
+        match self.h.add_provider(&name, address, &models, key) {
+            Ok(id) => {
+                self.use_provider(&id, Some(models[0].clone()));
+                let done = if old.is_some() { "changed" } else { "added" };
+                self.ok(&format!("{done} {id}: {} via {address}", models[0]));
+            }
+            Err(e) => self.fail(&e),
+        }
+    }
+
     /// Switches to `provider` (and `model`) here and as the default from now on.
     fn use_provider(&mut self, provider: &str, model: Option<String>) {
         self.start.provider = Some(provider.to_string());
@@ -2353,37 +2678,15 @@ impl Chat {
         if let Err(e) = self.h.set_defaults(Some(provider.to_string()), model, None) {
             self.fail(&format!("could not save it as the default: {e}"));
         }
+        // The message that had nowhere to go can be sent now.
+        self.draft = self.unsent.take().or(self.draft.take());
     }
 
     fn provider(&mut self, arg: &str) {
         let state = self.h.state();
         let (current, _) = self.target();
         if arg.is_empty() {
-            let marked = state
-                .providers
-                .iter()
-                .any(|p| Some(&p.id) == current.as_ref());
-            for p in &state.providers {
-                let mark = match (marked, Some(&p.id) == current.as_ref()) {
-                    (false, _) => String::new(),
-                    (true, true) => format!("{} ", self.accent("●")),
-                    (true, false) => "  ".into(),
-                };
-                let key = if p.has_key {
-                    self.accent("key set")
-                } else {
-                    self.paint.dim("no key ")
-                };
-                self.field(
-                    format!("{mark}{:<12} {key}", listing::inline(&p.id)),
-                    &one_line(&format!("{} · {}", p.name, p.models.join(", ")), 70),
-                    if marked { 26 } else { 24 },
-                    true,
-                );
-            }
-            self.output(String::new());
-            self.note("/provider <id> switches · /connect <id> adds a key");
-            return;
+            return self.provider_list(&state, current.as_deref());
         }
         let Some(info) = state.providers.iter().find(|p| p.id == arg) else {
             return self.fail(&format!("no provider {arg}: /provider lists them"));
@@ -2406,13 +2709,66 @@ impl Chat {
         }
     }
 
-    fn model(&mut self, arg: &str) {
-        let (provider, current) = self.target();
-        let Some(provider) = provider else {
-            return self.fail("no provider has a key yet: /connect <provider>");
+    /// The providers to pick from. One without a key asks for it.
+    fn provider_list(&mut self, state: &sage_core::harness::AppState, current: Option<&str>) {
+        if !self.can_pick() {
+            for p in &state.providers {
+                let in_use = Some(p.id.as_str()) == current;
+                let state = if in_use { "in use" } else { key_state(p).0 };
+                let about = format!("{} · {state}", models_in_short(&p.models));
+                self.field(listing::inline(&p.id), &about, 18, true);
+            }
+            self.note("/provider <id> switches · /connect <id> adds a key");
+            return;
+        }
+        // Those that can be used come first.
+        let mut all: Vec<_> = state.providers.iter().collect();
+        all.sort_by_key(|p| (Some(p.id.as_str()) != current, !p.has_key && !p.custom));
+        let entries = all.iter().map(|p| {
+            if Some(p.id.as_str()) == current {
+                provider_entry(p).state("in use", theme::SAGE)
+            } else {
+                let (text, tone) = key_state(p);
+                provider_entry(p).state(text, tone)
+            }
+        });
+        let list = picker::List {
+            title: "provider",
+            enter: "use, or add its key",
+            entries: entries.collect(),
+            selected: 0,
+            other: None,
         };
-        if arg.is_empty() {
-            let models = self.view.lock().unwrap().models.clone();
+        if let Some(picker::Choice::Entry(i)) = self.pick(list) {
+            let id = all[i].id.clone();
+            if all[i].has_key || all[i].custom {
+                self.under_command(&format!("/provider {id}"), |chat| chat.provider(&id));
+                return;
+            }
+            self.under_command(&format!("/connect {id}"), |chat| {
+                chat.connect(&id);
+                let keyed = chat.h.state().providers;
+                let keyed = keyed.iter().any(|p| p.id == id && p.has_key);
+                if keyed && chat.target().0.as_deref() != Some(&id) {
+                    chat.provider(&id);
+                }
+            });
+        }
+    }
+
+    /// The models of the provider in use. Any other name it serves can be typed.
+    fn model_list(&mut self, provider: &str, current: Option<String>) {
+        let state = self.h.state();
+        let mut models = state
+            .providers
+            .iter()
+            .find(|p| p.id == provider)
+            .map(|p| p.models.clone())
+            .unwrap_or_default();
+        if let Some(current) = current.as_ref().filter(|c| !models.contains(c)) {
+            models.insert(0, current.clone());
+        }
+        if !self.can_pick() {
             for m in &models {
                 let mark = if Some(m) == current.as_ref() {
                     self.accent("●")
@@ -2421,14 +2777,46 @@ impl Chat {
                 };
                 self.field(mark, m, 4, false);
             }
-            if current.as_ref().is_some_and(|c| !models.contains(c)) {
-                self.field(self.accent("●"), &current.unwrap_or_default(), 4, false);
-            }
-            self.output(String::new());
             self.note(&format!(
                 "/model <name> switches; any model {provider} serves will do"
             ));
             return;
+        }
+        let entries = models.iter().map(|m| {
+            let entry = picker::Entry::new(m, "");
+            if Some(m) == current.as_ref() {
+                entry.state("in use", theme::SAGE)
+            } else {
+                entry
+            }
+        });
+        let list = picker::List {
+            title: "model",
+            enter: "use",
+            entries: entries.collect(),
+            selected: models
+                .iter()
+                .position(|m| Some(m) == current.as_ref())
+                .unwrap_or(0),
+            other: Some("use this name"),
+        };
+        let name = match self.pick(list) {
+            Some(picker::Choice::Entry(i)) => models[i].clone(),
+            Some(picker::Choice::Typed(name)) => name,
+            None => return,
+        };
+        self.under_command(&format!("/model {name}"), |chat| chat.model(&name));
+    }
+
+    fn model(&mut self, arg: &str) {
+        let (provider, current) = self.target();
+        let Some(provider) = provider else {
+            return self.under_command("/model", |chat| {
+                chat.fail("no provider yet: /connect adds one");
+            });
+        };
+        if arg.is_empty() {
+            return self.model_list(&provider, current);
         }
         self.use_provider(&provider, Some(arg.to_string()));
         self.ok(&format!("model {arg} via {provider}"));
@@ -2670,17 +3058,60 @@ impl Chat {
         match self.meta() {
             None => self.note("no session yet"),
             Some(meta) => {
-                let printer = Printer {
-                    paint: Paint { on: self.color },
-                    verbose: false,
-                    pending: None,
-                    width: 0,
+                let stats = &meta.stats;
+                let row = |name: &str, value: String, more: String| {
+                    let more = theme::tint(&self.paint, theme::DIM, &more);
+                    let gap = if more.is_empty() { "" } else { "   " };
+                    let name = theme::tint(&self.paint, theme::MUTED, &format!("{name:<10}"));
+                    let value = theme::tint(&self.paint, theme::BODY, &value);
+                    self.output(format!("  {name}{value}{gap}{more}"));
                 };
-                self.output(super::indent(
-                    &printer.stats_block(&meta.stats, meta.simulated),
-                    "  ",
-                    8,
-                ));
+                let model = listing::inline(&meta.model);
+                let (cost, about) = if meta.simulated {
+                    ("none".into(), "a simulated run".into())
+                } else if stats.priced {
+                    let about = if stats.unpriced_usage {
+                        "at list price, for a part of it"
+                    } else {
+                        "at list price"
+                    };
+                    (format!("${:.4}", stats.cost), about.into())
+                } else {
+                    ("unknown".into(), format!("no prices for {model}"))
+                };
+                let tokens = |n: u64| format!("{} tokens", crate::k(n));
+                let cached = crate::pct(stats.cached_tokens, stats.prompt_tokens);
+                let mut read = format!("{cached} from cache");
+                if stats.estimated_usage && !meta.simulated {
+                    read.push_str(", partly estimated");
+                }
+                let thought = if stats.reasoning_tokens > 0 {
+                    format!("{} of them thinking", crate::k(stats.reasoning_tokens))
+                } else {
+                    String::new()
+                };
+                row(
+                    "time",
+                    sage_core::util::fmt_duration(stats.elapsed_ms),
+                    String::new(),
+                );
+                row("cost", cost, about);
+                row("read", tokens(stats.prompt_tokens), read);
+                row("written", tokens(stats.output_tokens), thought);
+                if self.verbose {
+                    let printer = Printer {
+                        paint: Paint { on: self.color },
+                        verbose: false,
+                        pending: None,
+                        width: 0,
+                    };
+                    self.output(String::new());
+                    self.output(super::indent(
+                        &printer.stats_block(stats, meta.simulated),
+                        "  ",
+                        8,
+                    ));
+                }
             }
         }
     }
@@ -2741,7 +3172,42 @@ impl Chat {
 
     /// Starts a run, leaving Reedline as the sole reader for the whole turn.
     fn message(&mut self, typed: &str, queued: bool) -> bool {
-        self.view.lock().unwrap().timeline.message(typed);
+        if !queued && self.target().0.is_none() {
+            // Said once, however often Enter is pressed.
+            if self.unsent.as_deref() != Some(typed) {
+                let mut view = self.view.lock().unwrap();
+                view.timeline.message(typed);
+                let p = &self.paint;
+                view.timeline.output(format!(
+                    "{} {}",
+                    theme::tint(p, theme::AMBER, "!"),
+                    theme::tint(
+                        p,
+                        theme::BODY,
+                        "Sage needs a model provider before it can answer."
+                    )
+                ));
+                view.timeline.output(format!(
+                    "  {}{}{}",
+                    theme::tint(p, theme::MUTED, "Type "),
+                    theme::tint(p, theme::SAGE, "/connect"),
+                    theme::tint(
+                        p,
+                        theme::MUTED,
+                        " to pick one. Your message comes back after that."
+                    )
+                ));
+            }
+            self.unsent = Some(typed.to_owned());
+            return false;
+        }
+        if asks_about_goal(typed) {
+            // Shown as a command already.
+        } else {
+            let notes = attachment_notes(typed, &self.cwd, &self.paint);
+            let mut view = self.view.lock().unwrap();
+            view.timeline.message_with(typed, notes);
+        }
         let mut text = typed.to_string();
         if let Ok(n) = text.trim().parse::<usize>()
             && (1..=self.choices.len()).contains(&n)
@@ -2811,12 +3277,49 @@ impl Chat {
     }
 }
 
-fn is_session_picker_command(text: &str) -> bool {
+/// Commands that open a list over the chat. They leave nothing behind when the list is closed.
+fn opens_a_list(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let command = words.next();
     !text.contains('\n')
-        && matches!(
-            text.split_whitespace().next(),
-            Some("/sessions" | "/history")
-        )
+        && match command {
+            Some("/sessions" | "/history") => true,
+            Some(
+                "/provider" | "/providers" | "/model" | "/models" | "/connect" | "/login" | "/key",
+            ) => words.next().is_none(),
+            _ => false,
+        }
+}
+
+/// `/goal` alone, which shows the goal, and the words that clear it.
+fn asks_about_goal(text: &str) -> bool {
+    use sage_core::goal::{Command, parse_command};
+    matches!(parse_command(text), Some(command) if !matches!(command, Command::Set(_)))
+}
+
+/// What a list says about a provider's models: the first one, and how many there are.
+fn models_in_short(models: &[String]) -> String {
+    match models {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    }
+}
+
+fn provider_entry(p: &sage_core::harness::ProviderInfo) -> picker::Entry {
+    let mut entry = picker::Entry::new(&p.name, &models_in_short(&p.models));
+    entry.search = format!("{} {}", p.id, p.models.join(" "));
+    entry
+}
+
+fn key_state(p: &sage_core::harness::ProviderInfo) -> (&'static str, theme::Tone) {
+    if p.has_key {
+        ("key set", theme::MUTED)
+    } else if p.custom {
+        ("", theme::DIM)
+    } else {
+        ("no key", theme::DIM)
+    }
 }
 
 /// Retain the newest bytes in the transcript. Live terminal output is unaffected.
@@ -2926,6 +3429,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let home = cwd.clone();
     let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let view: Shared = Arc::new(Mutex::new(View::default()));
     let permission_path = PathBuf::from(h.state().data_dir).join("cli-permissions.txt");
@@ -2968,6 +3472,8 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         .is_none_or(|s| s.trim() != "off"),
         choices: Vec::new(),
         quitting: false,
+        unsent: None,
+        draft: None,
         updater: crate::update::Updater::default(),
     };
     if let Some(id) = &resume {
@@ -2993,6 +3499,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         chat.refresh();
         screen.home();
         let prompt = Line(view.clone(), color);
+        if let Some(draft) = chat.draft.take() {
+            line_editor.run_edit_commands(&[EditCommand::InsertString(draft)]);
+        }
         let read = loop {
             if chat
                 .active
@@ -3025,7 +3534,6 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
                         break true;
                     }
                     chat.quitting = true;
-                    chat.note("Ctrl+C again (or Ctrl+D) quits");
                 }
                 continue;
             }
@@ -3040,7 +3548,7 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         if text.trim().is_empty() {
             continue;
         }
-        if !is_session_picker_command(&text) {
+        if !opens_a_list(&text) {
             view.lock().unwrap().timeline.follow();
         }
         if let Flow::Quit = chat.line(&text) {
@@ -3062,10 +3570,18 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         }
     }
     if let Some(meta) = chat.meta() {
-        eprintln!(
-            "  session {} is kept: sage --resume {} continues it",
-            meta.id, meta.id
-        );
+        let paint = Paint { on: color };
+        let all = chat.h.list();
+        // The short way finds the last session of the folder Sage is started in.
+        let last = Path::new(&meta.cwd) == home
+            && session_picker::latest_in_folder(&all, &home).is_some_and(|last| last.id == meta.id);
+        let (how, command) = if last {
+            (" in this folder", "sage --continue".to_owned())
+        } else {
+            ("", format!("sage --resume {}", meta.id))
+        };
+        eprintln!("   Session saved. Pick it up again{how} with:");
+        eprintln!("   {}", theme::tint(&paint, theme::SAGE, &command));
     }
     if normal_exit {
         ExitCode::SUCCESS
@@ -3164,6 +3680,156 @@ mod tests {
             .iter()
             .map(|s| s.value.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_long_message_wraps_at_words_and_keeps_its_length() {
+        let text = "The total in the cart is wrong when a customer has a discount. 日本語 のテスト and\na second line that is long enough to wrap by itself, e\u{301} 👩‍💻 too";
+        for columns in 1..140 {
+            let (breaks, rows) = wrap_input(text, columns);
+            let mut drawn = text.to_owned();
+            for at in &breaks {
+                assert_eq!(&text[*at..=*at], " ", "{columns}");
+                drawn.replace_range(*at..=*at, "\n");
+            }
+            assert_eq!(drawn.len(), text.len());
+            // Every row starts in the column of the first one.
+            let start = theme::margin(columns) + 2;
+            let taken: usize = drawn
+                .split('\n')
+                .map(|row| 1 + (start + row.width()).saturating_sub(1) / columns.max(1))
+                .sum();
+            if columns >= 30 {
+                assert!(drawn.split('\n').all(|row| start + row.width() < columns));
+                assert_eq!(rows, taken, "{columns}: {drawn:?}");
+            }
+        }
+        assert_eq!(wrap_input("short", 80), (vec![], 1));
+        // No space to break at: the terminal cuts the word, and the count knows.
+        let (breaks, rows) = wrap_input(&"x".repeat(200), 80);
+        assert_eq!((breaks.len(), rows), (0, 3));
+        // The highlighter draws those breaks.
+        let highlight = SentHighlight(Shared::default(), ExampleHighlighter::new(vec![]));
+        let long = "word ".repeat(80);
+        let styled = highlight.highlight(&long, long.len());
+        let raw: String = styled
+            .buffer
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(raw.len(), long.len());
+        assert!(raw.contains('\n'));
+    }
+
+    #[test]
+    fn a_message_says_which_files_went_along_and_which_do_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("cart.py"), "").unwrap();
+        let notes = |text: &str| attachment_notes(text, dir.path(), &Paint { on: false });
+        assert_eq!(
+            notes("Explain @cart.py, @prices.py and @docs/."),
+            [
+                "  attached cart.py",
+                "! prices.py was not found, so it was not attached",
+                "! docs/ is a folder, so it was not attached",
+            ]
+        );
+        assert!(notes("ask @someone about @types/node and me@example.com").is_empty());
+    }
+
+    #[test]
+    fn files_further_down_are_found_by_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs/old notes")).unwrap();
+        for file in [
+            "prices.csv",
+            "docs/Pricing.md",
+            "docs/old notes/prices 2025.md",
+            "docs/reprice.md",
+            "docs/other.md",
+        ] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        let mut complete = Complete {
+            view: Arc::new(Mutex::new(View {
+                cwd: dir.path().to_owned(),
+                ..Default::default()
+            })),
+        };
+        let found = complete.complete("see @pri", 8);
+        let found: Vec<_> = found
+            .suggestions()
+            .iter()
+            .map(|s| (s.value.clone(), s.display_value().to_owned()))
+            .collect();
+        let pair = |value: &str, shown: &str| (value.to_owned(), shown.to_owned());
+        assert_eq!(
+            found,
+            [
+                pair("@prices.csv", "prices.csv"),
+                pair("@docs/Pricing.md", "docs/Pricing.md"),
+                pair(
+                    "@\"docs/old notes/prices 2025.md\"",
+                    "docs/old notes/prices 2025.md"
+                ),
+                pair("@docs/reprice.md", "docs/reprice.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_open_only_for_a_command_that_names_nothing() {
+        for text in ["/sessions", "/provider", "/model ", "/connect"] {
+            assert!(opens_a_list(text), "{text}");
+        }
+        for text in [
+            "/model x",
+            "/connect deepseek",
+            "/help",
+            "/model\nx",
+            "/goal",
+        ] {
+            assert!(!opens_a_list(text), "{text}");
+        }
+        assert!(asks_about_goal("/goal") && asks_about_goal("/goal clear"));
+        assert!(!asks_about_goal("/goal all tests pass") && !asks_about_goal("a /goal"));
+    }
+
+    #[test]
+    fn the_start_screen_names_the_last_session_instead_of_the_model() {
+        let view = Arc::new(Mutex::new(View {
+            footer: ["qwen3 via custom", "effort auto", "permissions auto"]
+                .map(String::from)
+                .into(),
+            last: Some("Rename total to total_price".into()),
+            ..Default::default()
+        }));
+        let mut footer = Footer {
+            view: view.clone(),
+            color: false,
+        };
+        let row = footer.status("", 0, 88, false);
+        assert!(
+            row.contains("last: Rename total to total_price  /resume"),
+            "{row}"
+        );
+        assert!(
+            row.contains("effort auto") && !row.contains("qwen3"),
+            "{row}"
+        );
+        view.lock().unwrap().footer[0] = format!("{NO_PROVIDER}: /connect");
+        let row = footer.status("", 0, 88, false);
+        assert!(
+            row.contains("no provider yet") && !row.contains("last:"),
+            "{row}"
+        );
+        view.lock().unwrap().quitting = true;
+        assert!(
+            footer
+                .status("", 0, 88, false)
+                .contains("[Ctrl+C] again to quit")
+        );
     }
 
     #[test]

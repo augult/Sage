@@ -64,7 +64,7 @@ class Window:
         self.p.close(force=True);self.reader.join(1)
 def approval(grid):
     # The waiting request's own keys, not the row about F5 and F6 in /help.
-    return any('inspect' in r and 'F6' in r and 'deny' in r for r in grid)
+    return any('F5' in r and 'F6' in r and 'F5 / F6' not in r and 'deny' in r for r in grid)
 def main():
     exe=Path(sys.argv[1]).resolve(); srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
     threading.Thread(target=srv.serve_forever,daemon=True).start()
@@ -105,12 +105,14 @@ def main():
                     assert not any('sample.txt' in r for r in w.grid()),w.grid()
                     w.key('F2');w.has('sample.txt');w.key('F2')
                     w.wait(lambda g:not any('sample.txt' in r for r in g),'folded tool list')
-                    w.key('Clear');w.cmd('/sessions');w.has('Today');w.key('Esc');w.has('FIXTURE-ANSWER')
+                    w.key('Clear');w.cmd('/sessions');w.has('\u2500 sessions');w.has('open now');w.key('Esc');w.has('FIXTURE-ANSWER')
                     if cols==104:
                         out=box/'approved.txt'
                         for action,key in [('deny','\x1b[17~'),('allow','\x1b[15~')]:
                             w.cmd('approval-'+action)
                             w.wait(approval,'approval shown')
+                            # What would be written is in view before anything is allowed.
+                            w.has('write approved.txt?');w.has('fixture only')
                             w.send('\r');time.sleep(.4);w.wait(approval,'approval still open')
                             assert not out.exists(),'Enter approved a write'
                             old=Fixture.requests_seen;w.send(key)

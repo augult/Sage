@@ -151,6 +151,10 @@ impl Timeline {
         self.from_top = self.command;
     }
 
+    pub fn in_command(&self) -> bool {
+        self.command.is_some()
+    }
+
     pub fn end_command(&mut self) {
         self.command = None;
     }
@@ -186,10 +190,29 @@ impl Timeline {
     }
 
     pub fn message(&mut self, text: &str) {
+        self.message_with(text, Vec::new());
+    }
+
+    /// `notes` are painted rows that belong to the message, right under it.
+    pub fn message_with(&mut self, text: &str, notes: Vec<String>) {
         self.follow();
         self.separate();
         self.push(Content::Message(text.to_owned()));
+        for note in notes {
+            self.output(note);
+        }
         self.output(String::new());
+    }
+
+    /// Adds to the box of the last command what it could only say later.
+    pub fn command_answer(&mut self, text: &str) {
+        let last = self
+            .blocks
+            .iter()
+            .rposition(|block| matches!(block.content, Content::Command(_)));
+        self.command = last;
+        self.command_result("", text, Kind::Normal);
+        self.command = None;
     }
 
     pub fn set_mode(&mut self, mode: ToolView) {
@@ -600,7 +623,8 @@ pub(super) fn header(
             .collect()
     };
     let indent = theme::indent(columns);
-    let title = format!("sage  {version}");
+    // The version stands in the column of the values under it.
+    let title = format!("sage    {version}");
     let fields = [
         ("model   ", model.map(clean).unwrap_or_default()),
         ("folder  ", clean(folder)),
@@ -648,7 +672,7 @@ pub(super) fn header(
             format!("{indent}{} {text}{pad} {}", edge("│"), edge("│"))
         };
         rows.push(format!("{indent}{}", edge(&format!("╭{bar}╮"))));
-        rows.push(row(title.width(), format!("{name}  {number}")));
+        rows.push(row(title.width(), format!("{name}    {number}")));
         for (key, value) in fields {
             rows.push(row(
                 key.width() + value.width(),
@@ -660,7 +684,7 @@ pub(super) fn header(
         // No room for a box: the same lines without one.
         let width = columns.saturating_sub(theme::margin(columns) + 1);
         rows.push(if title.width() <= width {
-            format!("{indent}{name}  {number}")
+            format!("{indent}{name}    {number}")
         } else {
             format!("{indent}{}", markdown::clip("sage", width))
         });
@@ -693,7 +717,7 @@ mod tests {
                 if columns >= 100 {
                     assert_eq!(rows.len(), 7, "{rows:?}");
                     assert!(rows[1].trim_start().starts_with('╭'));
-                    assert!(rows[2].contains("sage  0.4.9"));
+                    assert!(rows[2].contains("sage    0.4.9"));
                     assert!(rows[3].contains("model   deepseek-v4.1-flash via custom"));
                     assert!(rows[4].contains("folder  ~/workspace/"));
                     assert!(rows[5].trim_start().starts_with('╰'));
@@ -842,14 +866,11 @@ mod tests {
         let thinking = t.render(&[], 48, 20, &p, Some("  ⠋  Thinking · 1s"), false);
         let targets = t.targets.clone();
         let spinning = t.render(&[], 48, 20, &p, Some("  ⠙  Thinking · 1s"), false);
-        assert!(thinking.find("Thinking").unwrap() < thinking.find("1 tool · live").unwrap());
+        assert!(thinking.find("Thinking").unwrap() < thinking.find("1 tool").unwrap());
         assert_eq!(spinning, thinking.replace('⠋', "⠙"));
         assert!(t.targets == targets);
         assert!(spinning.contains("answer previous"));
-        assert!(
-            t.render(&[], 48, 20, &p, None, false)
-                .contains("1 tool · live")
-        );
+        assert!(t.render(&[], 48, 20, &p, None, false).contains("1 tool"));
         let narrow = t.render(&[], 23, 2, &p, Some("  ⠋  Thinking · 1s"), false);
         assert!(narrow.find("Thinking").unwrap() < narrow.find("1 tool").unwrap());
         assert_eq!(t.targets[0].row, 1);
@@ -917,7 +938,7 @@ mod tests {
         assert_eq!(view(&mut t, 82, 50), before);
         t.record(step(0, None));
         let closed = view(&mut t, 82, 50);
-        assert!(closed.contains("1 tool · live") && !closed.contains("cmd-0"));
+        assert!(closed.contains("1 tool") && !closed.contains("cmd-0"));
         let click = MouseEventKind::Down(MouseButton::Left);
         assert!(t.mouse(hit(click, t.targets[0].row)));
         let opened = seen(&mut t, 82, 50);
@@ -931,7 +952,7 @@ mod tests {
         t.record(step(1, None));
         let next = seen(&mut t, 82, 50);
         assert!(next.contains("result-0") && next.contains("· ok"));
-        assert!(next.contains("running cmd-1") && next.contains("2 tools · live"));
+        assert!(next.contains("running cmd-1") && next.contains("2 tools"));
         assert!(next.contains("status lookup"));
         t.record(step(1, Some(StepStatus::Surprise)));
         t.record(events.remove(0));
@@ -940,7 +961,7 @@ mod tests {
         let finished = seen(&mut t, 82, 50);
         assert_eq!(finished.matches("▼ 2 tools").count(), 1, "{finished}");
         assert!(finished.contains("answer done") && finished.contains("result-0"));
-        assert!(finished.contains("surprise") && finished.contains("got        result-1"));
+        assert!(finished.contains("unexpected") && finished.contains("got        result-1"));
         assert!(!finished.contains("· live"));
         t.toggle_focused();
         let collapsed = seen(&mut t, 82, 50);
@@ -956,7 +977,7 @@ mod tests {
             .row;
         assert!(t.mouse(hit(click, row)));
         let both = view(&mut t, 82, 50);
-        assert!(both.contains("result-1") && both.contains("surprise"));
+        assert!(both.contains("result-1") && both.contains("unexpected"));
         let mut replay = Timeline::default();
         replay.set_mode(ToolView::Full);
         replay.message("test");
@@ -1004,20 +1025,21 @@ mod tests {
         t.record(step(0, Some(StepStatus::Ok)));
         t.record(step(1, None));
         let folded = seen(&mut t, 72, 32);
-        assert!(folded.contains("2 tools · live") && !folded.contains("cmd-"));
+        assert!(folded.contains("2 tools") && !folded.contains("cmd-"));
         t.record(step(1, Some(StepStatus::Denied)));
         t.record(step(2, None));
         t.finish_live();
         let done = seen(&mut t, 72, 32);
-        assert!(done.contains("▶ 1 tool") && !done.contains("cmd-"));
+        assert!(done.contains("▶ 2 tools · 1 denied") && !done.contains("cmd-"));
         t.toggle_focused();
         let open = seen(&mut t, 72, 32);
         assert!(open.contains("result-0") && !open.contains("running"));
-        assert!(!open.contains("cmd-1") && !open.contains("cmd-2"));
+        // What was not allowed stays on record; what never ran does not.
+        assert!(open.contains("cmd-1") && !open.contains("cmd-2"));
         t.record(step(3, None));
         t.set_mode(ToolView::Compact);
         let compact = seen(&mut t, 72, 32);
-        assert!(compact.contains("1 tool · live") && !compact.contains("cmd-"));
+        assert!(compact.contains("1 tool") && !compact.contains("cmd-"));
         t.set_mode(ToolView::Full);
         let full = seen(&mut t, 72, 32);
         assert!(full.contains("running cmd-3") && full.contains("result-0"));

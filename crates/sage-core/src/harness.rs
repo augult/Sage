@@ -62,6 +62,9 @@ pub struct SessionMeta {
     /// How the most recent run ended, once it has.
     pub outcome: Option<FinishStatus>,
     pub verified: Option<bool>,
+    /// What else there is to know about that run before opening the session.
+    #[serde(default)]
+    pub ending: Ending,
     pub stats: Stats,
     /// Names of the skills switched on, in the order they were.
     #[serde(default)]
@@ -74,6 +77,53 @@ pub struct SessionMeta {
     /// process) or `gone` (its folder is). Worked out when listed, never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why_closed: Option<String>,
+}
+
+/// How a run ended, beyond its status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    #[default]
+    Plain,
+    /// A check vouches for what it changed.
+    Checked,
+    /// A check failed on the files as the run left them.
+    CheckFailing,
+    /// The last thing in it is a question to the user.
+    Asked,
+}
+
+impl Ending {
+    fn of(events: &[Event], evidence: &str) -> Self {
+        let mut failing = std::collections::BTreeSet::new();
+        let mut asked = false;
+        for event in events {
+            match &event.kind {
+                EventKind::User { .. } => asked = false,
+                EventKind::Question { .. } => asked = true,
+                EventKind::Watch { name, state, .. } => {
+                    if *state == crate::watches::WatchState::Fail {
+                        failing.insert(name.as_str());
+                    } else {
+                        failing.remove(name.as_str());
+                    }
+                }
+                EventKind::StepEnd {
+                    change: Some(_), ..
+                } => failing.clear(),
+                _ => {}
+            }
+        }
+        if asked {
+            Ending::Asked
+        } else if evidence.starts_with("verified by ") {
+            Ending::Checked
+        } else if failing.is_empty() {
+            Ending::Plain
+        } else {
+            Ending::CheckFailing
+        }
+    }
 }
 
 fn title_is_final(pending: &bool) -> bool {
@@ -350,11 +400,15 @@ impl Sink for Live {
             match &event.kind {
                 EventKind::Stats { stats } => self.meta.lock().unwrap().stats = stats.clone(),
                 EventKind::Finish {
-                    status, verified, ..
+                    status,
+                    verified,
+                    evidence,
+                    ..
                 } => {
                     let mut m = self.meta.lock().unwrap();
                     m.outcome = Some(*status);
                     m.verified = Some(*verified);
+                    m.ending = Ending::of(&backlog, evidence);
                     // Subscribers use Finish to know they can send the next turn. Set and
                     // persist Idle before broadcasting, never after another send is admitted.
                     m.status = SessionStatus::Idle;
@@ -1182,6 +1236,7 @@ impl Harness {
             status: SessionStatus::Running,
             outcome: None,
             verified: None,
+            ending: Ending::Plain,
             stats: Stats::default(),
             skills: skill_names.clone(),
             goal: opening.goal.as_deref().map(Goal::new),

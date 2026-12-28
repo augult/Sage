@@ -49,6 +49,47 @@ fn outdent(row: String) -> String {
 /// The fewest dots between a name in the help and what it does.
 const LEADER: usize = 4;
 
+/// The least room for what an entry of the help does.
+const NOTE: usize = 24;
+/// Where that starts in a narrow window: after the longest command name.
+const NARROW: usize = 14;
+
+/// One entry of the help where names with all they take leave no room beside
+/// them. What a command takes goes last then, on a row of its own if it must.
+fn narrow_help(name: &str, text: &str, room: usize, paint: &Paint, rows: &mut Vec<String>) {
+    let (name, takes) = match name.split_once(' ') {
+        Some((command, takes)) if command.starts_with('/') => (command, takes),
+        _ => (name, ""),
+    };
+    let accent = |s: &str| theme::tint(paint, theme::SAGE, s);
+    let blank = " ".repeat(NARROW);
+    let mut lead = if name.width() + 2 <= NARROW {
+        let dots = ".".repeat(NARROW - name.width());
+        format!("{}{}", accent(name), theme::tint(paint, theme::DIM, &dots))
+    } else {
+        rows.push(accent(name));
+        blank.clone()
+    };
+    let mut used = 0;
+    for part in markdown::literal(text, room - NARROW) {
+        used = part.width();
+        rows.push(format!("{lead}{}", theme::tint(paint, theme::MUTED, &part)));
+        lead.clone_from(&blank);
+    }
+    if takes.is_empty() {
+        return;
+    }
+    if NARROW + used + 1 + takes.width() <= room
+        && let Some(row) = rows.last_mut()
+    {
+        row.push_str(&format!(" {}", theme::tint(paint, theme::DIM, takes)));
+        return;
+    }
+    for part in markdown::literal(takes, room - NARROW) {
+        rows.push(format!("{blank}{}", theme::tint(paint, theme::DIM, &part)));
+    }
+}
+
 /// `column` is where the descriptions of the help start.
 fn result_rows(
     line: &ResultLine,
@@ -72,7 +113,12 @@ fn result_rows(
         return;
     }
     if line.kind == Kind::Help && !name.is_empty() {
-        if room.saturating_sub(column) >= 24 {
+        let roomy = room.saturating_sub(column) >= NOTE;
+        if !roomy && room >= NARROW + NOTE - 4 {
+            narrow_help(&name, &text, room, paint, rows);
+            return;
+        }
+        if roomy {
             // A name too long for its column gets a line to itself.
             let alone = name.width() + LEADER > column;
             if alone {
@@ -106,7 +152,7 @@ fn result_rows(
     }
     let mark = match line.kind {
         Kind::Success if room > 2 => format!("{} ", accent("✓")),
-        Kind::Error if room > 2 => format!("{} ", paint.red("×")),
+        Kind::Error if room > 2 => format!("{} ", theme::tint(paint, theme::RED, "×")),
         _ => String::new(),
     };
     let indent = if mark.is_empty() { 0 } else { 2 };
@@ -328,6 +374,39 @@ mod tests {
         let rows = clean(&card.layout(80, &Paint { on: true })).join("\n");
         assert!((0..10).all(|n| rows.contains(&format!("Description {n}"))));
         assert!(!rows.contains("Full help"));
+    }
+
+    #[test]
+    fn narrow_help_keeps_one_row_for_most_entries() {
+        let mut card = Card::new("/help");
+        for (name, text) in [
+            ("/new", "start a new session"),
+            ("/resume <id>", "reopen a session"),
+            ("/effort [auto|low|high|max]", "set how hard it thinks"),
+            ("Enter while working", "queue your message"),
+        ] {
+            card.items.push(Item::Result(ResultLine {
+                label: name.into(),
+                text: text.into(),
+                kind: Kind::Help,
+            }));
+        }
+        let rows = clean(&card.layout(48, &Paint { on: true }));
+        let inside: Vec<_> = rows[3..rows.len() - 1]
+            .iter()
+            .map(|row| row.trim_matches([' ', '│']))
+            .collect();
+        assert_eq!(
+            inside,
+            [
+                "/new..........start a new session",
+                "/resume.......reopen a session <id>",
+                "/effort.......set how hard it thinks",
+                "[auto|low|high|max]",
+                "Enter while working",
+                "queue your message",
+            ]
+        );
     }
 
     #[test]

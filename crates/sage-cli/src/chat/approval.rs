@@ -1,5 +1,7 @@
-//! Compact, reversible disclosure for approval requests. Only the harness can decide them.
-use super::{Paint, hint_keys, markdown};
+//! A request to run something: all of what would run, before you decide. Only the harness can
+//! act on the answer.
+use super::frame::{self, Row};
+use super::{Paint, hint_keys, markdown, theme};
 use sage_core::{
     events::{Event, EventKind},
     provider::ToolCall,
@@ -72,88 +74,138 @@ fn safe_text(s: &str) -> String {
     out
 }
 
+/// Rows of the request in view before it is opened, and while it is.
+const PREVIEW: usize = 6;
+const PAGE: usize = 12;
+
 pub(super) struct Approval {
     pub id: u64,
     pub open: bool,
     pub page: usize,
-    label: String,
-    reason: String,
+    title: String,
+    /// What there is to say beyond "this may change your files".
+    warning: Option<String>,
     operation: String,
     cache: Option<(usize, Vec<String>)>,
 }
 
 impl Approval {
     pub fn new(id: u64, tool: &str, summary: &str, reason: &str, operation: String) -> Self {
-        let preview = summary.lines().next().unwrap_or("").trim();
-        let label = if tool == "shell" {
-            let program = preview.split_whitespace().next().unwrap_or("");
-            format!("Shell · {program}")
-        } else {
-            format!("{tool} · {preview}")
+        let subject = summary.lines().next().unwrap_or("").trim();
+        let title = match tool {
+            "shell" => "run this command?".to_owned(),
+            "write" => format!("write {subject}?"),
+            "edit" => format!("edit {}?", subject.split(" @").next().unwrap_or(subject)),
+            "watch" => "run this check now and after every change?".to_owned(),
+            _ => format!("allow {tool} {subject}?"),
         };
-        let reason = match reason {
-            "this step changes the workspace" => "May change the workspace",
-            "this step runs a command, and again after every change" => {
-                "Runs now and after every change"
+        let warning = match reason {
+            "this step changes the workspace"
+            | "this step runs a command, and again after every change" => None,
+            other => Some(safe_text(other)),
+        };
+        // The title names the file, and a command needs no label.
+        let mut lines: Vec<&str> = operation.split('\n').collect();
+        if matches!(tool, "write" | "edit") && lines.len() > 1 {
+            lines.retain(|line| !line.starts_with("path: "));
+        }
+        let mut operation = lines.join("\n");
+        if matches!(tool, "shell" | "watch")
+            && let Some(at) = lines.iter().position(|line| line.starts_with("cmd: "))
+        {
+            // First what runs, then how.
+            let before = lines[..at].join("\n");
+            let command = lines[at..].join("\n");
+            operation = command["cmd: ".len()..].to_owned();
+            if !before.is_empty() {
+                operation = format!("{operation}\n{before}");
             }
-            other => other,
-        };
+        }
         Self {
             id,
             open: false,
             page: 0,
-            label: safe_text(&label),
-            reason: safe_text(reason),
+            title: safe_text(&title).replace('\n', " "),
+            warning,
             operation,
             cache: None,
         }
     }
 
-    pub fn render(&mut self, width: usize, available: usize, p: &Paint) -> Vec<String> {
-        let inner = width.saturating_sub(5).max(1);
-        let mut lines = vec![p.yellow(&format!(
-            "  ? {}",
-            markdown::clip(&self.label, inner.saturating_sub(2))
-        ))];
-        // Never clip a safety warning to make room for a cosmetic shortcut or command preview.
-        lines.extend(
-            markdown::literal(&self.reason, inner)
-                .iter()
-                .map(|s| p.yellow(&format!("    {s}"))),
-        );
-        let controls = if self.open {
-            "Ctrl+O close · F5 allow · F6 deny"
+    /// The request in a box, in at most `available` rows where that is possible.
+    pub fn render(&mut self, columns: usize, available: usize, p: &Paint) -> Vec<String> {
+        let inner = if frame::fits(columns) {
+            frame::room(columns)
         } else {
-            "Ctrl+O inspect · F5 allow · F6 deny"
+            columns.saturating_sub(theme::margin(columns) + 1)
+        }
+        .max(1);
+        // Never clip a safety warning to make room for the request itself.
+        let warning: Vec<Row> = self
+            .warning
+            .iter()
+            .flat_map(|text| markdown::literal(text, inner))
+            .map(|row| Row::new(theme::strong(p, theme::AMBER, &row)))
+            .collect();
+        let cache = self.cache.get_or_insert_with(|| (0, vec![]));
+        if cache.0 != inner {
+            let mut rows = Vec::new();
+            for line in self.operation.trim_end_matches('\n').split('\n') {
+                // Broken after a space where there is one.
+                let parts = super::code::wrap(line, inner, 0);
+                let last = parts.len() - 1;
+                rows.extend(parts.into_iter().enumerate().map(|(i, (_, part))| {
+                    let part = &line[part];
+                    // The space a row breaks after needs no cell of the box.
+                    let shown = if i < last { part.trim_end() } else { part };
+                    shown.to_owned()
+                }));
+            }
+            *cache = (inner, rows);
+        }
+        let all = &cache.1;
+        // The borders, the keys and the line that says there is more.
+        let free = available
+            .saturating_sub(warning.len() + 4)
+            .clamp(1, if self.open { PAGE } else { PREVIEW });
+        let pages = all.len().div_ceil(free).max(1);
+        let whole = all.len() <= free;
+        if whole {
+            self.open = false;
+        }
+        self.page = if self.open {
+            self.page.min(pages - 1)
+        } else {
+            0
         };
-        if self.open {
-            let cache = self.cache.get_or_insert_with(|| (0, vec![]));
-            if cache.0 != inner {
-                *cache = (inner, fixed_rows(&self.operation, inner));
-            }
-            let rows = &cache.1;
-            let per_page = available.saturating_sub(lines.len() + 2).clamp(1, 8);
-            let pages = rows.len().div_ceil(per_page).max(1);
-            self.page = self.page.min(pages - 1);
-            for row in rows.iter().skip(self.page * per_page).take(per_page) {
-                lines.push(format!("    {row}"));
-            }
-            if pages > 1 {
-                lines.push(p.dim(&format!("    {}/{} · PgUp/PgDn", self.page + 1, pages)));
-            }
+        let mut rows = warning;
+        rows.extend(
+            all.iter()
+                .skip(self.page * free)
+                .take(free)
+                .map(|row| Row::new(theme::tint(p, theme::BODY, row))),
+        );
+        if !whole {
+            let left = all.len().saturating_sub((self.page + 1) * free);
+            let more = if self.open {
+                format!("page {} of {pages} · PgUp/PgDn", self.page + 1)
+            } else {
+                format!("{left} more lines")
+            };
+            rows.push(Row::new(theme::tint(
+                p,
+                theme::AMBER,
+                &theme::fit(&more, inner),
+            )));
         }
-        use hint_keys::Key;
-        if let Some(hints) =
-            hint_keys::marked(controls, &[Key::CtrlO, Key::F5, Key::F6], inner, p.on, "2")
-        {
-            lines.push(format!("  {hints}"));
-        } else {
-            lines.extend(
-                markdown::literal(controls, inner)
-                    .iter()
-                    .map(|s| p.dim(&format!("  {s}"))),
-            );
+        let mut lines = frame::boxed(&self.title, "", &rows, None, theme::AMBER, columns, p);
+        let mut keys = vec![("F5", "allow"), ("F6", "deny")];
+        if !whole {
+            keys.push(("Ctrl+O", if self.open { "close" } else { "show all" }));
         }
+        let indent = theme::indent(columns);
+        let room = columns.saturating_sub(indent.len() + 3).max(1);
+        lines.push(format!("{indent}  {}", hint_keys::fit(&keys, room, p.on)));
         lines
     }
 }
@@ -183,27 +235,73 @@ pub(super) fn fixed_rows(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
-    fn disclosure_starts_closed_and_shows_all_of_a_warning_at_narrow_width() {
-        let reason = "Warning with several words that cannot fit on one narrow line.";
+    fn the_whole_command_is_in_view_before_anything_is_allowed() {
+        let p = Paint { on: false };
+        let command = "rm -rf build dist && python3 scripts/release.py --dry-run";
         let mut a = Approval::new(
             1,
             "shell",
-            "pwsh -Command preview",
-            reason,
-            "cmd: private-to-inspector".into(),
+            command,
+            "this step changes the workspace",
+            format!("cwd: sub\ncmd: {command}\nexpect: {{}}"),
         );
-        let p = Paint { on: false };
-        let lines = a.render(32, 12, &p);
-        assert!(lines.iter().all(|l| l.width() < 32));
-        let compact = lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ");
-        assert!(compact.contains(reason));
-        assert!(compact.contains("Ctrl+O inspect") && !compact.contains("private-to-inspector"));
-        a.open = true;
+        let rows = a.render(88, 20, &p);
+        let text = rows.join("\n");
         assert!(
-            a.render(80, 12, &p)
-                .join("\n")
-                .contains("cmd: private-to-inspector")
+            text.contains("run this command?") && text.contains(command),
+            "{text}"
         );
+        assert!(
+            text.contains("cwd: sub") && text.contains("[F5] allow"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Ctrl+O"),
+            "there is nothing more to show: {text}"
+        );
+        // Narrow and short, it says how much is out of view.
+        let long = (0..40)
+            .map(|n| format!("echo {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reason = "Warning with several words that cannot fit on one narrow line.";
+        let mut a = Approval::new(1, "shell", "echo 0", reason, format!("cmd: {long}"));
+        for columns in [8, 20, 32, 60, 120] {
+            for available in [1, 8, 12, 30] {
+                for open in [false, true] {
+                    (a.open, a.page) = (open, 99);
+                    let rows = a.render(columns, available, &p);
+                    assert!(
+                        rows.iter().all(|row| row.width() < columns),
+                        "{columns}: {rows:?}"
+                    );
+                    let words = rows
+                        .iter()
+                        .map(|row| row.trim_matches([' ', '│']))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if columns >= 32 {
+                        assert!(words.contains(reason), "{words}");
+                        assert!(words.contains("F5") && words.contains("F6"), "{words}");
+                        assert!(words.contains(if open { "page " } else { "more lines" }));
+                        assert_eq!(words.contains("echo 39"), open, "{words}");
+                    }
+                }
+            }
+        }
+        let mut a = Approval::new(
+            1,
+            "write",
+            "NOTES.md",
+            "this step changes the workspace",
+            "path: NOTES.md\ncontent: # Notes".into(),
+        );
+        let text = a.render(88, 20, &p).join("\n");
+        assert!(
+            text.contains(" write NOTES.md? ") && !text.contains("path: "),
+            "{text}"
+        );
+        assert!(text.contains("content: # Notes"), "{text}");
     }
 
     #[test]

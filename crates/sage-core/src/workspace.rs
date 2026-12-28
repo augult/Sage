@@ -679,6 +679,26 @@ fn walk(root: &Path, sorted: bool) -> ignore::Walk {
     builder.build()
 }
 
+/// The files under `root` that count, relative to it and with `/` between the parts, for a list to
+/// pick from. Stops at `max` files or after `budget`, whichever comes first.
+pub fn files_under(root: &Path, max: usize, budget: Duration) -> Vec<String> {
+    let start = Instant::now();
+    let mut files: Vec<String> = walk(root, false)
+        .take_while(|_| start.elapsed() < budget)
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let path = e.path().strip_prefix(root).ok()?;
+            let parts: Option<Vec<&str>> =
+                path.components().map(|c| c.as_os_str().to_str()).collect();
+            Some(parts?.join("/"))
+        })
+        .take(max)
+        .collect();
+    files.sort();
+    files
+}
+
 fn file_digest(path: &Path, md: &std::fs::Metadata) -> u64 {
     mix(fnv64(path.as_os_str().as_encoded_bytes()) ^ stat_hash(md))
 }

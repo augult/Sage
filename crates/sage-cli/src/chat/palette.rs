@@ -15,6 +15,40 @@ const MAX_INSIDE: usize = 80;
 /// Narrower than this, the list goes without a border.
 const MIN_INSIDE: usize = 14;
 
+/// The keys of the list of commands, and of the list of files.
+pub(super) const KEYS: &[(&str, &str)] =
+    &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")];
+pub(super) const FILE_KEYS: &[(&str, &str)] =
+    &[("↑↓", "browse"), ("Enter", "attach"), ("Esc", "dismiss")];
+
+/// What the list completes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Kind {
+    Commands,
+    Files,
+    /// What a command takes: the status line under it explains that.
+    #[default]
+    Values,
+}
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Kind::Commands => " commands ",
+            Kind::Files => " files ",
+            Kind::Values => "",
+        }
+    }
+
+    fn keys(self) -> Option<&'static [(&'static str, &'static str)]> {
+        match self {
+            Kind::Commands => Some(KEYS),
+            Kind::Files => Some(FILE_KEYS),
+            Kind::Values => None,
+        }
+    }
+}
+
 /// Where the list goes. Under the input while the screen has free rows there.
 /// Otherwise it covers the end of the conversation, so that opening it moves
 /// neither the conversation nor the input.
@@ -68,8 +102,7 @@ pub(super) struct Palette {
     start: Cell<usize>,
     columns: usize,
     screen_rows: usize,
-    /// Completing a command name: the list gets a title and its own keys.
-    commands: bool,
+    kind: Kind,
 }
 impl Palette {
     pub fn new(inner: IdeMenu, view: Shared) -> Self {
@@ -80,7 +113,7 @@ impl Palette {
             start: Cell::new(0),
             columns: 80,
             screen_rows: 24,
-            commands: false,
+            kind: Kind::Values,
         }
     }
     fn frame(&self, columns: usize, lines: u16, keys: bool) -> Frame {
@@ -90,7 +123,7 @@ impl Palette {
             columns,
             lines,
             self.screen_rows,
-            self.commands,
+            self.kind,
             keys,
         )
         .scrolled(self.start.get(), self.selected);
@@ -133,7 +166,7 @@ impl Menu for Palette {
     fn set_active(&mut self, a: bool) {
         self.inner.set_active(a);
         if !a {
-            self.commands = false;
+            self.kind = Kind::Values;
         }
         self.sync();
     }
@@ -154,7 +187,7 @@ impl Menu for Palette {
             _ => 0,
         };
         if matches!(event, MenuEvent::Deactivate) {
-            self.commands = false;
+            self.kind = Kind::Values;
         }
         self.view.lock().unwrap().place.picked = matches!(
             event,
@@ -191,7 +224,15 @@ impl Menu for Palette {
             .selected
             .min(self.inner.get_values().len().saturating_sub(1));
         self.inner.set_selection(self.selected);
-        self.commands = is_command_draft(e.get_buffer());
+        let first = self.inner.get_values().first();
+        let file = first.and_then(|v| e.get_buffer().get(v.span.start..));
+        self.kind = if is_command_draft(e.get_buffer()) {
+            Kind::Commands
+        } else if file.is_some_and(|token| token.starts_with('@')) {
+            Kind::Files
+        } else {
+            Kind::Values
+        };
     }
     fn replace_in_buffer(&self, e: &mut Editor) {
         self.inner.replace_in_buffer(e);
@@ -200,7 +241,7 @@ impl Menu for Palette {
         if self.view.lock().unwrap().place.over() {
             return 0;
         }
-        list_rows(self.get_values().len(), self.screen_rows, self.commands) as u16
+        rows_for(self.get_values().len(), self.screen_rows, self.kind) as u16
     }
     fn get_values(&self) -> &[Suggestion] {
         self.inner.get_values()
@@ -232,7 +273,7 @@ impl Menu for Palette {
         list_text(
             self.get_values(),
             self.selected,
-            &self.frame(self.columns, lines, self.commands),
+            &self.frame(self.columns, lines, self.kind.keys().is_some()),
             self.columns,
             ansi,
         )
@@ -245,11 +286,8 @@ impl Menu for Palette {
             }
         }
         let columns = usize::from(columns);
-        self.frame(columns, lines, self.commands).entry_at(
-            usize::from(column),
-            usize::from(row),
-            columns,
-        )
+        self.frame(columns, lines, self.kind.keys().is_some())
+            .entry_at(usize::from(column), usize::from(row), columns)
     }
 }
 
@@ -260,8 +298,8 @@ pub(super) fn is_command_draft(line: &str) -> bool {
 
 /// Entries shown at once out of `count`. A short screen shows fewer commands,
 /// so that the conversation above stays in view.
-fn shown(count: usize, screen_rows: usize, commands: bool) -> usize {
-    let most = if commands {
+fn shown(count: usize, screen_rows: usize, kind: Kind) -> usize {
+    let most = if kind == Kind::Commands {
         screen_rows.saturating_sub(14).clamp(3, LIST_ROWS)
     } else {
         usize::from(MENU_ROWS)
@@ -270,12 +308,18 @@ fn shown(count: usize, screen_rows: usize, commands: bool) -> usize {
 }
 
 /// Rows the list takes under the input: its entries, the border around them,
-/// and for commands the keys.
-pub(super) fn list_rows(count: usize, screen_rows: usize, commands: bool) -> usize {
-    match shown(count, screen_rows, commands) {
+/// and its keys, if it has any.
+fn rows_for(count: usize, screen_rows: usize, kind: Kind) -> usize {
+    match shown(count, screen_rows, kind) {
         0 => 0,
-        entries => entries + 2 + usize::from(commands),
+        entries => entries + 2 + usize::from(kind.keys().is_some()),
     }
+}
+
+/// The most rows any list takes.
+pub(super) fn most_rows(screen_rows: usize) -> usize {
+    let most = |count, kind| rows_for(count, screen_rows, kind);
+    most(COMMANDS.len(), Kind::Commands).max(most(usize::MAX, Kind::Files))
 }
 
 /// Where each part of the list goes in the rows Reedline gives it.
@@ -287,7 +331,7 @@ struct Frame {
     /// Whether there is room for a border, and the cells between its sides.
     boxed: bool,
     inside: usize,
-    commands: bool,
+    kind: Kind,
     keys: bool,
     /// The cells of a row of the screen the list may use.
     free: usize,
@@ -303,14 +347,14 @@ impl Frame {
         columns: usize,
         lines: u16,
         screen_rows: usize,
-        commands: bool,
+        kind: Kind,
         keys: bool,
     ) -> Self {
         let count = values.len();
         let lines = usize::from(lines);
         // The last column of the terminal stays free.
         let free = columns.saturating_sub(theme::margin(columns) + 1);
-        let wanted = shown(count, screen_rows, commands);
+        let wanted = shown(count, screen_rows, kind);
         let boxed = free >= MIN_INSIDE + 2 && lines >= 3 && wanted > 0;
         let keys = boxed && keys && lines >= 4;
         let entries = if boxed {
@@ -328,11 +372,16 @@ impl Frame {
         // The box fits its widest row, with one free cell at the right like the
         // one at the left. That counts every row there can be, so that neither
         // scrolling nor typing changes how the list looks.
-        let all: Vec<(String, String)> = if commands {
+        let all: Vec<(String, String)> = if kind == Kind::Commands {
             let row = |c: &super::Command| (format!("/{}", c.name), c.note());
             COMMANDS.iter().map(row).collect()
         } else {
-            let row = |v: &Suggestion| (v.value.clone(), v.description.clone().unwrap_or_default());
+            let row = |v: &Suggestion| {
+                (
+                    v.display_value().to_owned(),
+                    v.description.clone().unwrap_or_default(),
+                )
+            };
             values.iter().map(row).collect()
         };
         let longest = all
@@ -362,7 +411,7 @@ impl Frame {
             entries,
             boxed,
             inside,
-            commands,
+            kind,
             keys,
             free,
             name_room,
@@ -439,7 +488,7 @@ fn list_text(
 
     let mut rows = Vec::new();
     if frame.boxed {
-        let title = if frame.commands { " commands " } else { "" };
+        let title = frame.kind.title();
         let bar = "─".repeat(inside.saturating_sub(title.width() + 1));
         rows.push(format!(
             "{indent}{}{}{}",
@@ -466,7 +515,7 @@ fn list_text(
             }
         };
         let mark = markdown::clip(if chosen { " ❯ " } else { "   " }, inside);
-        let name = listing::inline(&value.value);
+        let name = listing::inline(value.display_value());
         let name = markdown::clip(&name, name_room);
         let mut row = paint(&format!("1;{}", theme::SAGE.fg()), mark);
         row.push_str(&if chosen {
@@ -520,7 +569,7 @@ fn list_text(
     if frame.keys {
         // In the column of the list's own text, and free to be wider than it.
         let keys = hint_keys::fit(
-            &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
+            frame.kind.keys().unwrap_or(KEYS),
             frame.free.saturating_sub(2),
             ansi,
         );
@@ -547,9 +596,33 @@ mod tests {
 
     fn draw(selected: usize, columns: usize, lines: u16, ansi: bool) -> (Frame, String) {
         let options = commands(7);
-        let frame = Frame::new(&options, selected, columns, lines, 40, true, true);
+        let frame = Frame::new(&options, selected, columns, lines, 40, Kind::Commands, true);
         let text = list_text(&options, selected, &frame, columns, ansi);
         (frame, text)
+    }
+
+    #[test]
+    fn files_are_listed_by_their_plain_names_with_a_title_and_keys() {
+        let files = [
+            ("@\"price list.csv\"", "price list.csv"),
+            ("@docs/pricing.md", "docs/pricing.md"),
+        ]
+        .map(|(value, shown)| Suggestion {
+            value: value.into(),
+            display_override: Some(shown.into()),
+            ..Suggestion::default()
+        });
+        let lines = rows_for(files.len(), 40, Kind::Files) as u16;
+        let frame = Frame::new(&files, 0, 100, lines, 40, Kind::Files, true);
+        let text = list_text(&files, 0, &frame, 100, false);
+        let rows: Vec<_> = text.split("\r\n").collect();
+        assert_eq!(rows.len(), usize::from(lines));
+        assert!(rows[0].contains("╭─ files ─"), "{text}");
+        assert!(
+            rows[1].contains("❯ price list.csv ") && !text.contains('@'),
+            "{text}"
+        );
+        assert!(rows[4].contains("[Enter] attach"), "{text}");
     }
 
     #[test]
@@ -558,7 +631,7 @@ mod tests {
         assert_eq!(palette.menu_string(5, true), "");
         assert_eq!(palette.menu_string(1, false), "");
         assert_eq!(palette.selection_at(4, 0, 42, 5), None);
-        assert_eq!(list_rows(0, 40, true), 0);
+        assert_eq!(rows_for(0, 40, Kind::Commands), 0);
     }
 
     #[test]
@@ -581,11 +654,11 @@ mod tests {
 
     #[test]
     fn a_short_screen_shows_fewer_commands() {
-        assert_eq!(list_rows(24, 40, true), LIST_ROWS + 3);
-        assert_eq!(list_rows(24, 20, true), 6 + 3);
-        assert_eq!(list_rows(24, 10, true), 3 + 3);
-        assert_eq!(list_rows(2, 40, true), 2 + 3);
-        assert_eq!(list_rows(24, 40, false), usize::from(MENU_ROWS) + 2);
+        assert_eq!(rows_for(24, 40, Kind::Commands), LIST_ROWS + 3);
+        assert_eq!(rows_for(24, 20, Kind::Commands), 6 + 3);
+        assert_eq!(rows_for(24, 10, Kind::Commands), 3 + 3);
+        assert_eq!(rows_for(2, 40, Kind::Commands), 2 + 3);
+        assert_eq!(rows_for(24, 40, Kind::Values), usize::from(MENU_ROWS) + 2);
     }
 
     #[test]
@@ -636,7 +709,7 @@ mod tests {
     fn typing_and_scrolling_leave_the_list_as_wide_as_it_was() {
         let all = commands(COMMANDS.len());
         let wide = |values: &[Suggestion], selected| {
-            let frame = Frame::new(values, selected, 100, 11, 40, true, true);
+            let frame = Frame::new(values, selected, 100, 11, 40, Kind::Commands, true);
             (frame.inside, frame.name_room)
         };
         let first = wide(&all, 0);
@@ -645,7 +718,7 @@ mod tests {
             assert_eq!(wide(&all[selected..=selected], 0), first);
         }
         // The first page has a row that fills the box.
-        let frame = Frame::new(&all, 0, 100, 11, 40, true, true);
+        let frame = Frame::new(&all, 0, 100, 11, 40, Kind::Commands, true);
         let text = list_text(&all, 0, &frame, 100, false);
         assert!(text.lines().any(|row| row.ends_with("<provider|url> │")));
     }
@@ -655,7 +728,7 @@ mod tests {
         let all = commands(COMMANDS.len());
         let last = all.len() - 1;
         let step = |from, selected| {
-            Frame::new(&all, selected, 100, 11, 40, true, true)
+            Frame::new(&all, selected, 100, 11, 40, Kind::Commands, true)
                 .scrolled(from, selected)
                 .start
         };
@@ -677,7 +750,7 @@ mod tests {
         let mut place = Place::default();
         assert_eq!(place.press(5, 5), None);
         place.put(Some(20));
-        let frame = Frame::new(&values, 0, 100, 19, 40, true, false);
+        let frame = Frame::new(&values, 0, 100, 19, 40, Kind::Commands, false);
         place.drawn = Some((11, 100, frame));
         assert_eq!(place.press(5, 10), None);
         assert_eq!(place.press(5, 11), Some(false));
