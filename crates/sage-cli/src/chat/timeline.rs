@@ -1,7 +1,7 @@
 //! The same layout pass produces both the visible transcript and its click targets.
 //! Rows in terminal scrollback cannot receive input, so keep the viewport in Sage.
 use super::activity::{Action, ToolView};
-use super::command_chip::{Chip, Kind, ResultLine};
+use super::command_card::{Card, Item, Kind, ResultLine};
 use super::listing::Listing;
 use super::{Paint, activity, markdown, sent_rows, theme};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -15,7 +15,7 @@ enum Content {
     Output(String),
     ListRow(Listing),
     ComposerNotice(Listing),
-    Command(Chip),
+    Command(Card),
     Reply(activity::Reply),
 }
 
@@ -36,7 +36,7 @@ impl Block {
         // Local output is written with a margin of two cells. Move it over to
         // the margin that the rest of the screen uses.
         let shift = match self.content {
-            Content::Message(_) | Content::Reply(_) => 0,
+            Content::Message(_) | Content::Reply(_) | Content::Command(_) => 0,
             _ => theme::margin(columns).saturating_sub(2),
         };
         let inner = columns - shift;
@@ -44,7 +44,7 @@ impl Block {
             Content::Message(text) => sent_rows(text, inner, paint),
             Content::Reply(reply) => reply.rows(inner, paint, &mut self.buttons),
             Content::ListRow(row) | Content::ComposerNotice(row) => row.rows(inner, paint),
-            Content::Command(chip) => chip.layout(inner, paint, &mut self.buttons),
+            Content::Command(card) => card.layout(inner, paint, &mut self.buttons),
             Content::Output(text) => {
                 let mut rows = vec![];
                 for line in text.split('\n') {
@@ -110,25 +110,37 @@ impl Timeline {
         });
     }
 
+    /// What a running command prints belongs in its box.
+    fn open_card(&mut self) -> Option<&mut Card> {
+        let block = self.command.and_then(|id| self.blocks.get_mut(id))?;
+        let Content::Command(card) = &mut block.content else {
+            return None;
+        };
+        block.width = 0;
+        Some(card)
+    }
+
     pub fn output(&mut self, text: String) {
-        self.push(Content::Output(text));
+        match self.open_card() {
+            Some(card) => card.items.push(Item::Text(text)),
+            None => self.push(Content::Output(text)),
+        }
     }
 
     pub fn list_row(&mut self, row: Listing) {
-        self.push(Content::ListRow(row));
+        match self.open_card() {
+            Some(card) => card.items.push(Item::Row(row)),
+            None => self.push(Content::ListRow(row)),
+        }
     }
 
     /// Only actual user dispatch opens an attribution scope. Model replies,
     /// process output, approvals and other asynchronous events never join it.
     pub fn begin_command(&mut self, title: &str, help: bool) {
-        if matches!(
-            self.blocks.last().map(|b| &b.content),
-            Some(Content::Command(_))
-        ) {
-            self.output(String::new());
-        }
+        self.command = None;
+        self.separate();
         let id = self.blocks.len();
-        self.push(Content::Command(Chip::new(title, help)));
+        self.push(Content::Command(Card::new(title, help)));
         self.command = Some(id);
         if help {
             self.focus = Some((id, Some(Action::CommandDetails)));
@@ -140,19 +152,15 @@ impl Timeline {
     }
 
     pub fn command_result(&mut self, label: &str, text: &str, kind: Kind, gap: bool) -> bool {
-        let Some(block) = self.command.and_then(|id| self.blocks.get_mut(id)) else {
+        let Some(card) = self.open_card() else {
             return false;
         };
-        let Content::Command(chip) = &mut block.content else {
-            return false;
-        };
-        chip.result.push(ResultLine {
+        card.items.push(Item::Result(ResultLine {
             label: label.to_owned(),
             text: text.to_owned(),
             kind,
-        });
-        chip.gap |= gap;
-        block.width = 0;
+        }));
+        card.gap |= gap;
         true
     }
 
@@ -170,7 +178,7 @@ impl Timeline {
                 .last()
                 .is_some_and(|block| match &block.content {
                     Content::ComposerNotice(_) => true,
-                    Content::Command(chip) => chip.gap,
+                    Content::Command(card) => card.gap,
                     _ => false,
                 })
     }
@@ -182,11 +190,11 @@ impl Timeline {
             && self
                 .blocks
                 .last()
-                .is_some_and(|block| matches!(&block.content, Content::Command(chip) if !chip.gap))
+                .is_some_and(|block| matches!(&block.content, Content::Command(card) if !card.gap))
     }
 
-    pub fn message(&mut self, text: &str) {
-        self.follow();
+    /// A blank row before the next message or command, unless there is one.
+    fn separate(&mut self) {
         if self
             .blocks
             .last()
@@ -199,8 +207,13 @@ impl Timeline {
                 _ => false,
             })
         {
-            self.output(String::new());
+            self.push(Content::Output(String::new()));
         }
+    }
+
+    pub fn message(&mut self, text: &str) {
+        self.follow();
+        self.separate();
         self.push(Content::Message(text.to_owned()));
         self.output(String::new());
     }
@@ -236,6 +249,13 @@ impl Timeline {
     }
 
     pub fn reply(&mut self, events: Vec<Event>) {
+        if matches!(
+            self.blocks.last().map(|block| &block.content),
+            Some(Content::Command(_))
+        ) {
+            self.command = None;
+            self.separate();
+        }
         self.focus = Some((self.blocks.len(), None));
         self.push(Content::Reply(activity::Reply::new(events, self.mode)));
     }
@@ -351,9 +371,9 @@ impl Timeline {
 
     fn activate(&mut self, id: usize, action: Action) {
         let block = &mut self.blocks[id];
-        if let Content::Command(chip) = &mut block.content {
-            if chip.help && action == Action::CommandDetails {
-                chip.expanded = !chip.expanded;
+        if let Content::Command(card) = &mut block.content {
+            if card.help && action == Action::CommandDetails {
+                card.expanded = !card.expanded;
                 block.width = 0;
                 self.focus = Some((id, Some(action)));
                 self.reveal = Some((id, action));
@@ -552,16 +572,7 @@ impl Timeline {
                     };
                     let key_focus = self.keyboard == Some((block, action));
                     let hot = key_focus || self.hover.is_some_and(|pos| target.contains(pos));
-                    if action == Action::CommandDetails {
-                        // The chip already owns its background and text styles.
-                        if key_focus && paint.on {
-                            painted.push_str("\x1b[4m");
-                        }
-                        painted.push_str(row);
-                        if key_focus && paint.on {
-                            painted.push_str("\x1b[24m");
-                        }
-                    } else if hot && paint.on {
+                    if hot && paint.on {
                         painted.push_str(&under_pointer(row));
                     } else {
                         painted.push_str(row);

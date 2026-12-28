@@ -1,6 +1,6 @@
 //! Width-dependent command output. Store the fields rather than a rendered table:
 //! the same history block can be displayed at a different width after a resize.
-use super::{ACCENT, Paint, markdown};
+use super::{ACCENT, Paint, markdown, theme};
 use unicode_width::UnicodeWidthStr;
 
 pub(super) enum Listing {
@@ -52,7 +52,12 @@ fn hang(first: String, at: usize, body: &str, width: usize, dim: bool, p: &Paint
         .enumerate()
         .map(|(i, part)| {
             let prefix = if i == 0 { &first } else { &rest };
-            format!("{prefix}{}", if dim { p.dim(&part) } else { part })
+            let part = if dim {
+                theme::tint(p, theme::MUTED, &part)
+            } else {
+                part
+            };
+            format!("{prefix}{part}")
         })
         .collect()
 }

@@ -6,7 +6,7 @@
 
 mod activity;
 mod approval;
-mod command_chip;
+mod command_card;
 mod hint_keys;
 mod listing;
 mod markdown;
@@ -1430,7 +1430,7 @@ impl Chat {
         &self,
         label: &str,
         value: &str,
-        kind: command_chip::Kind,
+        kind: command_card::Kind,
         gap: bool,
     ) -> bool {
         self.view
@@ -1441,20 +1441,20 @@ impl Chat {
     }
 
     fn note(&self, text: &str) {
-        if !self.add_chip_result("", text, command_chip::Kind::Normal, false) {
+        if !self.add_chip_result("", text, command_card::Kind::Normal, false) {
             self.field(String::new(), text, 2, true);
         }
     }
 
     fn ok(&self, text: &str) {
-        if self.add_chip_result("", text, command_chip::Kind::Success, false) {
+        if self.add_chip_result("", text, command_card::Kind::Success, false) {
             return;
         }
         self.field(self.accent("✓"), text, 4, false);
     }
 
     fn fail(&self, text: &str) {
-        if self.add_chip_result("", text, command_chip::Kind::Error, true) {
+        if self.add_chip_result("", text, command_card::Kind::Error, true) {
             return;
         }
         self.view
@@ -1567,7 +1567,7 @@ impl Chat {
 
     fn help(&self) {
         let add = |name: &str, description: &str| {
-            if !self.add_chip_result(name, description, command_chip::Kind::Help, false) {
+            if !self.add_chip_result(name, description, command_card::Kind::Help, false) {
                 self.field(self.accent(name), description, 33, true);
             }
         };
@@ -1641,7 +1641,11 @@ impl Chat {
     }
 
     fn begin_command_echo(&self, text: &str) {
-        if names_a_key(text) || live_input(text) == LiveInput::SetPermissions {
+        // A goal is sent as a message of its own, which already shows it.
+        if names_a_key(text)
+            || live_input(text) == LiveInput::SetPermissions
+            || text.split_whitespace().next() == Some("/goal")
+        {
             return;
         }
         if self.color {
@@ -1667,11 +1671,6 @@ impl Chat {
         if !multiline {
             if let Some(command) = text.strip_prefix('!') {
                 self.begin_command_echo(text);
-                // Only an empty-command usage notice goes in the same chip.
-                // Live process output and exit notices keep their old styling.
-                if !command.trim().is_empty() {
-                    self.end_command_echo();
-                }
                 self.shell(command.trim());
                 self.end_command_echo();
                 return Flow::Go;
@@ -1698,7 +1697,11 @@ impl Chat {
             "help" | "?" | "commands" => self.help(),
             "exit" | "quit" | "q" => return Flow::Quit,
             "new" | "reset" => {
-                self.view.lock().unwrap().timeline.clear();
+                self.view
+                    .lock()
+                    .unwrap()
+                    .timeline
+                    .clear_preserving_command();
                 self.session = None;
                 self.pending = Changes::default();
                 self.choices.clear();
@@ -1743,6 +1746,7 @@ impl Chat {
                 self.message(text, false);
             }
             "init" => {
+                self.end_command_echo();
                 self.message(INIT, false);
             }
             "cd" => self.cd(arg),
@@ -1759,7 +1763,7 @@ impl Chat {
             "thinking" => match self.activity_reply(arg) {
                 Ok(Some(a)) => {
                     let rows =
-                        activity::thinking_rows(&a.events, width().saturating_sub(6).min(88));
+                        activity::thinking_rows(&a.events, width().saturating_sub(12).min(88));
                     if rows.is_empty() {
                         self.note("No saved thinking for this reply.");
                     } else {
@@ -1778,7 +1782,7 @@ impl Chat {
                     &a.events,
                     a.reply,
                     a.total,
-                    width(),
+                    width().saturating_sub(6),
                     &self.paint,
                     self.verbose,
                 )),
@@ -2377,6 +2381,7 @@ impl Chat {
                     true,
                 );
             }
+            self.output(String::new());
             self.note("/provider <id> switches · /connect <id> adds a key");
             return;
         }
@@ -2419,6 +2424,7 @@ impl Chat {
             if current.as_ref().is_some_and(|c| !models.contains(c)) {
                 self.field(self.accent("●"), &current.unwrap_or_default(), 4, false);
             }
+            self.output(String::new());
             self.note(&format!(
                 "/model <name> switches; any model {provider} serves will do"
             ));
@@ -2430,7 +2436,7 @@ impl Chat {
 
     fn effort(&mut self, arg: &str) {
         if arg.is_empty() {
-            if self.add_chip_result("", &self.effort_label(), command_chip::Kind::Effort, false) {
+            if self.add_chip_result("", &self.effort_label(), command_card::Kind::Effort, false) {
                 return;
             }
             return self.note(&format!(
@@ -2448,7 +2454,7 @@ impl Chat {
             self.pending.effort = Some(value.into());
         }
         let _ = self.h.set_defaults(None, None, Some(value.into()));
-        if !self.add_chip_result("", arg, command_chip::Kind::Effort, false) {
+        if !self.add_chip_result("", arg, command_card::Kind::Effort, false) {
             self.ok(&format!("effort {arg}"));
         }
     }
@@ -2522,12 +2528,9 @@ impl Chat {
                 } else {
                     " ".into()
                 };
-                self.output(format!(
-                    "  {mark} {:<12} {}",
-                    s.name,
-                    self.paint.dim(&s.description)
-                ));
+                self.field(format!("{mark} {:<12}", s.name), &s.description, 17, true);
             }
+            self.output(String::new());
             self.note("/skills <name> switches one on with your next message; a project's .sage/skills adds its own");
             return;
         }

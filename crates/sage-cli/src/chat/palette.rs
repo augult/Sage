@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 /// Commands shown at once; the rest scroll into view.
 const LIST_ROWS: usize = 8;
 /// The widest the inside of the list gets.
-const MAX_INSIDE: usize = 70;
+pub(super) const MAX_INSIDE: usize = 70;
 /// Narrower than this, the list goes without a border.
 const MIN_INSIDE: usize = 14;
 
