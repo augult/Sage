@@ -5,8 +5,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// Commands shown at once; the rest scroll into view.
 const LIST_ROWS: usize = 8;
-/// The widest the inside of the list gets.
-pub(super) const MAX_INSIDE: usize = 70;
+/// The widest the inside of the list gets: every command with what it takes.
+const MAX_INSIDE: usize = 80;
 /// Narrower than this, the list goes without a border.
 const MIN_INSIDE: usize = 14;
 
@@ -30,7 +30,7 @@ impl Palette {
     }
     fn frame(&self, columns: usize, lines: u16) -> Frame {
         Frame::new(
-            self.get_values().len(),
+            self.get_values(),
             self.selected,
             columns,
             lines,
@@ -175,17 +175,23 @@ struct Frame {
     inside: usize,
     commands: bool,
     keys: bool,
+    /// The cells of a row of the screen the list may use.
+    free: usize,
+    /// The column of the names, and the cells a note may take after it.
+    name_room: usize,
+    note_room: usize,
 }
 
 impl Frame {
     fn new(
-        count: usize,
+        values: &[Suggestion],
         selected: usize,
         columns: usize,
         lines: u16,
         screen_rows: usize,
         commands: bool,
     ) -> Self {
+        let count = values.len();
         let lines = usize::from(lines);
         // The last column of the terminal stays free.
         let free = columns.saturating_sub(theme::margin(columns) + 1);
@@ -197,18 +203,45 @@ impl Frame {
         } else {
             wanted.min(lines)
         };
+        let start = (selected + 1).saturating_sub(entries);
+        // The most the inside can be, which decides where notes are cut.
+        let most = if boxed {
+            (free - 2).min(MAX_INSIDE)
+        } else {
+            free
+        };
+        // One column for every entry, so that scrolling does not move the notes.
+        let name = |value: &Suggestion| listing::inline(&value.value).width();
+        let longest = values.iter().map(name).max().unwrap_or(0);
+        let name_room = longest.min(most.saturating_sub(4));
+        let note_room = most.saturating_sub(name_room + 7);
+        // The box hugs what is in view: its widest row, with one free cell at
+        // the right like the one at the left.
+        let in_view = || values.iter().skip(start).take(entries);
+        let note = in_view()
+            .filter_map(|value| value.description.as_deref())
+            .map(|note| {
+                let (about, args) = note_parts(note, note_room);
+                about.width() + args.width()
+            })
+            .max()
+            .filter(|_| note_room >= 8);
+        let inside = match note {
+            _ if !boxed => free,
+            Some(note) => (name_room + note + 7).clamp(MIN_INSIDE, most),
+            None => (in_view().map(name).max().unwrap_or(0) + 4).clamp(MIN_INSIDE, most),
+        };
         Self {
             count,
-            start: (selected + 1).saturating_sub(entries),
+            start,
             entries,
             boxed,
-            inside: if boxed {
-                (free - 2).min(MAX_INSIDE)
-            } else {
-                free
-            },
+            inside,
             commands,
             keys,
+            free,
+            name_room,
+            note_room,
         }
     }
 
@@ -228,6 +261,20 @@ fn split_note(note: &str) -> (&str, &str) {
         Some((args, about)) if args.starts_with(['<', '[']) => (args, about),
         _ => ("", note),
     }
+}
+
+/// What a row shows of its note in `room` cells: what the command does, cut if
+/// it must be, then what it takes where that fits too.
+fn note_parts(note: &str, room: usize) -> (String, String) {
+    let (args, about) = split_note(note);
+    let about = theme::fit(&listing::inline(about), room);
+    let args = listing::inline(args);
+    let args = if !args.is_empty() && about.width() + args.width() + 2 <= room {
+        format!("  {args}")
+    } else {
+        String::new()
+    };
+    (about, args)
 }
 
 /// The completions, one to a row.
@@ -251,14 +298,7 @@ fn list_text(
     let edge = |text: &str| style(&theme::LINE.fg(), text);
     let indent = theme::indent(columns);
     let inside = frame.inside;
-    let names = values
-        .iter()
-        .map(|value| listing::inline(&value.value))
-        .collect::<Vec<_>>();
-    // One column for every entry, so that scrolling does not move the notes.
-    let longest = names.iter().map(|name| name.width()).max().unwrap_or(0);
-    let name_room = longest.min(inside.saturating_sub(4));
-    let note_room = inside.saturating_sub(name_room + 7);
+    let (name_room, note_room) = (frame.name_room, frame.note_room);
 
     let mut rows = Vec::new();
     if frame.boxed {
@@ -271,7 +311,12 @@ fn list_text(
             edge(&format!("{bar}╮")),
         ));
     }
-    for index in frame.start..frame.start + frame.entries {
+    for (index, value) in values
+        .iter()
+        .enumerate()
+        .skip(frame.start)
+        .take(frame.entries)
+    {
         let chosen = index == selected;
         // The chosen row is filled from border to border.
         let paint = |code: &str, text: &str| {
@@ -284,7 +329,8 @@ fn list_text(
             }
         };
         let mark = markdown::clip(if chosen { " ❯ " } else { "   " }, inside);
-        let name = markdown::clip(&names[index], name_room);
+        let name = listing::inline(&value.value);
+        let name = markdown::clip(&name, name_room);
         let mut row = paint(&format!("1;{}", theme::SAGE.fg()), mark);
         row.push_str(&if chosen {
             paint("1", name)
@@ -292,10 +338,11 @@ fn list_text(
             paint(&theme::SAGE.fg(), name)
         });
         let mut used = mark.width() + name.width();
+        // No room for notes that would be cut to a few letters.
         if note_room >= 8
-            && let Some(note) = values[index].description.as_deref()
+            && let Some(note) = value.description.as_deref()
         {
-            let (args, about) = split_note(note);
+            let (about, args) = note_parts(note, note_room);
             let (about_tone, args_tone) = if chosen {
                 (theme::BODY, theme::MUTED)
             } else {
@@ -303,16 +350,9 @@ fn list_text(
             };
             let gap = name_room - name.width() + 3;
             row.push_str(&paint("", &" ".repeat(gap)));
-            let about = theme::fit(&listing::inline(about), note_room);
             row.push_str(&paint(&about_tone.fg(), &about));
-            used += gap + about.width();
-            // What it takes trails behind, where it fits.
-            let args = listing::inline(args);
-            if !args.is_empty() && about.width() + args.width() + 2 <= note_room {
-                let args = format!("  {args}");
-                row.push_str(&paint(&args_tone.fg(), &args));
-                used += args.width();
-            }
+            row.push_str(&paint(&args_tone.fg(), &args));
+            used += gap + about.width() + args.width();
         }
         row.push_str(&paint("", &" ".repeat(inside.saturating_sub(used))));
         rows.push(if frame.boxed {
@@ -341,12 +381,13 @@ fn list_text(
         ));
     }
     if frame.keys {
+        // In the column of the list's own text, and free to be wider than it.
         let keys = hint_keys::fit(
             &[("↑↓", "browse"), ("Enter", "select"), ("Esc", "dismiss")],
-            inside,
+            frame.free.saturating_sub(2),
             ansi,
         );
-        rows.push(format!("{indent} {keys}"));
+        rows.push(format!("{indent}  {keys}"));
     }
     rows.join("\r\n")
 }
@@ -378,7 +419,7 @@ mod tests {
 
     fn draw(selected: usize, columns: usize, lines: u16, ansi: bool) -> (Frame, String) {
         let options = commands();
-        let frame = Frame::new(options.len(), selected, columns, lines, 40, true);
+        let frame = Frame::new(&options, selected, columns, lines, 40, true);
         let text = list_text(&options, selected, &frame, columns, ansi);
         (frame, text)
     }
@@ -447,6 +488,15 @@ mod tests {
             column(rows[5], "continue a stored session")
         );
         assert!(rows[..9].iter().all(|row| row.width() == rows[0].width()));
+        // The widest entry has one space beside each border, and no more.
+        assert!(rows[7].ends_with("[auto|ask] │"), "{rows:?}");
+        assert!(rows[1].starts_with("   │   /help"), "{rows:?}");
+        // Only what is in view counts.
+        let (_, top) = draw(0, 100, 6, false);
+        assert!(
+            top.lines().any(|row| row.ends_with("a new session │")),
+            "{top}"
+        );
         assert!(rows[8].starts_with("   ╰") && rows[8].ends_with("─╯"));
         assert!(rows[9].contains("↑↓") && rows[9].contains("Esc"));
         assert!(painted.contains(&theme::SAGE_BACK.bg()));

@@ -114,7 +114,7 @@ approval; typing and Enter never approve it. Commands start collapsed. **Ctrl+O*
 shows the pending operation without approving it; **PgUp/PgDn** page through long requests.
 Afterward the decision stays in Activity, not in a second command transcript. Jobs explicitly started in the background
 keep their usual lifecycle; stopping the turn does not kill those jobs.
-`/help` shows three common commands. Click its header or press F2 to switch between quick and full help. Local commands such as `/cd` keep their result with the command; model and shell output remain separate. Completed reasoning appears as one “Thought for…” heading, with the tool list inside it when available.
+`/help` lists every command and key. Local commands such as `/cd` keep their result with the command; model and shell output remain separate. Completed reasoning appears as one “Thought for…” heading, with the tool list inside it when available.
 
 > [!WARNING]
 > Sage edits files and runs shell commands without asking, unless you set `/permissions ask` (or

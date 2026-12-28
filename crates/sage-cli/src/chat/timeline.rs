@@ -44,7 +44,7 @@ impl Block {
             Content::Message(text) => sent_rows(text, inner, paint),
             Content::Reply(reply) => reply.rows(inner, paint, &mut self.buttons),
             Content::ListRow(row) | Content::ComposerNotice(row) => row.rows(inner, paint),
-            Content::Command(card) => card.layout(inner, paint, &mut self.buttons),
+            Content::Command(card) => card.layout(inner, paint),
             Content::Output(text) => {
                 let mut rows = vec![];
                 for line in text.split('\n') {
@@ -98,6 +98,8 @@ pub(super) struct Timeline {
     focus: Option<(usize, Option<Action>)>,
     keyboard: Option<(usize, Action)>,
     reveal: Option<(usize, Action)>,
+    /// A long output to show from its first line at the next paint.
+    from_top: Option<usize>,
 }
 
 impl Timeline {
@@ -136,22 +138,25 @@ impl Timeline {
 
     /// Only actual user dispatch opens an attribution scope. Model replies,
     /// process output, approvals and other asynchronous events never join it.
-    pub fn begin_command(&mut self, title: &str, help: bool) {
+    pub fn begin_command(&mut self, title: &str) {
         self.command = None;
         self.separate();
         let id = self.blocks.len();
-        self.push(Content::Command(Card::new(title, help)));
+        self.push(Content::Command(Card::new(title)));
         self.command = Some(id);
-        if help {
-            self.focus = Some((id, Some(Action::CommandDetails)));
-        }
+    }
+
+    /// Keeps the running command's first line in view when its output is
+    /// longer than the screen.
+    pub fn show_from_top(&mut self) {
+        self.from_top = self.command;
     }
 
     pub fn end_command(&mut self) {
         self.command = None;
     }
 
-    pub fn command_result(&mut self, label: &str, text: &str, kind: Kind, gap: bool) -> bool {
+    pub fn command_result(&mut self, label: &str, text: &str, kind: Kind) -> bool {
         let Some(card) = self.open_card() else {
             return false;
         };
@@ -160,7 +165,6 @@ impl Timeline {
             text: text.to_owned(),
             kind,
         }));
-        card.gap |= gap;
         true
     }
 
@@ -176,21 +180,7 @@ impl Timeline {
             && self
                 .blocks
                 .last()
-                .is_some_and(|block| match &block.content {
-                    Content::ComposerNotice(_) => true,
-                    Content::Command(card) => card.gap,
-                    _ => false,
-                })
-    }
-
-    pub fn composer_chip_gap(&self) -> bool {
-        let last = self.blocks.len().saturating_sub(1);
-        let returning_to_last = self.reveal == Some((last, Action::CommandDetails));
-        (self.top.is_none() || returning_to_last)
-            && self
-                .blocks
-                .last()
-                .is_some_and(|block| matches!(&block.content, Content::Command(card) if !card.gap))
+                .is_some_and(|block| matches!(block.content, Content::ComposerNotice(_)))
     }
 
     /// A blank row before the next message or command, unless there is one.
@@ -348,6 +338,7 @@ impl Timeline {
         self.keyboard = None;
         self.top = None;
         self.reveal = None;
+        self.from_top = None;
     }
 
     pub fn remaining(&self) -> usize {
@@ -363,6 +354,7 @@ impl Timeline {
         self.start = start;
         self.top = (start < self.max_start).then_some(start);
         self.reveal = None;
+        self.from_top = None;
     }
 
     pub fn page(&mut self, down: bool) {
@@ -371,14 +363,7 @@ impl Timeline {
 
     fn activate(&mut self, id: usize, action: Action) {
         let block = &mut self.blocks[id];
-        if let Content::Command(card) = &mut block.content {
-            if card.help && action == Action::CommandDetails {
-                card.expanded = !card.expanded;
-                block.width = 0;
-                self.focus = Some((id, Some(action)));
-                self.reveal = Some((id, action));
-            }
-        } else if let Content::Reply(reply) = &mut block.content {
+        if let Content::Reply(reply) = &mut block.content {
             reply.activate(action);
             block.width = 0;
             self.focus = Some((id, Some(Action::Tools)));
@@ -416,10 +401,6 @@ impl Timeline {
                 return;
             }
             self.keyboard = None;
-        }
-        if let Some((id, Some(Action::CommandDetails))) = self.focus {
-            self.activate(id, Action::CommandDetails);
-            return;
         }
         if let Some((id, heading)) = self.focus
             && let Content::Reply(reply) = &self.blocks[id].content
@@ -469,7 +450,9 @@ impl Timeline {
         let phase_block = active_phase.map(|_| self.live.unwrap_or(self.blocks.len()));
         let mut phase_range = None;
         let reveal = self.reveal.take();
+        let from_top = self.from_top.take();
         let mut anchor = None;
+        let mut first = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             block.layout(columns, paint);
             if phase_block == Some(i) {
@@ -495,6 +478,10 @@ impl Timeline {
                 let show = (next - at + 1).min(limit);
                 anchor = Some((total + at, show));
             }
+            // With the blank row above it.
+            if from_top == Some(i) {
+                first = Some(total.saturating_sub(1));
+            }
             total += block.rows.len();
         }
         if phase_block == Some(self.blocks.len()) {
@@ -502,7 +489,10 @@ impl Timeline {
             total += 1;
         }
         self.max_start = total.saturating_sub(room);
-        let mut start = self.top.unwrap_or(self.max_start).min(self.max_start);
+        let mut start = first
+            .or(self.top)
+            .unwrap_or(self.max_start)
+            .min(self.max_start);
         if let Some((header, length)) = anchor {
             start = self
                 .start
@@ -633,10 +623,10 @@ pub(super) fn header(
         };
         theme::tint(paint, tone, value)
     };
-    // Outside the text: the margins, two borders, two cells of padding on each
+    // Outside the text: the margins, two borders, a cell of padding on each
     // side and the last column of the terminal, which stays free.
     let most = columns
-        .saturating_sub(2 * theme::margin(columns) + 7)
+        .saturating_sub(2 * theme::margin(columns) + 5)
         .min(70);
     let mut rows = vec![String::new()];
     if most >= 16 {
@@ -658,10 +648,10 @@ pub(super) fn header(
             .map(|(key, value)| key.width() + value.width())
             .fold(title.width(), usize::max);
         let edge = |text: &str| theme::tint(paint, theme::SAGE, text);
-        let bar = "─".repeat(inside + 4);
+        let bar = "─".repeat(inside + 2);
         let row = |width: usize, text: String| {
             let pad = " ".repeat(inside.saturating_sub(width));
-            format!("{indent}{}  {text}{pad}  {}", edge("│"), edge("│"))
+            format!("{indent}{} {text}{pad} {}", edge("│"), edge("│"))
         };
         rows.push(format!("{indent}{}", edge(&format!("╭{bar}╮"))));
         rows.push(row(title.width(), format!("{name}  {number}")));
@@ -713,6 +703,9 @@ mod tests {
                     assert!(rows[3].contains("model   deepseek-v4.1-flash via custom"));
                     assert!(rows[4].contains("folder  ~/workspace/"));
                     assert!(rows[5].trim_start().starts_with('╰'));
+                    // One space inside the border, on both sides.
+                    assert!(rows[2].trim_start().starts_with("│ sage"), "{rows:?}");
+                    assert!(rows[4].ends_with(" │") && !rows[4].ends_with("  │"));
                 }
                 // Where there is a box, its right edge lines up.
                 if rows[1].contains('╭') {

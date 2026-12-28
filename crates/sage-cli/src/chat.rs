@@ -645,10 +645,7 @@ impl Line {
         // A blank row sets the input apart from the conversation above it.
         let spacer = rows >= 20 && menu == 0 && !view.timeline.is_empty();
         let room = rows.saturating_sub(input + 3 + menu + usize::from(spacer));
-        let gap = spacer
-            && room > 5
-            && view.running.is_none()
-            && (view.timeline.composer_chip_gap() || view.timeline.composer_gap());
+        let gap = spacer && room > 5 && view.running.is_none() && view.timeline.composer_gap();
         let run = view
             .running
             .as_mut()
@@ -1426,35 +1423,29 @@ impl Chat {
             });
     }
 
-    fn add_chip_result(
-        &self,
-        label: &str,
-        value: &str,
-        kind: command_card::Kind,
-        gap: bool,
-    ) -> bool {
+    fn add_chip_result(&self, label: &str, value: &str, kind: command_card::Kind) -> bool {
         self.view
             .lock()
             .unwrap()
             .timeline
-            .command_result(label, value, kind, gap)
+            .command_result(label, value, kind)
     }
 
     fn note(&self, text: &str) {
-        if !self.add_chip_result("", text, command_card::Kind::Normal, false) {
+        if !self.add_chip_result("", text, command_card::Kind::Normal) {
             self.field(String::new(), text, 2, true);
         }
     }
 
     fn ok(&self, text: &str) {
-        if self.add_chip_result("", text, command_card::Kind::Success, false) {
+        if self.add_chip_result("", text, command_card::Kind::Success) {
             return;
         }
         self.field(self.accent("✓"), text, 4, false);
     }
 
     fn fail(&self, text: &str) {
-        if self.add_chip_result("", text, command_card::Kind::Error, true) {
+        if self.add_chip_result("", text, command_card::Kind::Error) {
             return;
         }
         self.view
@@ -1567,25 +1558,15 @@ impl Chat {
 
     fn help(&self) {
         let add = |name: &str, description: &str| {
-            if !self.add_chip_result(name, description, command_card::Kind::Help, false) {
+            if !self.add_chip_result(name, description, command_card::Kind::Help) {
                 self.field(self.accent(name), description, 33, true);
             }
         };
         let interactive = self.color;
-        let pinned = ["sessions", "effort", "cd"];
-        if interactive {
-            for name in pinned {
-                if let Some(c) = COMMANDS.iter().find(|c| c.name == name) {
-                    add(format!("/{} {}", c.name, c.args).trim_end(), c.about);
-                }
-            }
-        } else {
+        if !interactive {
             self.output(String::new());
         }
-        for c in COMMANDS
-            .iter()
-            .filter(|c| !interactive || !pinned.contains(&c.name))
-        {
+        for c in COMMANDS {
             add(format!("/{} {}", c.name, c.args).trim_end(), c.about);
         }
         if !interactive {
@@ -1638,6 +1619,8 @@ impl Chat {
         if !interactive {
             self.output(String::new());
         }
+        // The list is longer than most screens: start at its top.
+        self.view.lock().unwrap().timeline.show_from_top();
     }
 
     fn begin_command_echo(&self, text: &str) {
@@ -1649,11 +1632,7 @@ impl Chat {
             return;
         }
         if self.color {
-            let name = text
-                .strip_prefix('/')
-                .and_then(|line| line.split_whitespace().next());
-            let help = matches!(name, Some("help" | "?" | "commands"));
-            self.view.lock().unwrap().timeline.begin_command(text, help);
+            self.view.lock().unwrap().timeline.begin_command(text);
         } else {
             self.field("›".into(), text, 4, false);
         }
@@ -2363,11 +2342,15 @@ impl Chat {
         let state = self.h.state();
         let (current, _) = self.target();
         if arg.is_empty() {
+            let marked = state
+                .providers
+                .iter()
+                .any(|p| Some(&p.id) == current.as_ref());
             for p in &state.providers {
-                let mark = if Some(&p.id) == current.as_ref() {
-                    self.accent("●")
-                } else {
-                    " ".into()
+                let mark = match (marked, Some(&p.id) == current.as_ref()) {
+                    (false, _) => String::new(),
+                    (true, true) => format!("{} ", self.accent("●")),
+                    (true, false) => "  ".into(),
                 };
                 let key = if p.has_key {
                     self.accent("key set")
@@ -2375,9 +2358,9 @@ impl Chat {
                     self.paint.dim("no key ")
                 };
                 self.field(
-                    format!("{mark} {:<12} {key}", listing::inline(&p.id)),
+                    format!("{mark}{:<12} {key}", listing::inline(&p.id)),
                     &one_line(&format!("{} · {}", p.name, p.models.join(", ")), 70),
-                    26,
+                    if marked { 26 } else { 24 },
                     true,
                 );
             }
@@ -2436,7 +2419,7 @@ impl Chat {
 
     fn effort(&mut self, arg: &str) {
         if arg.is_empty() {
-            if self.add_chip_result("", &self.effort_label(), command_card::Kind::Effort, false) {
+            if self.add_chip_result("", &self.effort_label(), command_card::Kind::Effort) {
                 return;
             }
             return self.note(&format!(
@@ -2454,7 +2437,7 @@ impl Chat {
             self.pending.effort = Some(value.into());
         }
         let _ = self.h.set_defaults(None, None, Some(value.into()));
-        if !self.add_chip_result("", arg, command_card::Kind::Effort, false) {
+        if !self.add_chip_result("", arg, command_card::Kind::Effort) {
             self.ok(&format!("effort {arg}"));
         }
     }
@@ -2522,13 +2505,22 @@ impl Chat {
         let all = self.h.skills(Some(&self.cwd.to_string_lossy()));
         let on: Vec<String> = self.meta().map(|m| m.skills).unwrap_or_default();
         if arg.is_empty() {
+            let lit = |name: &String| on.contains(name) || self.start.skills.contains(name);
+            // The column of marks is only there when something is marked.
+            let marked = all.iter().any(|s| lit(&s.name));
             for s in &all {
-                let mark = if on.contains(&s.name) || self.start.skills.contains(&s.name) {
-                    self.accent("●")
-                } else {
-                    " ".into()
+                let mark = match (marked, lit(&s.name)) {
+                    (false, _) => String::new(),
+                    (true, true) => format!("{} ", self.accent("●")),
+                    (true, false) => "  ".into(),
                 };
-                self.field(format!("{mark} {:<12}", s.name), &s.description, 17, true);
+                let column = if marked { 17 } else { 15 };
+                self.field(
+                    format!("{mark}{:<12}", s.name),
+                    &s.description,
+                    column,
+                    true,
+                );
             }
             self.output(String::new());
             self.note("/skills <name> switches one on with your next message; a project's .sage/skills adds its own");

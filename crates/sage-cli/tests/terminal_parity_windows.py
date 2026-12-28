@@ -62,6 +62,9 @@ class Window:
     def key(self,name):self.send({'F2':'\x1bOQ','Down':'\x1b[B','Left':'\x1b[D','Right':'\x1b[C','Up':'\x1b[A','Esc':'\x1b','Clear':'\x15'}[name])
     def close(self):
         self.p.close(force=True);self.reader.join(1)
+def approval(grid):
+    # The waiting request's own keys, not the row about F5 and F6 in /help.
+    return any('inspect' in r and 'F6' in r and 'deny' in r for r in grid)
 def main():
     exe=Path(sys.argv[1]).resolve(); srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
     threading.Thread(target=srv.serve_forever,daemon=True).start()
@@ -73,9 +76,10 @@ def main():
                 start=Fixture.requests_seen;w=Window(exe,box,cols,srv.server_port)
                 try:
                     w.has('sage ');w.cmd('/cd');w.has('folder');w.cmd('/effort');w.has('effort')
-                    w.cmd('/help');w.has('Full help');w.has('/sessions')
-                    assert not any('Click a tool' in r for r in w.grid())
-                    w.key('F2');w.has('Quick help');w.key('F2');w.has('Full help')
+                    # The whole list at once, from its top; the keys are further down.
+                    w.cmd('/help');w.has('/sessions');w.has('more lines')
+                    assert not any('Full help' in r for r in w.grid()),w.grid()
+                    w.send('\x1b[1;5F');w.has('Ctrl-C')
                     w.send('/');w.has('\u2500 commands')
                     w.wait(lambda g:any('/help' in g[i] and '/new' in g[i+1] and '\u2502' in g[i]
                         for i in range(len(g)-1)), 'command list')
@@ -83,7 +87,7 @@ def main():
                     w.key('Up');w.has('\u276f /help')
                     # A batch of characters can arrive as paste on ConPTY. Wait for the
                     # actual composer, then explicitly open the filtered menu (Tab).
-                    # The quick-help transcript also contains this description, so require
+                    # The help transcript also contains this description, so require
                     # the list's keys below it before pressing Enter.
                     w.send('ses');w.wait(lambda g:any(r.strip() in ('> /ses', '\u276f /ses') for r in g),'filtered composer')
                     w.send('\t')
@@ -106,16 +110,16 @@ def main():
                         out=box/'approved.txt'
                         for action,key in [('deny','\x1b[17~'),('allow','\x1b[15~')]:
                             w.cmd('approval-'+action)
-                            w.has('F5');w.has('F6')
-                            w.send('\r');time.sleep(.4);w.has('F6')
+                            w.wait(approval,'approval shown')
+                            w.send('\r');time.sleep(.4);w.wait(approval,'approval still open')
                             assert not out.exists(),'Enter approved a write'
                             old=Fixture.requests_seen;w.send(key)
-                            w.wait(lambda g:not any('F6' in r and 'deny' in r for r in g),'approval closed')
+                            w.wait(lambda g:not approval(g),'approval closed')
                             w.wait(lambda g:Fixture.requests_seen>old and any(('FIXTURE-ANSWER-'+action) in r for r in g),'fixture resumed')
                             if action=='deny':assert not out.exists(),'F6 allowed a write'
                             else:assert out.read_text()=='fixture only','F5 did not allow fixture write'
                         print('Enter is inert on approval; F6 denied / F5 allowed a disposable local write.',flush=True)
-                    print(f'{cols} cols: real help toggle; command list; draft while streaming; tool list; sessions; no provider for commands',flush=True)
+                    print(f'{cols} cols: full help list; command list; draft while streaming; tool list; sessions; no provider for commands',flush=True)
                 finally:w.close()
     finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':main()

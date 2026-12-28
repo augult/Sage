@@ -313,7 +313,6 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
     Tools,
-    CommandDetails,
     Tool(usize),
     Output(usize),
 }
