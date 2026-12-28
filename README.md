@@ -97,7 +97,7 @@ $ sage
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
 | `/init`, `/diff`, `/cost`, `/status` | Write an `AGENTS.md`; see what changed, what it cost and what is set. |
 
-`@file` attaches a file. Use `@"file with spaces"` for a path with spaces. Tab opens completion;
+`@file` attaches a file. Use `@"file with spaces"` for a path with spaces. Tab fills in the chosen entry, for commands too;
 Enter accepts an attachment suggestion. `!command` runs one yourself and Ctrl-C stops a run.
 Ctrl+A selects the whole draft; Backspace removes the selection. A bracketed terminal paste
 keeps all text in the draft until you press Enter. In native Windows terminals, use **Alt+V**

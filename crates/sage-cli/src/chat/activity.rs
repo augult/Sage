@@ -492,7 +492,7 @@ impl Reply {
         if !self.tools.is_empty() {
             let arrow = if self.tools_open { "▼" } else { "▶" };
             let live = if self.live { " · live" } else { "" };
-            let title = format!("{arrow}  {}{live}", count(self.tools.len(), "tool"));
+            let title = format!("{arrow} {}{live}", count(self.tools.len(), "tool"));
             buttons.push((rows.len(), Action::Tools));
             rows.push(format!(
                 "{indent}{}",
@@ -500,13 +500,13 @@ impl Reply {
             ));
             if self.tools_open {
                 // Below a row, a rail in the margin ties its details to it.
-                let room = grid.saturating_sub(3).max(1);
+                let room = grid.saturating_sub(2).max(1);
                 let rail = |tone: Tone, line: &str| {
                     let bar = theme::tint(paint, tone, "│");
                     if line.is_empty() || grid < 4 {
                         format!("{indent}{bar}")
                     } else {
-                        format!("{indent}{bar}  {line}")
+                        format!("{indent}{bar} {line}")
                     }
                 };
                 for (i, tool) in self.tools.iter().enumerate() {
@@ -533,8 +533,9 @@ impl Reply {
         if self.live {
             return rows;
         }
-        let width = grid.saturating_sub(3).clamp(1, 84);
-        let margin = format!("{indent}   ");
+        // In one column with your messages.
+        let width = grid.saturating_sub(2).clamp(1, 84);
+        let margin = format!("{indent}  ");
         rows.extend(
             answer(&self.events, width, paint)
                 .into_iter()
@@ -562,8 +563,8 @@ struct Step {
 
 impl Step {
     fn row(&self, grid: usize, p: &Paint) -> String {
-        // Mark, two spaces and a verb column of eight cells.
-        const LEFT: usize = 11;
+        // Mark, a space and a verb column of eight cells.
+        const LEFT: usize = 10;
         let mark = theme::tint(p, self.tone, self.mark);
         if grid <= LEFT + 2 {
             let text = format!("{} {}", self.verb, self.target);
@@ -583,7 +584,7 @@ impl Step {
                 theme::tint(p, theme::BODY, &target),
             )
         };
-        let mut row = format!("{mark}  {verb}{shown}");
+        let mut row = format!("{mark} {verb}{shown}");
         if noted {
             row.push_str(&" ".repeat(grid - LEFT - target.width() - note_width));
             row.push_str(&if self.loud {
@@ -1965,25 +1966,25 @@ mod tests {
         let p = Paint { on: true };
         let mut reply = Reply::new(story(), ToolView::Compact);
         let closed = markdown::clean(&reply.rows(88, &p, &mut vec![]).join("\n"));
-        assert!(closed.contains("▶  4 tools"), "{closed}");
+        assert!(closed.contains("▶ 4 tools"), "{closed}");
         assert!(closed.contains("✓ checked · "), "{closed}");
         assert!(!closed.contains("surprise"), "{closed}");
         reply.activate(Action::Tools);
         let rows = reply.rows(88, &p, &mut vec![]);
         let open = markdown::clean(&rows.join("\n"));
         for part in [
-            "▼  4 tools",
-            "●  edited  report.sh:3",
+            "▼ 4 tools",
+            "● edited  report.sh:3",
             "+1 −1",
-            "◆  ran     sh check.sh",
+            "◆ ran     sh check.sh",
             "surprise",
-            "│  expected   exit 0, PASS",
-            "│  got        exit 1, FAIL: expected 60, got 29",
-            "│  report.sh",
-            "│  2  # Prints the total.",
-            "│  3  awk '{ total += $2 + $3 } END { print total }' prices.csv",
-            "│  I added the quantity where I should have multiplied by it.",
-            "●  ran     sh check.sh",
+            "│ expected   exit 0, PASS",
+            "│ got        exit 1, FAIL: expected 60, got 29",
+            "│ report.sh",
+            "│ 2  # Prints the total.",
+            "│ 3  awk '{ total += $2 + $3 } END { print total }' prices.csv",
+            "│ I added the quantity where I should have multiplied by it.",
+            "● ran     sh check.sh",
             "passed",
         ] {
             assert!(open.contains(part), "{part:?} is missing from\n{open}");
@@ -2072,7 +2073,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            assert!(render(&r).contains("▶  2 tools") && !render(&r).contains("ran "));
+            assert!(render(&r).contains("▶ 2 tools") && !render(&r).contains("ran "));
             r.activate(Action::Tools);
             let list = render(&r);
             assert_eq!(list.matches("ran ").count(), 2);

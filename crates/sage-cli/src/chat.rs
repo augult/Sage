@@ -931,8 +931,8 @@ fn footer_text(parts: &[String], available: usize) -> String {
 /// What Enter does, by the line the completer last saw. On a command it runs the entry the menu
 /// has picked (`/sta` runs `/status`), or the line as typed where the argument is still empty
 /// (`/connect ` lists providers rather than picking the first). On `@file` it only takes the
-/// file, and the message goes on.
-fn enter_for(line: &str) -> ReedlineEvent {
+/// file, and the message goes on. `picked` is whether the arrows chose the entry.
+fn enter_for(line: &str, picked: bool) -> ReedlineEvent {
     if line.contains('\n') {
         return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
     }
@@ -944,7 +944,7 @@ fn enter_for(line: &str) -> ReedlineEvent {
         return ReedlineEvent::Enter;
     }
     match line.split_once(' ') {
-        Some((_, arg)) if arg.trim().is_empty() => {
+        Some((_, arg)) if arg.trim().is_empty() && !picked => {
             ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit])
         }
         _ => ReedlineEvent::Multiple(vec![ReedlineEvent::Enter, ReedlineEvent::Submit]),
@@ -953,8 +953,8 @@ fn enter_for(line: &str) -> ReedlineEvent {
 
 /// While a turn owns the prompt, accept an open menu without submitting the
 /// Reedline buffer. The host can then distinguish chat, local commands and a
-/// draft that must stay put. Don't auto-fill a command's argument on Enter.
-fn live_enter_for(line: &str) -> ReedlineEvent {
+/// draft that must stay put. Enter fills in an argument only if the arrows chose it.
+fn live_enter_for(line: &str, picked: bool) -> ReedlineEvent {
     let dispatch = ReedlineEvent::ExecuteHostCommand("run-queue".into());
     let trimmed = line.trim_start();
     if line.contains('\n') || trimmed.starts_with('!') {
@@ -962,7 +962,7 @@ fn live_enter_for(line: &str) -> ReedlineEvent {
     }
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
         let mut events = Vec::new();
-        if !trimmed.contains(char::is_whitespace) {
+        if picked || !trimmed.contains(char::is_whitespace) {
             events.push(ReedlineEvent::MenuAccept);
         }
         events.extend([ReedlineEvent::Esc, dispatch]);
@@ -1105,7 +1105,7 @@ impl EditMode for Keys {
             let view = self.view.lock().unwrap();
             let running = view.running.is_some();
             if running && key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
-                return live_enter_for(&view.typed);
+                return live_enter_for(&view.typed, view.place.picked);
             }
             drop(view);
             let command = match (key.code, key.modifiers, running) {
@@ -1173,7 +1173,10 @@ impl EditMode for Keys {
             return ReedlineEvent::None;
         };
         match self.inner.parse_event(raw) {
-            ReedlineEvent::Enter => enter_for(&self.view.lock().unwrap().typed),
+            ReedlineEvent::Enter => {
+                let view = self.view.lock().unwrap();
+                enter_for(&view.typed, view.place.picked)
+            }
             other => other,
         }
     }
@@ -1215,9 +1218,10 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
     keys.add_binding(
         KeyModifiers::NONE,
         KeyCode::Tab,
-        ReedlineEvent::UntilFound(vec![
+        // Fill in the chosen entry, then offer what can follow it.
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::MenuAccept,
             ReedlineEvent::Menu(MENU.into()),
-            ReedlineEvent::MenuNext,
         ]),
     );
     keys.add_binding(
@@ -1317,7 +1321,7 @@ fn editor(view: &Shared, color: bool, history: PathBuf) -> Reedline {
         )))
         .with_hinter(Box::new(Placeholder(color)))
         .with_cursor_config(CursorConfig {
-            emacs: color.then_some(SetCursorStyle::SteadyBar),
+            emacs: color.then_some(SetCursorStyle::BlinkingBar),
             ..CursorConfig::default()
         })
         .with_status_line(Box::new(Footer {
@@ -3261,17 +3265,28 @@ mod tests {
 
     #[test]
     fn enter_runs_a_picked_command_and_only_takes_a_picked_file() {
-        let runs_pick = |line: &str| matches!(enter_for(line), ReedlineEvent::Multiple(events) if matches!(events[0], ReedlineEvent::Enter));
-        let runs_typed = |line: &str| matches!(enter_for(line), ReedlineEvent::Multiple(events) if matches!(events[0], ReedlineEvent::Esc));
+        let runs_pick = |line: &str| matches!(enter_for(line, false), ReedlineEvent::Multiple(events) if matches!(events[0], ReedlineEvent::Enter));
+        let runs_typed = |line: &str| matches!(enter_for(line, false), ReedlineEvent::Multiple(events) if matches!(events[0], ReedlineEvent::Esc));
         assert!(runs_pick("/sta"));
         assert!(runs_pick("/provider open"));
         assert!(runs_typed("/connect "));
-        assert!(matches!(enter_for("look at @src/ma"), ReedlineEvent::Enter));
         assert!(matches!(
-            enter_for("/goal read @src/ma"),
+            enter_for("look at @src/ma", false),
             ReedlineEvent::Enter
         ));
-        assert!(matches!(enter_for("fix the tests"), ReedlineEvent::Enter));
+        assert!(matches!(
+            enter_for("/goal read @src/ma", false),
+            ReedlineEvent::Enter
+        ));
+        assert!(matches!(
+            enter_for("fix the tests", false),
+            ReedlineEvent::Enter
+        ));
+        // An argument the arrows chose is taken, though nothing of it is typed.
+        assert!(matches!(
+            enter_for("/effort ", true),
+            ReedlineEvent::Multiple(events) if matches!(events[0], ReedlineEvent::Enter)
+        ));
     }
 
     #[test]
@@ -3284,7 +3299,7 @@ mod tests {
                     if matches!(commands.as_slice(), [EditCommand::InsertString(content)]
                         if content == "/permissions auto\n日本語 👩‍💻\nnext\trow"))));
         assert!(
-            matches!(enter_for("/permissions auto\n"), ReedlineEvent::Multiple(events)
+            matches!(enter_for("/permissions auto\n", false), ReedlineEvent::Multiple(events)
                 if matches!(events.as_slice(), [ReedlineEvent::Esc, ReedlineEvent::Submit]))
         );
     }
@@ -3432,7 +3447,7 @@ mod tests {
         let found = attachments(&format!("read {file}, or @\"ready!\""), &cwd);
         assert!(attachments("read @\"team notes/release!.txt", &cwd).is_empty());
         assert!(matches!(
-            enter_for("/goal read @\"team notes/re"),
+            enter_for("/goal read @\"team notes/re", false),
             ReedlineEvent::Enter
         ));
         std::fs::remove_dir_all(&cwd).unwrap();

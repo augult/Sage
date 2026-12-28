@@ -1,5 +1,7 @@
 //! Own the cells we draw, but let Reedline accept completions and edit spans.
 use super::{COMMANDS, MENU_ROWS, Shared, hint_keys, listing, markdown, theme};
+use std::cell::Cell;
+
 use reedline::{
     Completer, Editor, IdeMenu, Menu, MenuEvent, MenuSettings, MouseButton, Painter, ReedlineEvent,
     Suggestion,
@@ -19,6 +21,8 @@ const MIN_INSIDE: usize = 14;
 #[derive(Default)]
 pub(super) struct Place {
     pub open: bool,
+    /// The arrows or the mouse chose the entry, not the list itself.
+    pub picked: bool,
     /// The conversation's rows, when the list covers the last of them.
     over: Option<usize>,
     /// The list as drawn there, and the row of the screen it starts on.
@@ -60,6 +64,8 @@ pub(super) struct Palette {
     inner: IdeMenu,
     view: Shared,
     selected: usize,
+    /// The first entry in view as last drawn.
+    start: Cell<usize>,
     columns: usize,
     screen_rows: usize,
     /// Completing a command name: the list gets a title and its own keys.
@@ -71,13 +77,14 @@ impl Palette {
             inner,
             view,
             selected: 0,
+            start: Cell::new(0),
             columns: 80,
             screen_rows: 24,
             commands: false,
         }
     }
     fn frame(&self, columns: usize, lines: u16, keys: bool) -> Frame {
-        Frame::new(
+        let frame = Frame::new(
             self.get_values(),
             self.selected,
             columns,
@@ -86,6 +93,9 @@ impl Palette {
             self.commands,
             keys,
         )
+        .scrolled(self.start.get(), self.selected);
+        self.start.set(frame.start);
+        frame
     }
 
     fn sync(&self) {
@@ -134,10 +144,10 @@ impl Menu for Palette {
         let n = self.inner.get_values().len().max(1);
         self.selected = match &event {
             MenuEvent::NextElement | MenuEvent::MoveDown | MenuEvent::MoveRight => {
-                (self.selected + 1) % n
+                (self.selected + 1).min(n - 1)
             }
             MenuEvent::PreviousElement | MenuEvent::MoveUp | MenuEvent::MoveLeft => {
-                (self.selected + n - 1) % n
+                self.selected.saturating_sub(1)
             }
             MenuEvent::NextPage => (self.selected + usize::from(MENU_ROWS)).min(n - 1),
             MenuEvent::PreviousPage => self.selected.saturating_sub(usize::from(MENU_ROWS)),
@@ -146,6 +156,17 @@ impl Menu for Palette {
         if matches!(event, MenuEvent::Deactivate) {
             self.commands = false;
         }
+        self.view.lock().unwrap().place.picked = matches!(
+            event,
+            MenuEvent::NextElement
+                | MenuEvent::PreviousElement
+                | MenuEvent::MoveUp
+                | MenuEvent::MoveDown
+                | MenuEvent::MoveLeft
+                | MenuEvent::MoveRight
+                | MenuEvent::NextPage
+                | MenuEvent::PreviousPage
+        );
         self.inner.menu_event(event);
         self.sync();
     }
@@ -188,6 +209,7 @@ impl Menu for Palette {
         if i < self.get_values().len() {
             self.selected = i;
             self.inner.set_selection(i);
+            self.view.lock().unwrap().place.picked = true;
         }
     }
     fn min_rows(&self) -> u16 {
@@ -346,6 +368,18 @@ impl Frame {
             name_room,
             note_room,
         }
+    }
+
+    /// Scrolls from where the list was, no farther than the chosen entry needs:
+    /// the mark moves through the rows in view before the rows move.
+    fn scrolled(mut self, from: usize, selected: usize) -> Self {
+        if self.entries > 0 {
+            let lowest = (selected + 1).saturating_sub(self.entries);
+            self.start = from
+                .min(self.count - self.entries)
+                .clamp(lowest, selected.max(lowest));
+        }
+        self
     }
 
     /// The entry drawn at a cell of the list.
@@ -614,6 +648,27 @@ mod tests {
         let frame = Frame::new(&all, 0, 100, 11, 40, true, true);
         let text = list_text(&all, 0, &frame, 100, false);
         assert!(text.lines().any(|row| row.ends_with("<provider|url> │")));
+    }
+
+    #[test]
+    fn the_mark_moves_through_the_rows_in_view_before_they_scroll() {
+        let all = commands(COMMANDS.len());
+        let last = all.len() - 1;
+        let step = |from, selected| {
+            Frame::new(&all, selected, 100, 11, 40, true, true)
+                .scrolled(from, selected)
+                .start
+        };
+        let mut start = 0;
+        for selected in 0..=last {
+            start = step(start, selected);
+            assert_eq!(start, (selected + 1).saturating_sub(LIST_ROWS));
+        }
+        // Back up: the rows stay until the mark is on the first of them.
+        for selected in (0..last).rev() {
+            start = step(start, selected);
+            assert_eq!(start, selected.min(last + 1 - LIST_ROWS));
+        }
     }
 
     #[test]

@@ -33,10 +33,10 @@ impl Block {
         self.width = columns;
         self.buttons.clear();
         // Local output is written with a margin of two cells. Move it over to
-        // the margin that the rest of the screen uses.
+        // the column of messages and answers.
         let shift = match self.content {
             Content::Message(_) | Content::Reply(_) | Content::Command(_) => 0,
-            _ => theme::margin(columns).saturating_sub(2),
+            _ => theme::margin(columns),
         };
         let inner = columns - shift;
         self.rows = match &mut self.content {
@@ -856,7 +856,7 @@ mod tests {
         t.record(step(0, Some(sage_core::tools::StepStatus::Ok)));
         t.finish_live();
         let done = t.render(&[], 48, 20, &p, None, false);
-        assert!(done.contains("▶  1 tool") && !done.contains("Thinking"));
+        assert!(done.contains("▶ 1 tool") && !done.contains("Thinking"));
     }
 
     /// A reply with one finished step, named after the reply.
@@ -878,7 +878,7 @@ mod tests {
             t.reply(tooled("first"));
             t.reply(reply("other"));
             let closed = seen(&mut t, columns, 24);
-            assert!(closed.contains("▶  1 tool"), "{closed}");
+            assert!(closed.contains("▶ 1 tool"), "{closed}");
             // Thinking is kept for /thinking, not shown in the reply.
             assert!(!closed.contains("details first") && !closed.contains("run first"));
             let click = MouseEventKind::Down(MouseButton::Left);
@@ -892,7 +892,7 @@ mod tests {
             let at = row(&t, Action::Tools);
             t.mouse(hit(click, at));
             let open = seen(&mut t, columns, 24);
-            assert!(open.contains("▼  1 tool") && open.contains("run first"));
+            assert!(open.contains("▼ 1 tool") && open.contains("run first"));
             assert!(!open.contains("result-0"));
             let at = row(&t, Action::Tool(0));
             t.mouse(hit(click, at));
@@ -921,11 +921,11 @@ mod tests {
         let click = MouseEventKind::Down(MouseButton::Left);
         assert!(t.mouse(hit(click, t.targets[0].row)));
         let opened = seen(&mut t, 82, 50);
-        assert!(opened.contains("◇  running cmd-0"), "{opened}");
+        assert!(opened.contains("◇ running cmd-0"), "{opened}");
         assert!(!opened.contains("│"));
         assert!(t.mouse(hit(click, t.targets[1].row)));
         let details = seen(&mut t, 82, 50);
-        assert!(details.contains("│  running") && !details.contains("No output"));
+        assert!(details.contains("│ running") && !details.contains("No output"));
         t.output("status lookup".into());
         t.record(step(0, Some(StepStatus::Ok)));
         t.record(step(1, None));
@@ -938,13 +938,13 @@ mod tests {
         let history = t.finish_live().to_vec();
         // The list stays as the reader left it: open, with one row opened.
         let finished = seen(&mut t, 82, 50);
-        assert_eq!(finished.matches("▼  2 tools").count(), 1, "{finished}");
+        assert_eq!(finished.matches("▼ 2 tools").count(), 1, "{finished}");
         assert!(finished.contains("answer done") && finished.contains("result-0"));
         assert!(finished.contains("surprise") && finished.contains("got        result-1"));
         assert!(!finished.contains("· live"));
         t.toggle_focused();
         let collapsed = seen(&mut t, 82, 50);
-        assert!(collapsed.contains("answer done") && collapsed.contains("▶  2 tools"));
+        assert!(collapsed.contains("answer done") && collapsed.contains("▶ 2 tools"));
         assert!(!collapsed.contains("result-0") && !collapsed.contains("surprise"));
         t.toggle_focused();
         let _ = view(&mut t, 82, 50);
@@ -980,7 +980,7 @@ mod tests {
             mixed.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
             t.reply(mixed);
             let closed = seen(&mut t, 48, 24);
-            assert!(closed.contains("▶  1 tool") && !closed.contains("cmd-0"));
+            assert!(closed.contains("▶ 1 tool") && !closed.contains("cmd-0"));
             assert_eq!(t.targets[0].action, Action::Tools);
             t.toggle_focused();
             let opened = seen(&mut t, 48, 24);
@@ -1009,7 +1009,7 @@ mod tests {
         t.record(step(2, None));
         t.finish_live();
         let done = seen(&mut t, 72, 32);
-        assert!(done.contains("▶  1 tool") && !done.contains("cmd-"));
+        assert!(done.contains("▶ 1 tool") && !done.contains("cmd-"));
         t.toggle_focused();
         let open = seen(&mut t, 72, 32);
         assert!(open.contains("result-0") && !open.contains("running"));

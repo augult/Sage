@@ -93,14 +93,14 @@ impl Running {
         };
         let indent = theme::indent(columns);
         // Text under the list lines up with the answer.
-        let under = format!("{indent}   ");
+        let under = format!("{indent}  ");
         let queue = if paused && queued > 0 {
             format!("{queued} queued (paused)")
         } else {
             format!("{queued} queued")
         };
         let marker = self.spinner().unwrap_or('…');
-        let mut label = format!("  {phase} · {}s", self.elapsed.as_secs());
+        let mut label = format!(" {phase} · {}s", self.elapsed.as_secs());
         if queued > 0 {
             label.push_str(&format!(" · {queue}"));
         }
@@ -420,7 +420,7 @@ mod tests {
             run.draw(48, 16, 0, false, &Paint { on: false })
                 .phase
                 .unwrap()
-                .contains("…  stopping · 4s")
+                .contains("… stopping · 4s")
         );
     }
 
