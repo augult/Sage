@@ -161,7 +161,7 @@ impl Running {
                 theme::tint(paint, theme::DIM, &time)
             )
         } else {
-            let label = format!("{}{time}", self.phase.to_lowercase());
+            let label = format!("{}{time}", self.phase);
             theme::tint(paint, theme::DIM, markdown::clip(&label, room))
         };
         format!("{indent}{marker} {text}")
@@ -322,6 +322,14 @@ async fn follow(
             let mut changed = false;
             {
                 let mut view = ui.view.lock().unwrap();
+                if let EventKind::Delta {
+                    channel: Channel::Reasoning,
+                    text,
+                    ..
+                } = &ev.kind
+                {
+                    view.timeline.think(text);
+                }
                 let Some(run) = &mut view.running else {
                     return Outcome::Closed;
                 };

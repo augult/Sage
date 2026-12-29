@@ -28,7 +28,6 @@ pub(super) const AMBER: Tone = tone(227, 168, 92, 179);
 pub(super) const RED: Tone = tone(224, 108, 117, 168);
 pub(super) const MARK: Tone = tone(246, 205, 145, 222);
 pub(super) const MARK_BACK: Tone = tone(67, 50, 26, 58);
-pub(super) const HOVER_BACK: Tone = tone(33, 35, 40, 235);
 /// Behind code in an answer.
 pub(super) const CODE_BACK: Tone = tone(25, 27, 31, 234);
 /// Text in quotes, in code.

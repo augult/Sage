@@ -2943,3 +2943,23 @@ async fn provider_refusal_is_terminal_without_reasking_in_unattended_mode() {
     assert_eq!(out.summary, "This request was declined.");
     assert_eq!(requests(&r).len(), 1);
 }
+
+#[test]
+fn thinking_is_timed_from_the_request_to_its_last_word() {
+    let ms = |s: &Streamed| s.thought_ms.load(Ordering::Relaxed);
+    let wait = || std::thread::sleep(Duration::from_millis(30));
+    let s = Streamed::default();
+    s.started();
+    s.seen(false, 5);
+    assert_eq!(ms(&s), 0, "an answer is not a thought");
+    wait();
+    s.seen(true, 5);
+    let first = ms(&s);
+    assert!(first >= 30);
+    // The answer that follows does not count, nor does an attempt that failed.
+    wait();
+    s.seen(false, 5);
+    assert_eq!(ms(&s), first);
+    s.started();
+    assert_eq!(ms(&s), 0);
+}

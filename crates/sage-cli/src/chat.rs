@@ -188,8 +188,8 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "thinking",
-        args: "[number]",
-        about: "show the model's thinking",
+        args: "[on|off]",
+        about: "show or hide the model's thinking",
     },
     Command {
         name: "progress",
@@ -722,6 +722,10 @@ impl Completer for Complete {
             "tools" => fixed(&[
                 ("compact", "click to open tool lists and results"),
                 ("full", "show all tool lists and results automatically"),
+            ]),
+            "thinking" => fixed(&[
+                ("on", "every answer shows its thinking, to open"),
+                ("off", "leave the thinking out"),
             ]),
             "progress" => fixed(&[
                 ("on", "show midway messages"),
@@ -1281,7 +1285,7 @@ fn live_input(draft: &str) -> LiveInput {
     match (name, arg.trim().is_empty()) {
         (
             "help" | "?" | "commands" | "status" | "cost" | "stats" | "panel" | "usage" | "tools"
-            | "thinking",
+            | "thinking" | "thoughts",
             _,
         )
         | (
@@ -1945,7 +1949,7 @@ impl Chat {
             ("@path", "attach a file"),
             ("!command", "run a command the model won't see"),
             ("Tab", "complete a command or path"),
-            ("Click activity", "open or close the tool list"),
+            ("Click tools, thinking", "open or close it"),
             ("Click a tool", "show its input and output"),
             ("Wheel, PgUp, PgDn", "scroll"),
             ("Ctrl+End", "jump to the latest message"),
@@ -2102,23 +2106,7 @@ impl Chat {
                 Err(e) => self.fail(&e),
             },
             "tools" if arg.trim_start_matches('#').parse::<usize>().is_err() => self.tools(arg),
-            "thinking" => match self.activity_reply(arg) {
-                Ok(Some(a)) => {
-                    let rows =
-                        activity::thinking_rows(&a.events, self.columns().saturating_sub(12));
-                    if rows.is_empty() {
-                        self.note("No saved thinking for this reply.");
-                    } else {
-                        self.output(format!("  Thinking · reply {}\n", a.reply));
-                        for line in rows {
-                            self.output(format!("    {line}"));
-                        }
-                        self.output(String::new());
-                    }
-                }
-                Ok(None) => self.note("No completed replies yet."),
-                Err(e) => self.fail(&e),
-            },
+            "thinking" | "thoughts" => self.thinking(arg),
             "details" | "activity" | "tools" => match self.activity_reply(arg) {
                 Ok(Some(a)) => self.output(activity::inline_block(
                     &a.events,
@@ -2194,6 +2182,31 @@ impl Chat {
             ));
         } else {
             self.ok(&format!("Tool view · {}", mode.name()));
+        }
+    }
+
+    fn thinking(&self, arg: &str) {
+        let mut view = self.view.lock().unwrap();
+        let shown = match arg {
+            "" => !view.timeline.thoughts,
+            "on" => true,
+            "off" => false,
+            _ => {
+                drop(view);
+                return self.fail("Use /thinking, /thinking on or /thinking off.");
+            }
+        };
+        view.timeline.set_thoughts(shown);
+        drop(view);
+        self.ok(if shown {
+            "Thinking on: click it above an answer to read it"
+        } else {
+            "Thinking off"
+        });
+        let word = if shown { "on" } else { "off" };
+        let path = self.permission_path.with_file_name("cli-thinking.txt");
+        if let Err(e) = sage_core::resume::write_atomic(&path, word.as_bytes()) {
+            self.fail(&format!("Could not save this for the next chat ({e})"));
         }
     }
 
@@ -3596,6 +3609,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         .unwrap()
         .timeline
         .set_mode(activity::ToolView::parse(saved.trim()).unwrap_or_default());
+    view.lock().unwrap().timeline.thoughts =
+        std::fs::read_to_string(permission_path.with_file_name("cli-thinking.txt"))
+            .is_ok_and(|saved| saved.trim() == "on");
     view.lock().unwrap().panel.on =
         std::fs::read_to_string(permission_path.with_file_name("cli-panel.txt"))
             .is_ok_and(|saved| saved.trim() == "on");
@@ -3995,7 +4011,14 @@ mod tests {
     #[test]
     fn tool_views_complete_and_never_go_to_the_model() {
         assert_eq!(complete("/tools "), ["compact", "full"]);
-        for cmd in ["/tools", "/tools full", "/tools compact", "/thinking 1"] {
+        assert_eq!(complete("/thinking "), ["on", "off"]);
+        for cmd in [
+            "/tools",
+            "/tools full",
+            "/tools compact",
+            "/thinking",
+            "/thinking on",
+        ] {
             assert_eq!(live_input(cmd), LiveInput::Read);
         }
     }

@@ -99,7 +99,7 @@ def main():
                     w.wait(lambda g:not any('\u2500 commands' in r for r in g) and any(r.strip() in ('> /', '\u276f /') for r in g), 'dismiss keeps draft')
                     w.key('Clear');time.sleep(.1)
                     assert Fixture.requests_seen==start,'a local control contacted the model fixture'
-                    w.cmd('tool-check');w.has('thinking \u00b7');w.send('preserved draft');w.has('FIXTURE-ANSWER')
+                    w.cmd('tool-check');w.has('Thinking \u00b7');w.send('preserved draft');w.has('FIXTURE-ANSWER')
                     assert any('preserved draft' in r for r in w.grid()),w.grid()
                     w.has('1 tool')
                     assert not any('sample.txt' in r for r in w.grid()),w.grid()

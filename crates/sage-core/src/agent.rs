@@ -233,6 +233,9 @@ struct Streamed {
     lost_reasoning: AtomicU64,
     lost_content: AtomicU64,
     lost_attempts: AtomicU64,
+    /// When the attempt in progress was sent, and how long after that its reasoning still came.
+    sent: std::sync::Mutex<Option<Instant>>,
+    thought_ms: AtomicU64,
 }
 
 impl Streamed {
@@ -243,6 +246,16 @@ impl Streamed {
             &self.content
         };
         counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        if reasoning && let Some(sent) = *self.sent.lock().unwrap() {
+            let ms = sent.elapsed().as_millis() as u64;
+            self.thought_ms.store(ms.max(1), Ordering::Relaxed);
+        }
+    }
+
+    fn started(&self) {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        *self.sent.lock().unwrap() = Some(Instant::now());
+        self.thought_ms.store(0, Ordering::Relaxed);
     }
 
     /// Count started attempts, even if the last one failed. A cancelled backoff
@@ -947,9 +960,7 @@ impl Agent {
             let streamed = Arc::new(Streamed::default());
             let tally = streamed.clone();
             let mut on_delta = move |d: Delta| match d {
-                Delta::Attempt => {
-                    tally.attempts.fetch_add(1, Ordering::Relaxed);
-                }
+                Delta::Attempt => tally.started(),
                 Delta::Reasoning(text) => {
                     tally.seen(true, text.len());
                     sink.emit(EventKind::Delta {
@@ -1138,6 +1149,7 @@ impl Agent {
                 finish: resp.finish.clone(),
                 ms: model_ms,
                 repairs,
+                thought_ms: streamed.thought_ms.load(Ordering::Relaxed),
             });
             let (expected, verdict) = self.ctx.audit(
                 &resp.usage,
@@ -1605,9 +1617,7 @@ impl Agent {
         // Not past the time budget, as no reply of the run is.
         let streamed = Streamed::default();
         let mut on_delta = |delta| match delta {
-            Delta::Attempt => {
-                streamed.attempts.fetch_add(1, Ordering::Relaxed);
-            }
+            Delta::Attempt => streamed.started(),
             Delta::Reasoning(text) => streamed.seen(true, text.len()),
             Delta::Content(text) => streamed.seen(false, text.len()),
             Delta::ToolBytes(n) => streamed.seen(false, n),

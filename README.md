@@ -85,9 +85,9 @@ $ sage
 | Click a reply’s tool count | Expand a reply’s tool list while Sage works or after it finishes. Click a tool to see its input and status. Its output appears when the step ends. Closed lists and cards stay closed as updates arrive. |
 | `/tools compact` | Start collapsed. Each result previews five output lines, and a failed one those that end on its error. Click Show more for the rest. |
 | `/tools full` | Open the lists and result cards automatically. Both modes also update earlier replies and are saved per Sage profile. Use /tools to see the current mode. |
-| `/thinking [number]` | Show recorded thinking separately for the latest or a numbered reply. |
+| `/thinking [on\|off]` | Show the model's thinking with every reply: `Thinking` while it thinks, then `Thought for 6 seconds` above its tools. Click either to read it. Earlier replies get it too, and the choice is saved. Some providers do not share the thinking; their replies show nothing. |
 | Wheel / PgUp / PgDn | Scroll the conversation. Ctrl+End jumps to the latest message. Hold Shift while dragging to select text in Windows Terminal. |
-| F2 / Shift+F2 | Open or close the focused disclosure / focus the next visible one. With a pending approval, F2 or Ctrl+O shows all of a long request but never approves it. |
+| F2 / Shift+F2 | Open or close the focused disclosure / focus the next visible one, shown in green. With a pending approval, F2 or Ctrl+O shows all of a long request but never approves it. |
 | `/reply [number]` | Reread a complete answer, including after resizing the terminal. |
 | `/copy [number]` | Copy the original question as plain text, without the gray box or screen wrapping. Requires a terminal that allows OSC 52 clipboard writes. |
 | `/goal <condition>` | Keep working until a separate check agrees the condition holds. |

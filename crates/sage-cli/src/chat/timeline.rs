@@ -75,6 +75,18 @@ struct Target {
 }
 
 impl Target {
+    /// The text of `row`, painted at row `at` of the screen.
+    fn over(row: &str, at: usize, block: usize, action: Action) -> Self {
+        let plain = markdown::clean(row);
+        Self {
+            row: at,
+            begin: plain.len() - plain.trim_start_matches(' ').len(),
+            end: plain.trim_end().width(),
+            block,
+            action,
+        }
+    }
+
     fn contains(&self, pos: (usize, usize)) -> bool {
         self.row == pos.0 && (self.begin..self.end).contains(&pos.1)
     }
@@ -87,13 +99,14 @@ pub(super) struct Timeline {
     live: Option<usize>,
     command: Option<usize>,
     pub mode: ToolView,
+    /// Whether replies show what the model thought.
+    pub thoughts: bool,
     // None follows new output. While reading, keep the same first row.
     top: Option<usize>,
     start: usize,
     max_start: usize,
     height: usize,
     targets: Vec<Target>,
-    hover: Option<(usize, usize)>,
     focus: Option<(usize, Option<Action>)>,
     keyboard: Option<(usize, Action)>,
     reveal: Option<(usize, Action)>,
@@ -226,9 +239,21 @@ impl Timeline {
         self.follow();
     }
 
+    /// In the replies there are and in those to come.
+    pub fn set_thoughts(&mut self, shown: bool) {
+        self.thoughts = shown;
+        for block in &mut self.blocks {
+            if let Content::Reply(reply) = &mut block.content {
+                reply.show_thoughts(shown);
+                block.width = 0;
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         *self = Self {
             mode: self.mode,
+            thoughts: self.thoughts,
             ..Default::default()
         };
     }
@@ -254,7 +279,8 @@ impl Timeline {
             self.separate();
         }
         self.focus = Some((self.blocks.len(), None));
-        self.push(Content::Reply(activity::Reply::new(events, self.mode)));
+        let reply = activity::Reply::new(events, self.mode).with_thoughts(self.thoughts);
+        self.push(Content::Reply(reply));
     }
 
     /// Whether every check passes, for the light in the footer. None before a
@@ -303,7 +329,8 @@ impl Timeline {
     pub fn record(&mut self, event: Event) -> bool {
         let id = *self.live.get_or_insert(self.blocks.len());
         if id == self.blocks.len() {
-            self.push(Content::Reply(activity::Reply::live(self.mode)));
+            let reply = activity::Reply::live(self.mode).with_thoughts(self.thoughts);
+            self.push(Content::Reply(reply));
         }
         let block = &mut self.blocks[id];
         let Content::Reply(reply) = &mut block.content else {
@@ -317,6 +344,16 @@ impl Timeline {
         // An approval may have removed the tool under the pointer.
         self.targets.retain(|t| t.block != id);
         true
+    }
+
+    /// More of what the model is thinking now. The spinner paints it.
+    pub fn think(&mut self, text: &str) {
+        if let Some(block) = self.live.and_then(|id| self.blocks.get_mut(id))
+            && let Content::Reply(reply) = &mut block.content
+            && reply.think(text)
+        {
+            block.width = 0;
+        }
     }
 
     pub fn finish_live(&mut self) -> &[Event] {
@@ -373,7 +410,11 @@ impl Timeline {
         if let Content::Reply(reply) = &mut block.content {
             reply.activate(action);
             block.width = 0;
-            self.focus = Some((id, Some(Action::Tools)));
+            let heading = match action {
+                Action::Thoughts => Action::Thoughts,
+                _ => Action::Tools,
+            };
+            self.focus = Some((id, Some(heading)));
             self.reveal = match action {
                 Action::Output(i) => Some((id, Action::Tool(i))),
                 _ => Some((id, action)),
@@ -425,9 +466,7 @@ impl Timeline {
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = (usize::from(mouse.row), usize::from(mouse.column));
-        let old = self.hover.and_then(|pos| self.at(pos));
-        self.hover = mouse.modifiers.is_empty().then_some(pos);
-        let hit = self.hover.and_then(|pos| self.at(pos));
+        let hit = mouse.modifiers.is_empty().then(|| self.at(pos)).flatten();
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if hit.is_some() => {
                 self.keyboard = None;
@@ -436,7 +475,7 @@ impl Timeline {
             }
             MouseEventKind::ScrollUp if mouse.modifiers.is_empty() => self.scroll(false, 3),
             MouseEventKind::ScrollDown if mouse.modifiers.is_empty() => self.scroll(true, 3),
-            _ => return old != hit,
+            _ => return false,
         }
         true
     }
@@ -526,7 +565,14 @@ impl Timeline {
         let pinned = phase_range
             .as_ref()
             .is_some_and(|range| room >= 2 && start > range.start && start < range.end);
+        let thinker = self.live.filter(|&id| {
+            matches!(&self.blocks[id].content, Content::Reply(reply) if reply.opens_from_phase())
+        });
         if pinned {
+            if let (Some(block), Some(row)) = (thinker, active_phase) {
+                self.targets
+                    .push(Target::over(row, 0, block, Action::Thoughts));
+            }
             painted.push_str(active_phase.unwrap_or_default());
             painted.push('\n');
         }
@@ -542,15 +588,15 @@ impl Timeline {
         // None uses a normal row slice; a separate one-row block owns the
         // borrowed phase only for this paint, without invalidating layout.
         let phase_rows = active_phase.map(str::to_owned).map(|row| [row]);
-        for (i, rows) in
-            std::iter::once((None, banner)).chain((0..=self.blocks.len()).flat_map(|i| {
+        for (i, is_phase, rows) in
+            std::iter::once((None, false, banner)).chain((0..=self.blocks.len()).flat_map(|i| {
                 let phase = phase_rows.as_ref().filter(|_| phase_block == Some(i));
                 let rows = self
                     .blocks
                     .get(i)
-                    .map(|block| (Some(i), block.rows.as_slice()));
+                    .map(|block| (Some(i), false, block.rows.as_slice()));
                 phase
-                    .map(|row| (None, row.as_slice()))
+                    .map(|row| (None, true, row.as_slice()))
                     .into_iter()
                     .chain(rows)
             }))
@@ -563,24 +609,21 @@ impl Timeline {
 
             for (relative, row) in rows[first..end].iter().enumerate() {
                 let index = first + relative;
-                if let Some(block) = i
-                    && let Some(&(_, action)) = self.blocks[block]
+                let button = match i {
+                    Some(block) => self.blocks[block]
                         .buttons
                         .iter()
                         .find(|(line, _)| *line == index)
-                {
-                    let plain = markdown::clean(row);
-                    let target = Target {
-                        row: offset + index - start + usize::from(keep_summary),
-                        begin: plain.len() - plain.trim_start_matches(' ').len(),
-                        end: plain.trim_end().width(),
-                        block,
-                        action,
-                    };
-                    let key_focus = self.keyboard == Some((block, action));
-                    let hot = key_focus || self.hover.is_some_and(|pos| target.contains(pos));
-                    if hot && paint.on {
-                        painted.push_str(&under_pointer(row));
+                        .map(|&(_, action)| (block, action)),
+                    None => thinker
+                        .filter(|_| is_phase)
+                        .map(|block| (block, Action::Thoughts)),
+                };
+                if let Some((block, action)) = button {
+                    let at = offset + index - start + usize::from(keep_summary);
+                    let target = Target::over(row, at, block, action);
+                    if self.keyboard == Some((block, action)) {
+                        painted.push_str(&selected(row, paint));
                     } else {
                         painted.push_str(row);
                     }
@@ -596,15 +639,12 @@ impl Timeline {
     }
 }
 
-/// A soft band behind a row that a click or F2 would open.
-fn under_pointer(row: &str) -> String {
-    let indent = row.len() - row.trim_start_matches(' ').len();
-    let band = format!("\x1b[{}m", theme::HOVER_BACK.bg());
-    format!(
-        "{}{band}{}\x1b[0m",
-        &row[..indent],
-        row[indent..].replace("\x1b[0m", &format!("\x1b[0m{band}"))
-    )
+/// A row that Shift+F2 went to, which F2 would open.
+fn selected(row: &str, paint: &Paint) -> String {
+    let plain = markdown::clean(row);
+    let text = plain.trim_start_matches(' ');
+    let indent = &plain[..plain.len() - text.len()];
+    format!("{indent}{}", theme::strong(paint, theme::SAGE, text))
 }
 
 /// The box at the top of the chat: the version, then the model the next
@@ -762,6 +802,7 @@ mod tests {
                     finish: String::new(),
                     ms: 1400,
                     repairs: 0,
+                    thought_ms: 3_400,
                 },
             },
             Event {
@@ -875,7 +916,7 @@ mod tests {
         t.record(step(0, Some(sage_core::tools::StepStatus::Ok)));
         t.finish_live();
         let done = t.render(&[], 48, 20, &p, None, false);
-        assert!(done.contains("▶ 1 tool") && !done.contains("Thinking"));
+        assert!(done.contains("› 1 tool") && !done.contains("Thinking"));
     }
 
     /// A reply with one finished step, named after the reply.
@@ -897,8 +938,8 @@ mod tests {
             t.reply(tooled("first"));
             t.reply(reply("other"));
             let closed = seen(&mut t, columns, 24);
-            assert!(closed.contains("▶ 1 tool"), "{closed}");
-            // Thinking is kept for /thinking, not shown in the reply.
+            assert!(closed.contains("› 1 tool"), "{closed}");
+            // Thoughts show once /thinking is on.
             assert!(!closed.contains("details first") && !closed.contains("run first"));
             let click = MouseEventKind::Down(MouseButton::Left);
             let row = |t: &Timeline, action| {
@@ -911,7 +952,7 @@ mod tests {
             let at = row(&t, Action::Tools);
             t.mouse(hit(click, at));
             let open = seen(&mut t, columns, 24);
-            assert!(open.contains("▼ 1 tool") && open.contains("run first"));
+            assert!(open.contains("⌄ 1 tool") && open.contains("run first"));
             assert!(!open.contains("result-0"));
             let at = row(&t, Action::Tool(0));
             t.mouse(hit(click, at));
@@ -923,6 +964,89 @@ mod tests {
             t.toggle_focused();
             assert!(seen(&mut t, columns, 24).contains("result-0"));
         }
+    }
+
+    #[test]
+    fn every_reply_gets_its_thoughts_while_they_are_on() {
+        let click = MouseEventKind::Down(MouseButton::Left);
+        for columns in [24, 90] {
+            let mut t = Timeline::default();
+            t.reply(tooled("first"));
+            t.reply(reply("other"));
+            assert!(!seen(&mut t, columns, 40).contains("Thought"));
+            t.set_thoughts(true);
+            // Also in those that come later.
+            t.record(reply("live").remove(0));
+            let on = seen(&mut t, columns, 40);
+            assert_eq!(on.matches("› Thought for 3 seconds").count(), 3, "{on}");
+            assert!(on.find("Thought for").unwrap() < on.find("1 tool").unwrap());
+            assert!(!on.contains("details"));
+            let targets: Vec<_> = t
+                .targets
+                .iter()
+                .filter(|x| x.action == Action::Thoughts)
+                .copied()
+                .collect();
+            assert!(t.mouse(hit(click, targets[1].row)));
+            let one = seen(&mut t, columns, 40);
+            assert!(one.contains("⌄ Thought for") && one.contains("│ details other"));
+            assert!(!one.contains("details first") && !one.contains("details live"));
+            // F2 closes the list that was opened last.
+            t.toggle_focused();
+            assert!(!seen(&mut t, columns, 40).contains("details other"));
+            t.toggle_focused();
+            t.set_thoughts(false);
+            let off = seen(&mut t, columns, 40);
+            assert!(!off.contains("Thought") && !off.contains("details other"));
+            assert!(off.contains("answer first") && off.contains("› 1 tool"));
+        }
+    }
+
+    #[test]
+    fn the_thinking_line_opens_what_the_model_thinks_right_now() {
+        let p = Paint { on: false };
+        let phase = Some("   ⠋ Thinking · 1s");
+        let mut t = Timeline::default();
+        t.set_thoughts(true);
+        t.message("question");
+        t.record(step(0, None));
+        t.finish_live();
+        t.record(Event {
+            seq: 5,
+            ts: 5,
+            kind: EventKind::TurnStart {
+                turn: 1,
+                effort: "high".into(),
+            },
+        });
+        let draw = |t: &mut Timeline, rows| t.render(&[], 60, rows, &p, phase, false);
+        draw(&mut t, 20);
+        let on_phase = |t: &Timeline| {
+            t.targets
+                .iter()
+                .find(|x| x.action == Action::Thoughts)
+                .copied()
+        };
+        assert!(on_phase(&t).is_none(), "nothing to open yet");
+        t.think("first idea");
+        let closed = draw(&mut t, 20);
+        assert!(!closed.contains("first idea") && !closed.contains("Thought"));
+        let at = on_phase(&t).expect("a button");
+        let line = closed.lines().nth(at.row).unwrap();
+        assert!(line.contains("Thinking"), "{line:?}");
+        assert!(t.mouse(hit(MouseEventKind::Down(MouseButton::Left), at.row)));
+        t.think(", second idea");
+        assert!(draw(&mut t, 20).contains("│ first idea, second idea"));
+        // Longer than the screen, the line stays at its top and closes it again.
+        t.think(&"\nmore".repeat(30));
+        let long = draw(&mut t, 8);
+        assert!(long.lines().next().unwrap().contains("Thinking"));
+        assert_eq!(on_phase(&t).unwrap().row, 0);
+        // Once it is over, it has a line of its own, open as it was.
+        t.record(reply("live").remove(0));
+        let over = draw(&mut t, 20);
+        assert!(over.contains("⌄ Thought for 3 seconds") && over.contains("│ details live"));
+        assert!(!over.contains("first idea"));
     }
 
     #[test]
@@ -957,13 +1081,13 @@ mod tests {
         let history = t.finish_live().to_vec();
         // The list stays as the reader left it: open, with one row opened.
         let finished = seen(&mut t, 82, 50);
-        assert_eq!(finished.matches("▼ 2 tools").count(), 1, "{finished}");
+        assert_eq!(finished.matches("⌄ 2 tools").count(), 1, "{finished}");
         assert!(finished.contains("answer done") && finished.contains("result-0"));
         assert!(finished.contains("unexpected") && finished.contains("got        result-1"));
         assert!(!finished.contains("· live"));
         t.toggle_focused();
         let collapsed = seen(&mut t, 82, 50);
-        assert!(collapsed.contains("answer done") && collapsed.contains("▶ 2 tools"));
+        assert!(collapsed.contains("answer done") && collapsed.contains("› 2 tools"));
         assert!(!collapsed.contains("result-0") && !collapsed.contains("surprise"));
         t.toggle_focused();
         let _ = view(&mut t, 82, 50);
@@ -999,7 +1123,7 @@ mod tests {
             mixed.insert(2, step(0, Some(sage_core::tools::StepStatus::Ok)));
             t.reply(mixed);
             let closed = seen(&mut t, 48, 24);
-            assert!(closed.contains("▶ 1 tool") && !closed.contains("cmd-0"));
+            assert!(closed.contains("› 1 tool") && !closed.contains("cmd-0"));
             assert_eq!(t.targets[0].action, Action::Tools);
             t.toggle_focused();
             let opened = seen(&mut t, 48, 24);
@@ -1028,7 +1152,7 @@ mod tests {
         t.record(step(2, None));
         t.finish_live();
         let done = seen(&mut t, 72, 32);
-        assert!(done.contains("▶ 2 tools · 1 denied") && !done.contains("cmd-"));
+        assert!(done.contains("› 2 tools · 1 denied") && !done.contains("cmd-"));
         t.toggle_focused();
         let open = seen(&mut t, 72, 32);
         assert!(open.contains("result-0") && !open.contains("running"));
@@ -1075,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn hovering_and_clicking_one_disclosure_never_routes_to_another() {
+    fn pointing_shows_nothing_and_a_click_never_routes_to_another() {
         let mut t = Timeline::default();
         for name in ["apple", "pear"] {
             t.message(name);
@@ -1084,19 +1208,21 @@ mod tests {
         let closed = view(&mut t, 90, 35);
         assert_eq!(t.targets.len(), 2);
         let y = t.targets[0].row;
-        let band = format!("\x1b[{}m", theme::HOVER_BACK.bg());
-        assert!(!closed.contains(&band));
-        assert!(t.mouse(hit(MouseEventKind::Moved, y)));
-        let hot = view(&mut t, 90, 35);
-        for (i, (hot, closed)) in hot.lines().zip(closed.lines()).enumerate() {
-            assert_eq!(hot.contains(&band), i == y);
-            assert_eq!(markdown::clean(hot), markdown::clean(closed));
+        // The pointer alone changes nothing, and nothing is painted again for it.
+        for at in [y, y + 1] {
+            assert!(!t.mouse(hit(MouseEventKind::Moved, at)));
+            assert_eq!(view(&mut t, 90, 35), closed);
         }
-        assert!(!t.mouse(hit(MouseEventKind::Moved, y)));
-        assert!(t.mouse(hit(MouseEventKind::Moved, y + 1)));
-        assert_eq!(view(&mut t, 90, 35), closed);
         t.mouse(hit(MouseEventKind::Down(MouseButton::Right), y));
-        assert_eq!(view(&mut t, 90, 35), hot);
+        assert_eq!(view(&mut t, 90, 35), closed);
+        // Shift+F2 marks where it went by the colour of the text.
+        t.next_control();
+        let marked = view(&mut t, 90, 35);
+        for (i, (now, before)) in marked.lines().zip(closed.lines()).enumerate() {
+            assert_eq!(now != before, i == y, "{now:?}");
+            assert_eq!(markdown::clean(now), markdown::clean(before));
+        }
+        t.follow();
         let left = MouseEventKind::Down(MouseButton::Left);
         let second_list = |t: &Timeline| {
             t.targets

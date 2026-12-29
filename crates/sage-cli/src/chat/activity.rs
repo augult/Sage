@@ -528,6 +528,7 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
+    Thoughts,
     Tools,
     Tool(usize),
     Output(usize),
@@ -566,6 +567,11 @@ struct Tool {
 
 pub(super) struct Reply {
     events: Vec<Event>,
+    /// Whether the model's thoughts have a heading here, and whether it is open.
+    thoughts: bool,
+    thoughts_open: bool,
+    /// What the model is thinking now. It has an event only when the turn is over.
+    thinking: String,
     tools_open: bool,
     tools: Vec<Tool>,
     live: bool,
@@ -575,6 +581,9 @@ impl Reply {
     pub fn live(mode: ToolView) -> Self {
         Self {
             events: vec![],
+            thoughts: false,
+            thoughts_open: false,
+            thinking: String::new(),
             tools_open: mode == ToolView::Full,
             tools: vec![],
             live: true,
@@ -589,6 +598,28 @@ impl Reply {
         }
         reply.complete();
         reply
+    }
+
+    pub fn with_thoughts(mut self, shown: bool) -> Self {
+        self.show_thoughts(shown);
+        self
+    }
+
+    pub fn show_thoughts(&mut self, shown: bool) {
+        self.thoughts = shown;
+        self.thoughts_open &= shown;
+    }
+
+    /// More of what the model is thinking now, and whether that shows.
+    pub fn think(&mut self, text: &str) -> bool {
+        self.thinking.push_str(text);
+        self.thoughts_open
+    }
+
+    /// Whether the line that says the model is thinking opens what it thinks:
+    /// until its first thought is over, that has no heading of its own.
+    pub fn opens_from_phase(&self) -> bool {
+        self.thoughts && !self.thinking.trim().is_empty() && thoughts(&self.events).next().is_none()
     }
 
     pub fn events(&self) -> &[Event] {
@@ -639,9 +670,22 @@ impl Reply {
             EventKind::Approval { .. } | EventKind::ApprovalResolved { .. } => {
                 return !self.tools.is_empty();
             }
+            // A turn or an attempt begins again from nothing.
+            EventKind::TurnStart { .. } | EventKind::Retry { .. } => {
+                let shown = self.thoughts_open && !self.thinking.is_empty();
+                self.thinking.clear();
+                return shown;
+            }
             // What the model says after a surprise is shown under it.
-            EventKind::Model { content, calls, .. } => {
-                return !self.tools.is_empty() && !calls.is_empty() && !content.trim().is_empty();
+            EventKind::Model {
+                content,
+                calls,
+                reasoning,
+                ..
+            } => {
+                self.thinking.clear();
+                return self.thoughts && !reasoning.trim().is_empty()
+                    || !self.tools.is_empty() && !calls.is_empty() && !content.trim().is_empty();
             }
             _ => return false,
         }
@@ -655,6 +699,7 @@ impl Reply {
 
     pub fn complete(&mut self) {
         self.live = false;
+        self.thinking.clear();
         self.tools.retain(|t| {
             matches!(
                 self.events[t.index].kind,
@@ -672,15 +717,24 @@ impl Reply {
     }
 
     pub fn has_heading(&self, action: Action) -> bool {
-        action == Action::Tools && !self.tools.is_empty()
+        match action {
+            Action::Tools => !self.tools.is_empty(),
+            Action::Thoughts => {
+                self.thoughts && thoughts(&self.events).next().is_some() || self.opens_from_phase()
+            }
+            _ => false,
+        }
     }
 
     pub fn default_heading(&self) -> Option<Action> {
-        self.has_heading(Action::Tools).then_some(Action::Tools)
+        [Action::Tools, Action::Thoughts]
+            .into_iter()
+            .find(|&action| self.has_heading(action))
     }
 
     pub fn activate(&mut self, action: Action) {
         match action {
+            Action::Thoughts => self.thoughts_open = self.thoughts && !self.thoughts_open,
             Action::Tools if !self.tools.is_empty() => self.tools_open = !self.tools_open,
             Action::Output(index) if self.tools_open => {
                 if let Some(tool) = self.tools.get_mut(index).filter(|t| t.expanded) {
@@ -727,12 +781,49 @@ impl Reply {
         let indent = theme::indent(columns);
         let grid = theme::grid(columns);
         let mut rows = vec![];
+        // Below a row, a rail in the margin ties its details to it.
+        let room = grid.saturating_sub(2).max(1);
+        let rail = |tone: Tone, line: &str| {
+            let bar = theme::tint(paint, tone, "│");
+            if line.is_empty() || grid < 4 {
+                format!("{indent}{bar}")
+            } else {
+                format!("{indent}{bar} {line}")
+            }
+        };
+        let heading = |open: bool, name: &str| {
+            let arrow = if open { "⌄" } else { "›" };
+            theme::fit(&format!("{arrow} {name}"), grid)
+        };
+        let thoughts: Vec<&str> = if self.thoughts {
+            thoughts(&self.events).collect()
+        } else {
+            Vec::new()
+        };
+        if !thoughts.is_empty() {
+            buttons.push((rows.len(), Action::Thoughts));
+            let title = heading(self.thoughts_open, &thought_for(&self.events));
+            let title = theme::tint(paint, theme::MUTED, &title);
+            rows.push(format!("{indent}{title}"));
+        }
+        if self.thoughts_open {
+            let now = Some(self.thinking.trim()).filter(|text| !text.is_empty());
+            for (i, thought) in thoughts.into_iter().chain(now).enumerate() {
+                if i > 0 {
+                    rows.push(rail(theme::LINE, ""));
+                }
+                rows.extend(
+                    markdown::literal(thought, room)
+                        .iter()
+                        .map(|line| rail(theme::LINE, &theme::tint(paint, theme::MUTED, line))),
+                );
+            }
+        }
+        if self.tools.is_empty() && !rows.is_empty() {
+            rows.push(String::new());
+        }
         if !self.tools.is_empty() {
-            let arrow = if self.tools_open { "▼" } else { "▶" };
-            let title = theme::fit(
-                &format!("{arrow} {}", count(self.tools.len(), "tool")),
-                grid,
-            );
+            let title = heading(self.tools_open, &count(self.tools.len(), "tool"));
             let mut used = title.width();
             let mut title = theme::tint(paint, theme::MUTED, &title);
             for (n, what, tone) in self.setbacks() {
@@ -746,16 +837,6 @@ impl Reply {
             buttons.push((rows.len(), Action::Tools));
             rows.push(format!("{indent}{title}"));
             if self.tools_open {
-                // Below a row, a rail in the margin ties its details to it.
-                let room = grid.saturating_sub(2).max(1);
-                let rail = |tone: Tone, line: &str| {
-                    let bar = theme::tint(paint, tone, "│");
-                    if line.is_empty() || grid < 4 {
-                        format!("{indent}{bar}")
-                    } else {
-                        format!("{indent}{bar} {line}")
-                    }
-                };
                 for (i, tool) in self.tools.iter().enumerate() {
                     buttons.push((rows.len(), Action::Tool(i)));
                     let step = describe(&self.events, tool.index);
@@ -802,6 +883,9 @@ impl Reply {
     }
 }
 
+/// The farthest column the notes of the tool list line up at.
+const NOTE_EDGE: usize = 100;
+
 /// What one row of the tool list says.
 struct Step {
     mark: &'static str,
@@ -816,19 +900,19 @@ struct Step {
 
 impl Step {
     fn row(&self, grid: usize, p: &Paint) -> String {
-        // Mark, a space and a verb column of eight cells.
-        const LEFT: usize = 10;
+        // The mark and the verb, each with a space after it.
+        let left = 3 + self.verb.width();
         let mark = theme::tint(p, self.tone, self.mark);
-        if grid <= LEFT + 2 {
+        if grid <= left + 2 {
             let text = format!("{} {}", self.verb, self.target);
             return format!("{mark} {}", theme::fit(&text, grid.saturating_sub(2)));
         }
         let note_width = self.note.width();
         // On a narrow screen the target matters more than the note beside it.
-        let noted = note_width > 0 && grid >= LEFT + note_width + 10;
-        let room = grid - LEFT - if noted { note_width + 2 } else { 0 };
+        let noted = note_width > 0 && grid >= left + note_width + 10;
+        let room = grid - left - if noted { note_width + 2 } else { 0 };
         let target = theme::fit(&self.target, room);
-        let verb = format!("{:<8}", self.verb);
+        let verb = format!("{} ", self.verb);
         let (verb, shown) = if self.loud {
             (theme::tint(p, self.tone, &verb), p.wrap("1", &target))
         } else {
@@ -839,7 +923,14 @@ impl Step {
         };
         let mut row = format!("{mark} {verb}{shown}");
         if noted {
-            row.push_str(&" ".repeat(grid - LEFT - target.width() - note_width));
+            // In a wide window the note keeps near its row, unless the row is long.
+            let taken = left + target.width() + note_width;
+            let edge = if taken + 2 <= NOTE_EDGE {
+                grid.min(NOTE_EDGE)
+            } else {
+                grid
+            };
+            row.push_str(&" ".repeat(edge - taken));
             row.push_str(&if self.loud {
                 theme::strong(p, self.note_tone, &self.note)
             } else {
@@ -1457,7 +1548,7 @@ fn surprise_rows(
         } if *explicit => Some(expected_text(expect)),
         _ => None,
     });
-    let mut rows = vec![String::new()];
+    let mut rows = Vec::new();
     let labels = 11.min(width / 2);
     let room = width.saturating_sub(labels).max(1);
     let mut field = |name: &str, value: &str, got: bool| {
@@ -1565,7 +1656,7 @@ fn details_rows(
     width: usize,
     p: &Paint,
 ) -> (Vec<String>, Option<usize>) {
-    let mut rows = vec![String::new()];
+    let mut rows = Vec::new();
     let push = |rows: &mut Vec<String>, text: &str, tone: Tone| {
         rows.extend(
             markdown::literal(text, width)
@@ -1784,19 +1875,31 @@ fn word(status: StepStatus) -> &'static str {
     }
 }
 
-pub(super) fn thinking_rows(events: &[Event], width: usize) -> Vec<String> {
-    let mut rows = vec![];
-    for e in events {
-        if let EventKind::Model { reasoning, .. } = &e.kind
-            && !reasoning.trim().is_empty()
-        {
-            if !rows.is_empty() {
-                rows.push(String::new());
-            }
-            rows.extend(markdown::literal(reasoning.trim(), width));
+/// What the model thought before each of its answers, where it says so.
+fn thoughts(events: &[Event]) -> impl Iterator<Item = &str> {
+    events.iter().filter_map(|e| match &e.kind {
+        EventKind::Model { reasoning, .. } => {
+            Some(reasoning.trim()).filter(|text| !text.is_empty())
         }
+        _ => None,
+    })
+}
+
+/// How long all of a reply's thoughts took. Older sessions have no time for them.
+fn thought_for(events: &[Event]) -> String {
+    let ms: u64 = events
+        .iter()
+        .map(|e| match &e.kind {
+            EventKind::Model { thought_ms, .. } => *thought_ms,
+            _ => 0,
+        })
+        .sum();
+    match (ms + 500) / 1000 {
+        _ if ms == 0 => "Thought".into(),
+        0 | 1 => "Thought for 1 second".into(),
+        seconds @ 2..60 => format!("Thought for {seconds} seconds"),
+        _ => format!("Thought for {}", fmt_duration(ms)),
     }
-    rows
 }
 
 fn step_start(events: &[Event], i: usize) -> Option<usize> {
@@ -2312,7 +2415,7 @@ mod tests {
         let p = Paint { on: false };
         let mut reply = Reply::new(events, ToolView::Compact);
         let text = reply.rows(88, &p, &mut vec![]).join("\n");
-        assert!(text.contains("▶ 2 tools · 1 failed"), "{text}");
+        assert!(text.contains("› 2 tools · 1 failed"), "{text}");
         assert!(text.contains("! check failed: sh check.sh"), "{text}");
         assert!(
             !text.contains("not checked") && !text.contains("watch"),
@@ -2513,6 +2616,7 @@ mod tests {
                 finish: String::new(),
                 ms: 900,
                 repairs: 0,
+                thought_ms: 0,
             },
         };
         vec![
@@ -2546,17 +2650,17 @@ mod tests {
         let p = Paint { on: true };
         let mut reply = Reply::new(story(), ToolView::Compact);
         let closed = markdown::clean(&reply.rows(88, &p, &mut vec![]).join("\n"));
-        assert!(closed.contains("▶ 4 tools"), "{closed}");
+        assert!(closed.contains("› 4 tools"), "{closed}");
         assert!(closed.contains("✓ checked · "), "{closed}");
         assert!(!closed.contains("failed"), "it was put right: {closed}");
         reply.activate(Action::Tools);
         let rows = reply.rows(88, &p, &mut vec![]);
         let open = markdown::clean(&rows.join("\n"));
         for part in [
-            "▼ 4 tools",
-            "● edited  report.sh:3",
+            "⌄ 4 tools",
+            "● edited report.sh:3",
             "+1 −1",
-            "◆ ran     sh check.sh",
+            "◆ ran sh check.sh",
             "failed",
             "│ expected   exit 0, PASS",
             "│ got        exit 1, FAIL: expected 60, got 29",
@@ -2564,11 +2668,14 @@ mod tests {
             "│ 2  # Prints the total.",
             "│ 3  awk '{ total += $2 + $3 } END { print total }' prices.csv",
             "│ I added the quantity where I should have multiplied by it.",
-            "● ran     sh check.sh",
+            "● ran sh check.sh",
             "passed",
         ] {
             assert!(open.contains(part), "{part:?} is missing from\n{open}");
         }
+        let wide = markdown::clean(&reply.rows(240, &p, &mut vec![]).join("\n"));
+        let note = wide.lines().find(|row| row.contains("+1 −1")).unwrap();
+        assert_eq!(note.width(), theme::margin(240) + NOTE_EDGE, "{note:?}");
         let marked = format!(
             "\x1b[1;{};{}m$2 + $3\x1b[0m",
             theme::MARK.fg(),
@@ -2605,6 +2712,13 @@ mod tests {
         let mut buttons = vec![];
         let short = reply.rows(88, &p, &mut buttons);
         assert!(short.join("\n").contains("show 4 more lines"));
+        // No gap between a command and its output, nor after its verb.
+        let at = short
+            .iter()
+            .position(|row| row.contains("notes.txt"))
+            .unwrap();
+        assert!(short[at].contains("● read notes.txt"), "{short:?}");
+        assert!(short[at + 1].contains("│ line 1"), "{short:?}");
         assert!(!short.join("\n").contains("line 6"));
         let at = buttons
             .iter()
@@ -2653,7 +2767,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            assert!(render(&r).contains("▶ 3 tools · 1 denied") && !render(&r).contains("ran "));
+            assert!(render(&r).contains("› 3 tools · 1 denied") && !render(&r).contains("ran "));
             r.activate(Action::Tools);
             let list = render(&r);
             assert_eq!(list.matches("ran ").count(), 2);

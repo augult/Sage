@@ -209,6 +209,9 @@ pub enum EventKind {
         finish: String,
         ms: u64,
         repairs: u32,
+        /// How long it thought, of `ms`: from the request to the last of its reasoning.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        thought_ms: u64,
     },
     Cache {
         turn: u32,
@@ -311,6 +314,10 @@ pub enum EventKind {
     Error {
         message: String,
     },
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl EventKind {

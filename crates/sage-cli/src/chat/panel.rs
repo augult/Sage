@@ -551,6 +551,7 @@ mod tests {
             finish: String::new(),
             ms: 1,
             repairs: 0,
+            thought_ms: 0,
         });
         assert!(panel.hear(&reply));
         let s = &panel.stats;
