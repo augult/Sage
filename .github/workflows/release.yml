@@ -2,6 +2,11 @@ name: Release desktop
 
 on:
   workflow_dispatch:
+    inputs:
+      without_macos:
+        description: Release without the macOS command line, for when GitHub has no macOS machine free
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -96,13 +101,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        platform: ${{ fromJSON(inputs.without_macos && '["x86_64-linux","x86_64-windows"]' || '["x86_64-linux","aarch64-macos","x86_64-windows"]') }}
         include:
-          - os: ubuntu-22.04
-            platform: x86_64-linux
-          - os: macos-latest
-            platform: aarch64-macos
-          - os: windows-latest
-            platform: x86_64-windows
+          - platform: x86_64-linux
+            os: ubuntu-22.04
+          - platform: x86_64-windows
+            os: windows-latest
+          # Added to the platform above, never a job of its own.
+          - platform: ${{ inputs.without_macos && 'x86_64-linux' || 'aarch64-macos' }}
+            os: ${{ inputs.without_macos && 'ubuntu-22.04' || 'macos-latest' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -203,6 +210,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.build.outputs.tag }}
       VERSION: ${{ needs.build.outputs.version }}
+      WITHOUT_MACOS: ${{ inputs.without_macos }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -241,6 +249,13 @@ jobs:
 
           Built from commit @SHA@. The tests passed on Linux, macOS and Windows before packaging, and the Linux and macOS command lines each solved seven benchmark tasks offline with a scripted stand-in for the model. Nothing is code-signed, so Windows and macOS may warn about an unknown publisher.
           NOTES
+          if [ "$WITHOUT_MACOS" = true ]; then
+            sed -i -e 's/, \*\*sage-@VERSION@-aarch64-macos.tar.gz\*\*, / and /' \
+              -e 's/ On macOS, run `xattr .*` once\./ There is no macOS build of this version./' \
+              -e 's/on Linux, macOS and Windows before/on Linux and Windows before/' \
+              -e 's/the Linux and macOS command lines each solved/the Linux command line solved/' \
+              -e 's/so Windows and macOS may warn/so Windows may warn/' release/RELEASE-NOTES.md
+          fi
           sed -i -e 's/^          //' -e "s/@VERSION@/$VERSION/g" -e "s/@SHA@/$GITHUB_SHA/g" release/RELEASE-NOTES.md
 
       - name: Verify assets and publish release
@@ -250,8 +265,10 @@ jobs:
           cd release
           sha256sum --check SHA256SUMS-windows.txt
           assets=("Sage_${VERSION}_x64-setup.exe" "Sage_${VERSION}_x64.exe"
-                  "sage-${VERSION}-x86_64-linux.tar.gz" "sage-${VERSION}-aarch64-macos.tar.gz"
-                  "sage-${VERSION}-x86_64-windows.zip")
+                  "sage-${VERSION}-x86_64-linux.tar.gz" "sage-${VERSION}-x86_64-windows.zip")
+          if [ "$WITHOUT_MACOS" != true ]; then
+            assets+=("sage-${VERSION}-aarch64-macos.tar.gz")
+          fi
           ls -l "${assets[@]}"
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           # Refuse existing tags, including tags without a release, so --target
