@@ -225,18 +225,16 @@ jobs:
           cat > release/RELEASE-NOTES.md <<'NOTES'
           # Sage @VERSION@
 
-          A new look for the terminal chat, and errors that tell you what to do.
+          A stats panel for the terminal chat, the model's thinking on every reply, and exact provider errors.
 
           ## Changes
-          - **New look:** one quiet column, with every tool of an answer in one list that folds and a line that says whether the work was checked. Commands and their output sit in rounded boxes.
-          - **Lists to pick from:** `/`, `@`, `/sessions`, `/provider`, `/model` and `/connect` share one kind of list. Type to search the last four. `@` also finds files in folders further down and says when a file was not found.
-          - **Approvals** show what would run before you decide, and what you deny stays in the tool list.
-          - **Provider errors** say what happened and what to do next, retries give their reason, and an address that redirects is named instead of ending in a bare HTTP 405.
-          - **Failed checks** are named under the reply and on the folded tool list. An opened result shows the line that explains the error.
-          - **While Sage works** you see which step is running and the messages you have queued.
-          - **Reading and typing:** tables have real columns, code has its own background and light colouring, and long messages wrap at words in their own column.
-          - **Setup:** API keys are asked for in a box, and a message sent before there is a provider comes back once you connect one. `/connect <url> <model>` can change an address you added before.
-          - Thinking no longer appears in replies; `/thinking` shows it.
+          - **Stats panel:** `/stats` or Ctrl+B shows tokens, cost, time and checks beside the conversation, and updates while Sage works. It needs a window at least 102 columns wide. `/stats` used to be another name for `/cost`, which stays.
+          - **Thinking:** `/thinking` shows the model's thinking on every reply: "Thinking" while it thinks, then "Thought for 5 seconds". Click either to read it. Some providers do not share the thinking. `/thinking [number]` is gone.
+          - **Provider errors** are told apart by what each provider documents: a busy model, a rate limit, a daily limit, no credit, a spending limit, a bad key and more. A busy model says so, and suggests another one.
+          - **Retries:** Sage gives up after 4 instead of 8, and at once where trying again cannot help. With auto-retry on, it still waits a limit out.
+          - **Full width:** the conversation uses the whole window, and the folder is at the bottom left.
+          - **Tool list:** a chevron opens it, the gaps around commands are gone, and rows no longer light up under the pointer.
+          - **Logfare** has shut down and is no longer a provider. If it was your default, Sage uses another provider you have a key for.
 
           ## Command line
           - **sage-@VERSION@-x86_64-linux.tar.gz**, **sage-@VERSION@-aarch64-macos.tar.gz**, **sage-@VERSION@-x86_64-windows.zip**: unpack and put `sage` on your PATH. On macOS, run `xattr -d com.apple.quarantine sage` once.
