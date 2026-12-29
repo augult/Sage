@@ -106,6 +106,12 @@ def main():
                     w.key('F2');w.has('sample.txt');w.key('F2')
                     w.wait(lambda g:not any('sample.txt' in r for r in g),'folded tool list')
                     w.key('Clear');w.cmd('/sessions');w.has('\u2500 sessions');w.has('open now');w.key('Esc');w.has('FIXTURE-ANSWER')
+                    # The shortcut and the command are one switch. A narrow window says why nothing opens.
+                    w.send('\x02')
+                    if cols==104:
+                        w.has('Economy');w.has('Prompt tokens');w.has('FIXTURE-ANSWER')
+                    else:w.has('The stats panel needs')
+                    w.cmd('/stats');w.wait(lambda g:not any('Economy' in r or 'The stats panel needs' in r for r in g),'stats panel closed')
                     if cols==104:
                         out=box/'approved.txt'
                         for action,key in [('deny','\x1b[17~'),('allow','\x1b[15~')]:

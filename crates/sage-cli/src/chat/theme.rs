@@ -113,7 +113,7 @@ pub(super) fn grid(columns: usize) -> usize {
     } else {
         columns.saturating_sub(2 * margin)
     };
-    width.clamp(2, 116)
+    width.max(2)
 }
 
 /// `text` cut to `width` cells, with an ellipsis where something is missing.

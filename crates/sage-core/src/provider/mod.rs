@@ -1,8 +1,10 @@
 //! Model providers. Everything the agent loop needs from an LLM goes through `Provider::chat`.
 
+pub mod fault;
 pub mod mock;
 pub mod openai;
 
+use fault::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -186,6 +188,7 @@ pub enum ProviderError {
     Cancelled,
     Http {
         status: u16,
+        fault: Fault,
         message: String,
         retry_after_secs: Option<u64>,
     },
@@ -209,8 +212,8 @@ impl ProviderError {
                 message,
                 ..
             } if message.starts_with("Failed to parse tool call arguments as JSON:") => false,
-            ProviderError::Http { status, .. } => {
-                matches!(status, 408 | 409 | 425 | 429 | 500..=599)
+            ProviderError::Http { status, fault, .. } => {
+                fault.passes() || matches!(status, 409 | 425)
             }
             ProviderError::Network(_) | ProviderError::Protocol(_) => true,
             ProviderError::Limit(_)
@@ -219,6 +222,19 @@ impl ProviderError {
             | ProviderError::Overthinking(_) => false,
         }
     }
+
+    /// Whether it passes for one who waits long enough: a limit for the day does, but only a run
+    /// told to keep trying has the time.
+    pub fn outlasted(&self) -> bool {
+        let daily = matches!(
+            self,
+            ProviderError::Http {
+                fault: Fault::DailyLimit,
+                ..
+            }
+        );
+        daily || self.retryable()
+    }
 }
 
 impl fmt::Display for ProviderError {
@@ -226,8 +242,21 @@ impl fmt::Display for ProviderError {
         match self {
             ProviderError::Cancelled => write!(f, "cancelled"),
             ProviderError::Http {
-                status, message, ..
+                status,
+                fault: Fault::Other,
+                message,
+                ..
             } => write!(f, "provider returned HTTP {status}: {message}"),
+            ProviderError::Http {
+                status,
+                fault,
+                message,
+                ..
+            } => write!(
+                f,
+                "provider returned HTTP {status} ({}): {message}",
+                fault.label()
+            ),
             ProviderError::Network(m) => write!(f, "network error: {m}"),
             ProviderError::Limit(m) => write!(f, "{m}"),
             ProviderError::Protocol(m) => write!(f, "unexpected provider response: {m}"),

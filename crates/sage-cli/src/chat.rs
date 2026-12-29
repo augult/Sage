@@ -13,6 +13,7 @@ mod hint_keys;
 mod listing;
 mod markdown;
 mod palette;
+mod panel;
 mod picker;
 mod private_history;
 mod run_editor;
@@ -161,6 +162,11 @@ const COMMANDS: &[Command] = &[
         about: "show model, folder and session",
     },
     Command {
+        name: "stats",
+        args: "",
+        about: "show or hide the stats panel",
+    },
+    Command {
         name: "cost",
         args: "",
         about: "show tokens, cost and time",
@@ -221,6 +227,9 @@ struct View {
     queue_paused: bool,
     /// Ctrl+C was pressed at an empty prompt.
     quitting: bool,
+    /// The panel was asked for in a window too narrow for it.
+    narrow: bool,
+    panel: panel::Panel,
     footer: Vec<String>,
     /// On the start screen: the session this folder was left with.
     last: Option<String>,
@@ -735,7 +744,7 @@ impl Completer for Complete {
 fn sent_rows(text: &str, columns: usize, paint: &Paint) -> Vec<String> {
     let indent = theme::indent(columns);
     let bar = theme::tint(paint, theme::SAGE, "▎");
-    markdown::literal(text, theme::grid(columns).saturating_sub(2).clamp(1, 84))
+    markdown::literal(text, theme::grid(columns).saturating_sub(2).max(1))
         .iter()
         .map(|row| format!("{indent}{bar} {}", paint.bold(row)))
         .collect()
@@ -798,13 +807,31 @@ struct ActivityData {
 struct Line(Shared, bool);
 
 impl Line {
-    fn render_at(&self, (w, h): (u16, u16)) -> String {
+    fn render_at(&self, size: (u16, u16)) -> String {
+        let (block, side) = self.parts(size);
+        let Some(side) = side else {
+            return block;
+        };
+        let mut rows: Vec<String> = block.lines().map(str::to_owned).collect();
+        side.beside(&mut rows);
+        rows.iter().flat_map(|row| [row, "\r\n"]).collect()
+    }
+
+    /// The conversation, and the panel that stands beside it.
+    fn parts(&self, (w, h): (u16, u16)) -> (String, Option<panel::Side>) {
         let mut view = self.0.lock().unwrap();
         let (columns, rows) = (usize::from(w).max(1), usize::from(h));
         let paint = Paint { on: self.1 };
+        // The panel takes its columns from the conversation. The input and
+        // the status line go on under both.
+        let main = panel::cells(columns, rows)
+            .filter(|_| view.panel.on)
+            .map(|cells| columns - cells);
+        let screen = columns;
+        let columns = main.unwrap_or(screen);
         // Keep the entire input and status line inside the viewport. The
         // highlighter sees the actual draft first.
-        let (_, input) = wrap_input(&view.draft, columns);
+        let (_, input) = wrap_input(&view.draft, screen);
         // The most a list of completions takes, with the status line over it.
         let listing = view.draft.starts_with('/') || view.draft.contains('@');
         let most = palette::most_rows(rows);
@@ -838,6 +865,8 @@ impl Line {
             .as_mut()
             .map(|run| run.draw(columns, room, &paint))
             .unwrap_or_default();
+        // What the run says belongs to the conversation, the queue to the input.
+        let said = run.below.len();
         if !queue.is_empty() {
             if !run.below.is_empty() && spacer {
                 run.below.push(String::new());
@@ -860,6 +889,14 @@ impl Line {
             run.phase.as_deref(),
             spacer && run.below.is_empty(),
         );
+        if main.is_some() {
+            // The panel is as high as the screen, so the input stays at the bottom.
+            let blank = room
+                .saturating_sub(run.below.len())
+                .saturating_sub(block.matches('\n').count());
+            let blank = vec![String::new(); blank];
+            run.below.splice(said..said, blank);
+        }
         for line in run.below {
             block.push_str(&line);
             block.push_str("\r\n");
@@ -869,10 +906,15 @@ impl Line {
         if spacer {
             block.push_str("\r\n");
         }
+        let live = view.running.as_ref().map(Running::live);
+        let height = end + usize::from(spacer);
+        let side = view.panel.draw(main, height, screen, live, &paint);
         let used = end + usize::from(spacer) + input;
-        view.place
-            .put((listing && covers && used + most >= rows).then_some(end));
-        block
+        view.place.put(
+            (listing && covers && used + most >= rows).then_some(end),
+            main,
+        );
+        (block, side)
     }
 }
 impl Prompt for Line {
@@ -1036,9 +1078,18 @@ impl StatusLine for Footer {
         if distance > 0 {
             return with_key(&format!("↓ {distance} more lines"), ("Ctrl+End", "latest"));
         }
+        if view.narrow && columns < panel::MIN_COLUMNS {
+            let text = format!(
+                "The stats panel needs a window {} columns wide. This one has {columns}.",
+                panel::MIN_COLUMNS
+            );
+            let text = theme::fit(&text, available);
+            return format!("\n{indent}{}", theme::tint(&p, theme::MUTED, &text));
+        }
+        let folder = tilde(&view.cwd);
         let row = if view.no_provider() {
             let left = theme::tint(&p, theme::AMBER, "no provider yet");
-            split_row(&left, &view.footer[1..], available, &p)
+            split_row(&folder, &left, &view.footer[1..], available, &p)
         } else if let Some(last) = view.last.as_ref().filter(|_| view.timeline.is_empty()) {
             // The header above names the model already.
             let title = theme::fit(last, 40);
@@ -1048,22 +1099,34 @@ impl StatusLine for Footer {
                 theme::tint(&p, theme::MUTED, &title),
                 theme::tint(&p, theme::SAGE, "/resume")
             );
-            split_row(&left, &view.footer[1..], available, &p)
+            split_row(&folder, &left, &view.footer[1..], available, &p)
         } else {
-            status_row(view.timeline.checks(), &view.footer, available, &p)
+            let checks = view.timeline.checks();
+            status_row(&folder, checks, &view.footer, available, &p)
         };
         format!("\n{indent}{row}")
     }
 }
 
-/// `left` at the left edge and `parts` at the right one. What is at the left
-/// goes first where both do not fit.
-fn split_row(left: &str, parts: &[String], width: usize, p: &Paint) -> String {
+/// The folder and what else there is to say at the left edge, and `parts` at
+/// the right one. Where they do not all fit, the folder is cut to its last name
+/// and then goes, and after it the rest of what is at the left.
+fn split_row(folder: &str, left: &str, parts: &[String], width: usize, p: &Paint) -> String {
     let taken = markdown::clean(left).width();
     let (left, taken) = if taken + 24 <= width {
         (left, taken)
     } else {
         ("", 0)
+    };
+    let info = footer_text(parts, usize::MAX).width();
+    let gap = if taken > 0 { 3 } else { 0 };
+    let folder = short_folder(folder, width.saturating_sub(info + 3 + taken + gap));
+    let (left, taken) = if folder.is_empty() {
+        (left.to_owned(), taken)
+    } else {
+        let cells = folder.width() + gap + taken;
+        let folder = theme::tint(p, theme::DIM, &folder);
+        (format!("{folder}{}{left}", " ".repeat(gap)), cells)
     };
     let info = footer_text(parts, width - taken - if taken > 0 { 3 } else { 0 });
     format!(
@@ -1073,9 +1136,28 @@ fn split_row(left: &str, parts: &[String], width: usize, p: &Paint) -> String {
     )
 }
 
-/// The light for the checks at the left edge, and the model, effort and
-/// permissions at the right one.
-fn status_row(checks: Option<bool>, parts: &[String], width: usize, p: &Paint) -> String {
+/// The folder in `room` cells: whole, by its last name, or not at all.
+fn short_folder(folder: &str, room: usize) -> String {
+    let folder = listing::inline(folder);
+    if folder.width() <= room {
+        return folder;
+    }
+    folder
+        .rsplit_once(std::path::MAIN_SEPARATOR)
+        .map(|(_, last)| format!("…{}{last}", std::path::MAIN_SEPARATOR))
+        .filter(|short| short.width() <= room)
+        .unwrap_or_default()
+}
+
+/// The folder and the light for the checks at the left edge, and the model,
+/// effort and permissions at the right one.
+fn status_row(
+    folder: &str,
+    checks: Option<bool>,
+    parts: &[String],
+    width: usize,
+    p: &Paint,
+) -> String {
     let light = checks.map(|passing| {
         let (tone, text) = if passing {
             (theme::SAGE, "check passing")
@@ -1088,7 +1170,7 @@ fn status_row(checks: Option<bool>, parts: &[String], width: usize, p: &Paint) -
             theme::tint(p, theme::MUTED, text)
         )
     });
-    split_row(&light.unwrap_or_default(), parts, width, p)
+    split_row(folder, &light.unwrap_or_default(), parts, width, p)
 }
 
 fn footer_text(parts: &[String], available: usize) -> String {
@@ -1198,7 +1280,7 @@ fn live_input(draft: &str) -> LiveInput {
     }
     match (name, arg.trim().is_empty()) {
         (
-            "help" | "?" | "commands" | "status" | "cost" | "stats" | "usage" | "tools"
+            "help" | "?" | "commands" | "status" | "cost" | "stats" | "panel" | "usage" | "tools"
             | "thinking",
             _,
         )
@@ -1252,6 +1334,16 @@ impl EditMode for Keys {
         }
         if let TermEvent::Mouse(mouse) = event {
             let mut view = self.view.lock().unwrap();
+            if matches!(
+                mouse.kind,
+                term::MouseEventKind::ScrollUp | term::MouseEventKind::ScrollDown
+            ) && mouse.modifiers.is_empty()
+            {
+                let down = mouse.kind == term::MouseEventKind::ScrollDown;
+                if view.panel.wheel(usize::from(mouse.column), down) {
+                    return ReedlineEvent::Repaint;
+                }
+            }
             let pressed = mouse.kind == term::MouseEventKind::Down(term::MouseButton::Left);
             // The list is in front of the conversation it covers.
             if pressed && let Some(on_entry) = view.place.press(mouse.column, mouse.row) {
@@ -1293,7 +1385,9 @@ impl EditMode for Keys {
         if let TermEvent::Key(key) = &event
             && key.kind == KeyEventKind::Press
         {
-            let view = self.view.lock().unwrap();
+            let mut view = self.view.lock().unwrap();
+            // Said once, until the next key.
+            view.narrow = false;
             let running = view.running.is_some();
             if running && key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
                 return live_enter_for(&view.typed, view.place.picked);
@@ -1304,6 +1398,7 @@ impl EditMode for Keys {
                 (KeyCode::F(5), KeyModifiers::NONE, true) => Some("run-allow"),
                 (KeyCode::F(6), KeyModifiers::NONE, true) => Some("run-deny"),
                 (KeyCode::F(7), KeyModifiers::NONE, false) => Some("run-resume-queue"),
+                (KeyCode::Char('b'), KeyModifiers::CONTROL, _) => Some("stats-panel"),
                 (KeyCode::Char('c'), KeyModifiers::CONTROL, true) => Some("run-stop"),
                 (KeyCode::Char('d'), KeyModifiers::CONTROL, true) => Some("run-keep"),
                 _ => None,
@@ -1779,7 +1874,30 @@ impl Chat {
                 .map(|meta| listing::inline(&meta.title))
                 .filter(|title| !title.is_empty())
         });
+        let meta = self.meta();
         let mut view = self.view.lock().unwrap();
+        let mut panel = std::mem::take(&mut view.panel);
+        if panel.session != self.session {
+            panel.open(self.session.clone(), &[]);
+        }
+        let named = |name: &'static str, part: &str| (name, part.to_owned());
+        panel.facts = vec![
+            named("Folder", &tilde(&self.cwd)),
+            named("Model", model.as_deref().unwrap_or("none")),
+            named("Effort", &self.effort_label()),
+            named("Permissions", &self.autonomy),
+        ];
+        panel.status = meta.as_ref().map_or("not started", state_word).to_owned();
+        if let Some(meta) = &meta {
+            panel.title.clone_from(&meta.title);
+            panel.simulated = meta.simulated;
+            if !meta.skills.is_empty() {
+                panel.facts.push(("Skills", meta.skills.join(", ")));
+            }
+            if view.running.is_none() {
+                panel.set_stats(&meta.stats);
+            }
+        }
         let timeline = std::mem::take(&mut view.timeline);
         let running = view.running.take();
         *view = View {
@@ -1787,6 +1905,8 @@ impl Chat {
             queue: self.follow_ups.texts(),
             queue_paused: self.follow_ups.paused,
             quitting: self.quitting,
+            narrow: view.narrow,
+            panel,
             last,
             files: None,
             timeline,
@@ -1839,6 +1959,7 @@ impl Chat {
             ("F3 while working", "stop and send your message"),
             ("F5 / F6", "allow / deny a request"),
             ("F7", "resume the queue"),
+            ("Ctrl+B", "show or hide the stats panel"),
             ("Ctrl+A", "select all you typed"),
             #[cfg(windows)]
             ("Alt+V", "paste"),
@@ -1858,6 +1979,7 @@ impl Chat {
         // A goal is sent as a message of its own, which already shows it.
         if names_a_key(text)
             || live_input(text) == LiveInput::SetPermissions
+            || matches!(text.trim(), "/stats" | "/panel")
             || (text.split_whitespace().next() == Some("/goal") && !asks_about_goal(text))
         {
             return;
@@ -1971,7 +2093,8 @@ impl Chat {
             "cd" => self.cd(arg),
             "diff" => self.diff(),
             "status" => self.status(),
-            "cost" | "stats" | "usage" => self.cost(),
+            "stats" | "panel" => self.toggle_panel(),
+            "cost" | "usage" => self.cost(),
             "copy" => self.copy_question(arg),
             "reply" => match self.activity_reply(arg) {
                 Ok(Some(a)) => self.view.lock().unwrap().timeline.reply(a.events),
@@ -1982,7 +2105,7 @@ impl Chat {
             "thinking" => match self.activity_reply(arg) {
                 Ok(Some(a)) => {
                     let rows =
-                        activity::thinking_rows(&a.events, width().saturating_sub(12).min(88));
+                        activity::thinking_rows(&a.events, self.columns().saturating_sub(12));
                     if rows.is_empty() {
                         self.note("No saved thinking for this reply.");
                     } else {
@@ -2001,7 +2124,7 @@ impl Chat {
                     &a.events,
                     a.reply,
                     a.total,
-                    width().saturating_sub(6),
+                    self.columns().saturating_sub(6),
                     &self.paint,
                     self.verbose,
                 )),
@@ -2203,7 +2326,11 @@ impl Chat {
             Ok(events) => events,
             Err(e) => return self.fail(&e),
         };
-        self.view.lock().unwrap().timeline.clear();
+        {
+            let mut view = self.view.lock().unwrap();
+            view.timeline.clear();
+            view.panel.open(Some(meta.id.clone()), &events);
+        }
         self.session = Some(meta.id.clone());
         self.autonomy = resume_permission(self.start.autonomy.as_deref(), &events).into();
         self.pending = Changes {
@@ -2387,7 +2514,33 @@ impl Chat {
         self.dispatch_next();
     }
 
+    /// Shows or hides the panel, and keeps that for the next chat.
+    fn toggle_panel(&self) {
+        let mut view = self.view.lock().unwrap();
+        view.panel.on = !view.panel.on;
+        let (columns, rows) = terminal_dimensions();
+        let fits = panel::cells(columns.into(), rows.into()).is_some();
+        view.narrow = view.panel.on && !fits;
+        let word = if view.panel.on { "on" } else { "off" };
+        drop(view);
+        let path = self.permission_path.with_file_name("cli-panel.txt");
+        let _ = sage_core::resume::write_atomic(&path, word.as_bytes());
+        self.terminal_ui.changed();
+    }
+
+    /// The columns of the conversation: those the panel leaves.
+    fn columns(&self) -> usize {
+        let (columns, rows) = terminal_dimensions();
+        let cells = panel::cells(columns.into(), rows.into())
+            .filter(|_| self.view.lock().unwrap().panel.on);
+        width() - cells.unwrap_or(0)
+    }
+
     fn run_key(&mut self, command: &str, editor: &mut Reedline) -> bool {
+        if command == "stats-panel" {
+            self.toggle_panel();
+            return true;
+        }
         if command == "run-resume-queue" {
             if self.follow_ups.len() != 0 && self.active.is_none() {
                 self.follow_ups.paused = false;
@@ -3258,6 +3411,9 @@ impl Chat {
             };
             self.start.goal = None;
             self.session = Some(meta.id.clone());
+            // Before the first of its events.
+            let mut view = self.view.lock().unwrap();
+            view.panel.open(self.session.clone(), &[]);
             (meta.id, 0)
         };
         self.start.skills.clear();
@@ -3283,7 +3439,8 @@ fn opens_a_list(text: &str) -> bool {
     let command = words.next();
     !text.contains('\n')
         && match command {
-            Some("/sessions" | "/history") => true,
+            // The panel itself says that it worked.
+            Some("/sessions" | "/history" | "/stats" | "/panel") => true,
             Some(
                 "/provider" | "/providers" | "/model" | "/models" | "/connect" | "/login" | "/key",
             ) => words.next().is_none(),
@@ -3439,6 +3596,9 @@ pub async fn run(h: &Harness, args: &[String]) -> ExitCode {
         .unwrap()
         .timeline
         .set_mode(activity::ToolView::parse(saved.trim()).unwrap_or_default());
+    view.lock().unwrap().panel.on =
+        std::fs::read_to_string(permission_path.with_file_name("cli-panel.txt"))
+            .is_ok_and(|saved| saved.trim() == "on");
     opts.req.autonomy = chat_permission(&permission_path, ask);
     let autonomy = opts.req.autonomy.clone().unwrap_or_else(|| "auto".into());
     let first = std::mem::take(&mut opts.req.task);
@@ -4031,6 +4191,47 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_window_is_used_to_its_edge_and_the_panel_takes_its_part() {
+        let long = "word ".repeat(120);
+        let line = Line(
+            Arc::new(Mutex::new(View {
+                cwd: "/work".into(),
+                footer: vec!["m via p".into(), "effort auto".into()],
+                ..Default::default()
+            })),
+            true,
+        );
+        line.0.lock().unwrap().timeline.message(&long);
+        let draw = |size| {
+            let rows: Vec<String> = line.render_at(size).lines().map(markdown::clean).collect();
+            let text = rows.iter().filter(|r| r.contains("word"));
+            let widest = text
+                .map(|r| r.trim_end().split('│').next().unwrap().trim_end().width())
+                .max()
+                .unwrap();
+            (rows, widest)
+        };
+        for columns in [102, 140, 256] {
+            let (rows, widest) = draw((columns, 40));
+            let edge = usize::from(columns) - theme::margin(columns.into());
+            assert!((edge - 6..=edge).contains(&widest), "{columns}: {widest}");
+            assert!(rows.len() < 20, "short text leaves the input under it");
+
+            line.0.lock().unwrap().panel.on = true;
+            let (rows, widest) = draw((columns, 40));
+            let main = usize::from(columns) - panel::cells(columns.into(), 40).unwrap();
+            assert!(widest < main && widest + 10 > main, "{columns}: {widest}");
+            assert!(rows.iter().any(|r| r.contains("Economy")));
+            assert!(rows.iter().all(|r| r.width() < columns.into()));
+            // Input, a blank row, the status line and the last row stay free.
+            assert_eq!(rows.len(), 40 - 3 - 1, "{columns}");
+            line.0.lock().unwrap().panel.on = false;
+        }
+        line.0.lock().unwrap().panel.on = true;
+        assert!(!draw((101, 40)).0.concat().contains("Economy"));
+    }
+
+    #[test]
     fn the_check_light_sits_left_and_the_model_right() {
         let parts = vec![
             "deepseek-v4.1-flash via custom".to_owned(),
@@ -4038,15 +4239,31 @@ mod tests {
             "permissions auto".to_owned(),
         ];
         let plain = Paint { on: false };
-        let row = status_row(Some(true), &parts, 82, &plain);
-        assert_eq!(row.width(), 82);
-        assert!(row.starts_with("● check passing "), "{row:?}");
-        assert!(row.ends_with(" deepseek-v4.1-flash · effort auto · permissions auto"));
-        assert!(status_row(Some(false), &parts, 82, &plain).starts_with("● check failing "));
-        assert!(!status_row(None, &parts, 82, &plain).contains("check"));
-        for width in 1..90 {
-            let row = status_row(Some(true), &parts, width, &plain);
-            assert!(row.width() <= width, "{width}: {row:?}");
+        let folder = ["~", "code", "a-web-shop"].join(std::path::MAIN_SEPARATOR_STR);
+        let row = |checks, width| status_row(&folder, checks, &parts, width, &plain);
+        let wide = row(Some(true), 120);
+        assert_eq!(wide.width(), 120);
+        assert!(
+            wide.starts_with(&format!("{folder}   ● check passing ")),
+            "{wide:?}"
+        );
+        assert!(wide.ends_with(" deepseek-v4.1-flash · effort auto · permissions auto"));
+        assert!(row(None, 120).starts_with(&format!("{folder}  ")));
+        assert!(!row(None, 120).contains("check"));
+        // The folder makes way first: it is in the header too.
+        let short = format!("…{}a-web-shop   ● check", std::path::MAIN_SEPARATOR);
+        assert!(
+            row(Some(false), 88).starts_with(&short),
+            "{:?}",
+            row(Some(false), 88)
+        );
+        assert!(row(Some(false), 74).starts_with("● check failing "));
+        for width in 1..130 {
+            for checks in [None, Some(true)] {
+                let row = row(checks, width);
+                assert!(row.width() <= width, "{width}: {row:?}");
+                assert!(row.contains("auto") || width < 4, "{width}: {row:?}");
+            }
         }
     }
 

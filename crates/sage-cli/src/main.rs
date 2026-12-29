@@ -30,7 +30,7 @@ USAGE
 
 OPTIONS for run
   -C, --cwd <dir>          workspace (default: current directory)
-  -p, --provider <id>      logfare | deepseek | openrouter | … (`sage providers` lists them all)
+  -p, --provider <id>      openrouter | deepseek | openai | … (`sage providers` lists them all)
   -m, --model <name>       model id as the provider spells it
   -e, --effort <level>     ratchet (the default, and recommended: starts low and rises by itself when
                            the task needs it), low, high or max

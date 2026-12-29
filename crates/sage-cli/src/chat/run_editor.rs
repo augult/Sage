@@ -106,6 +106,22 @@ impl Running {
         self.spinner() != old_frame || (self.approval.is_none() && !same_second)
     }
 
+    /// How it stands, for the panel.
+    pub fn live(&self) -> super::panel::Live {
+        super::panel::Live {
+            status: if self.stopping {
+                "stopping"
+            } else if self.approval.is_some() {
+                "waiting for you"
+            } else if self.retry.is_some() {
+                "retrying"
+            } else {
+                "working"
+            },
+            elapsed_ms: u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
     /// The line that says what Sage is at.
     fn at_work(&self, columns: usize, paint: &Paint) -> String {
         let indent = theme::indent(columns);
@@ -425,6 +441,7 @@ async fn follow(
             }
             if !ev.kind.transient() {
                 let mut view = ui.view.lock().unwrap();
+                changed |= view.panel.hear(&ev);
                 changed |= view.timeline.record(ev);
                 let doing = activity::doing(view.timeline.live_events());
                 if let Some(run) = &mut view.running {
@@ -578,12 +595,12 @@ mod tests {
         run.retry = Some(Retry {
             reason: "cannot reach 127.0.0.1:8799".into(),
             attempt: 3,
-            most: Some(8),
+            most: Some(4),
             at: Instant::now() + Duration::from_millis(3500),
         });
         assert!(
             run.at_work(88, &p)
-                .ends_with("cannot reach 127.0.0.1:8799 · trying again in 4s · 3 of 8")
+                .ends_with("cannot reach 127.0.0.1:8799 · trying again in 4s · 3 of 4")
         );
         for columns in 4..88 {
             assert!(run.at_work(columns, &p).width() < columns);

@@ -643,9 +643,7 @@ pub(super) fn header(
     };
     // Outside the text: the margins, two borders, a cell of padding on each
     // side and the last column of the terminal, which stays free.
-    let most = columns
-        .saturating_sub(2 * theme::margin(columns) + 5)
-        .min(70);
+    let most = columns.saturating_sub(2 * theme::margin(columns) + 5);
     let mut rows = vec![String::new()];
     if most >= 16 {
         let fields = fields

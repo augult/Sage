@@ -22,7 +22,7 @@ To run the built-in tasks yourself (`sage bench --help` lists every option):
 cargo build --release
 target/release/sage bench --check --tasks all      # each task fails as shipped, passes when solved
 scripts/external/install.sh opencode               # only to compare with OpenCode
-target/release/sage bench -p logfare -m deepseek-v4.1-flash-1017 --tasks hard \
+target/release/sage bench -p openrouter -m deepseek/deepseek-v4.1-flash --tasks hard \
   --variants sage,ext:opencode -n 2 --out results.json
 ```
 

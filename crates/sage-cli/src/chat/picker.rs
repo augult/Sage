@@ -136,12 +136,37 @@ impl Frame {
 }
 
 /// The conversation as it stands above the input.
-fn conversation(view: &Shared, size: (u16, u16), color: bool) -> Vec<String> {
-    Line(view.clone(), color)
-        .render_at(size)
-        .lines()
-        .map(str::to_owned)
-        .collect()
+struct Behind {
+    rows: Vec<String>,
+    /// The panel right of it, which a dialog leaves in place.
+    side: Option<super::panel::Side>,
+    size: (u16, u16),
+}
+
+impl Behind {
+    fn new(view: &Shared, size: (u16, u16), color: bool) -> Self {
+        let (block, side) = Line(view.clone(), color).parts(size);
+        Self {
+            rows: block.lines().map(str::to_owned).collect(),
+            side,
+            size,
+        }
+    }
+
+    /// The part of the screen a dialog may use.
+    fn room(&self) -> (u16, u16) {
+        let main = self.side.as_ref().map(|side| side.main as u16);
+        (main.unwrap_or(self.size.0), self.size.1)
+    }
+
+    /// `frame`, drawn in that part, with the panel beside it.
+    fn with_side(&self, mut frame: Frame) -> Frame {
+        frame.size = self.size;
+        if let Some(side) = &self.side {
+            side.beside(&mut frame.rows);
+        }
+        frame
+    }
 }
 
 /// The end of a text that is longer than its field, where the cursor is.
@@ -555,15 +580,16 @@ pub(super) fn pick(list: List<'_>, view: &Shared, color: bool) -> io::Result<Opt
     let p = Paint { on: color };
     let mut picker = Picker::new(list);
     let mut size = super::terminal_dimensions();
-    let mut above = conversation(view, size, color);
+    let mut above = Behind::new(view, size, color);
     let mut shown: Option<Frame> = None;
     let result = 'open: loop {
         let now = super::terminal_dimensions();
         if now != size {
             size = now;
-            above = conversation(view, size, color);
+            above = Behind::new(view, size, color);
         }
-        let (next, drawn) = picker.screen(&above, size, &p);
+        let (next, drawn) = picker.screen(&above.rows, above.room(), &p);
+        let next = above.with_side(next);
         next.paint(shown.as_ref())?;
         shown = Some(next);
         let mut changed = false;
@@ -578,7 +604,8 @@ pub(super) fn pick(list: List<'_>, view: &Shared, color: bool) -> io::Result<Opt
             }
         }
     };
-    Frame::new(size, above, None).paint(shown.as_ref())?;
+    let bare = Frame::new(above.room(), above.rows.clone(), None);
+    above.with_side(bare).paint(shown.as_ref())?;
     Ok(result)
 }
 
@@ -752,15 +779,15 @@ pub(super) fn fill(
         at,
     };
     let mut size = super::terminal_dimensions();
-    let mut above = conversation(view, size, color);
+    let mut above = Behind::new(view, size, color);
     let mut shown: Option<Frame> = None;
     let saved = 'open: loop {
         let now = super::terminal_dimensions();
         if now != size {
             size = now;
-            above = conversation(view, size, color);
+            above = Behind::new(view, size, color);
         }
-        let next = form.screen(&above, size, &p);
+        let next = above.with_side(form.screen(&above.rows, above.room(), &p));
         next.paint(shown.as_ref())?;
         shown = Some(next);
         for event in next_events()? {
@@ -772,7 +799,8 @@ pub(super) fn fill(
             }
         }
     };
-    Frame::new(size, above, None).paint(shown.as_ref())?;
+    let bare = Frame::new(above.room(), above.rows.clone(), None);
+    above.with_side(bare).paint(shown.as_ref())?;
     Ok(saved.then(|| {
         form.fields
             .into_iter()

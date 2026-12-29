@@ -18,9 +18,9 @@ pub struct ProviderDef {
     pub note: &'static str,
 }
 
-/// Built-in providers, in the order they are listed. Only Logfare has been exercised live by this
-/// project; the others follow the vendors' published API contracts, and their model lists are what
-/// each vendor documented on 11 November 2026 (Moonshot's, a day later).
+/// Built-in providers, in the order they are listed. They follow the vendors' published API
+/// contracts, and their model lists are what each vendor documented on 11 November 2026
+/// (Moonshot's, a day later).
 pub const PROVIDERS: &[ProviderDef] = &[
     ProviderDef {
         id: "openai",
@@ -145,16 +145,6 @@ pub const PROVIDERS: &[ProviderDef] = &[
             "openai/gpt-oss-120b",
         ],
         note: "",
-    },
-    ProviderDef {
-        id: "logfare",
-        name: "Logfare",
-        serves: "",
-        base_url: "https://logfare.ai/v1",
-        key_env: "LOGFARE_API_KEY",
-        dialect: Dialect::Logfare,
-        models: &["deepseek-v4.1-flash-1017", "glm-5.3", "glm-5.3-flash"],
-        note: "Free gateway. It logs prompts and completions.",
     },
 ];
 
@@ -525,37 +515,39 @@ mod tests {
                     .contains("no provider has an API key yet")
             );
         }
-        c.keys.insert("logfare".into(), " k-logfare ".into());
+        c.keys.insert("deepseek".into(), " k-deepseek ".into());
         if no_env {
             let r = c.resolve(None, None).unwrap();
             assert_eq!(
                 (r.id.as_str(), r.model.as_str(), r.key.as_str(), r.dialect),
                 (
-                    "logfare",
-                    "deepseek-v4.1-flash-1017",
-                    "k-logfare",
-                    Dialect::Logfare
+                    "deepseek",
+                    "deepseek-flash",
+                    "k-deepseek",
+                    Dialect::DeepSeek
                 )
             );
         }
-        let r = c.resolve(Some("logfare"), Some("glm-5.3-flash")).unwrap();
-        assert_eq!(r.model, "glm-5.3-flash");
+        let r = c
+            .resolve(Some("deepseek"), Some("deepseek-v4-pro"))
+            .unwrap();
+        assert_eq!(r.model, "deepseek-v4-pro");
         assert!(
             c.resolve(Some("nope"), None)
                 .unwrap_err()
                 .contains("unknown provider")
         );
-        if std::env::var("DEEPSEEK_API_KEY").is_err() {
+        if std::env::var("GROQ_API_KEY").is_err() {
             assert!(
-                c.resolve(Some("deepseek"), None)
+                c.resolve(Some("groq"), None)
                     .unwrap_err()
-                    .contains("DEEPSEEK_API_KEY")
+                    .contains("GROQ_API_KEY")
             );
         }
 
-        c.provider = Some("logfare".into());
-        c.model = Some("glm-5.3-flash".into());
-        assert_eq!(c.resolve(None, None).unwrap().model, "glm-5.3-flash");
+        c.provider = Some("deepseek".into());
+        c.model = Some("deepseek-v4-pro".into());
+        assert_eq!(c.resolve(None, None).unwrap().model, "deepseek-v4-pro");
         c.keys.insert("openrouter".into(), "k".into());
         assert_eq!(
             c.resolve(Some("openrouter"), None).unwrap().model,
@@ -564,18 +556,19 @@ mod tests {
         );
 
         // A default saved by a build that still had that provider gives way to one that is there.
-        c.provider = Some("zai".into());
+        c.provider = Some("logfare".into());
+        c.keys.insert("logfare".into(), "k".into());
         if no_env {
             let r = c.resolve(None, None).unwrap();
             assert_eq!(
                 (r.id.as_str(), r.model.as_str()),
-                ("openrouter", "deepseek/deepseek-v4.1-flash")
+                ("deepseek", "deepseek-flash")
             );
         }
     }
 
     #[test]
-    fn the_list_is_the_ten_built_in_in_their_order() {
+    fn the_list_is_the_nine_built_in_in_their_order() {
         let ids: Vec<&str> = PROVIDERS.iter().map(|d| d.id).collect();
         assert_eq!(
             ids,
@@ -588,8 +581,7 @@ mod tests {
                 "moonshot",
                 "xai",
                 "groq",
-                "together",
-                "logfare"
+                "together"
             ]
         );
         assert!(
@@ -693,7 +685,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("sage-cfg-{}/config.json", crate::util::rand_hex(4)));
         let mut c = Config::default();
-        c.keys.insert("logfare".into(), "secret".into());
+        c.keys.insert("groq".into(), "secret".into());
         c.custom = Some(CustomProvider {
             base_url: "http://localhost:8000/v1".into(),
             dialect: Some("deepseek".into()),
@@ -702,7 +694,7 @@ mod tests {
         c.save(&path).unwrap();
         c.save(&path).unwrap();
         let back = Config::load(&path);
-        assert_eq!(back.keys.get("logfare").map(String::as_str), Some("secret"));
+        assert_eq!(back.keys.get("groq").map(String::as_str), Some("secret"));
         let r = back.resolve(Some("custom"), None).unwrap();
         assert_eq!(
             (r.base_url.as_str(), r.model.as_str(), r.dialect),

@@ -95,6 +95,7 @@ $ sage
 | `/sessions`, `/resume <id>` | Browse recent sessions, with how each one ended. Type to search titles and folders, use Up/Down to browse, Enter to open, and Esc to close. Sessions survive restarts; `sage -c` continues the last one in a folder. |
 | `/rename <title>` | Set a title explicitly. New terminal sessions get a short local title from the first meaningful message, without a model request. |
 | `/skills <name>` | Switch on a skill: `ui`, `security`, `cleanup`, `debug`, `tests` or `performance`. A project's `.sage/skills` and `AGENTS.md` add their own. |
+| `/stats` or Ctrl+B | Show or hide the panel with the session's tokens, cost, time and checks. It updates while Sage works, and Sage remembers whether it was open. It needs a window of 102 columns or more. |
 | `/init`, `/diff`, `/cost`, `/status` | Write an `AGENTS.md`; see what changed, what it cost and what is set. |
 
 `@file` attaches a file; the list also finds files in folders further down. A line under your message says which files went along and which were not found. Use `@"file with spaces"` for a path with spaces. Tab fills in the chosen entry, for commands too;
@@ -141,7 +142,7 @@ command and option.
 
 ## Providers
 
-OpenAI, Anthropic, Google, DeepSeek, OpenRouter, Moonshot, xAI, Groq, Together and Logfare are
+OpenAI, Anthropic, Google, DeepSeek, OpenRouter, Moonshot, xAI, Groq and Together are
 built in, and any OpenAI-compatible endpoint can be added. Only DeepSeek V4.1 Flash, GLM-5.3 and GPT-6
 Luna have been tested end to end; the others follow their vendors' documentation.
 

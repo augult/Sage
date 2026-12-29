@@ -101,11 +101,17 @@ sessions` and the app say which, in a word: `older`, `simulated`, `busy` (open i
 ## Providers
 
 Providers built in: `openai`, `anthropic`, `google`, `deepseek`, `openrouter`, `moonshot`, `xai`,
-`groq`, `together`, `logfare`, plus endpoints of your own: any number added in the desktop app's
+`groq`, `together`, plus endpoints of your own: any number added in the desktop app's
 Settings, or one written by hand as `custom` in `~/.sage/config.json`. All of them are called through their
-OpenAI-compatible chat-completions endpoints. Only Logfare has been exercised live: the others
-are written from the vendors' documentation (`provider/openai.rs` has what each one takes), and
-their model lists are what each vendor documented on 11 November 2026 (Moonshot's, a day later).
+OpenAI-compatible chat-completions endpoints, written from the vendors' documentation
+(`provider/openai.rs` has what each one takes); their model lists are what each vendor documented on
+11 November 2026 (Moonshot's, a day later).
+
+An error is sorted by what it means before anything is done about it (`provider/fault.rs`): a 429 is
+a busy model, a limit per minute, a limit per day or an empty account, depending on the vendor. A
+failure that passes is tried again up to four times; one that does not, such as a bad key or an
+empty account, ends the run at once. With auto-retry on there is no limit, and a limit for the day
+is waited out too.
 
 ## Developer commands
 

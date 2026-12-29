@@ -7,7 +7,7 @@
 
 use super::{
     ChatRequest, ChatResponse, Delta, DeltaSink, Effort, Message, ProviderError, Role, ToolCall,
-    Usage, is_looping,
+    Usage, fault, is_looping,
 };
 use crate::text::est_tokens;
 use futures_util::StreamExt;
@@ -28,9 +28,6 @@ pub enum Dialect {
     DeepSeek,
     /// api.z.ai: like DeepSeek plus `clear_thinking: false` so earlier reasoning stays in the prompt.
     Zai,
-    /// logfare.ai: shaped like OpenRouter, but GLM there follows only a top-level `reasoning_effort`
-    /// of `low`, `high` or `max` and thinks at `max` for anything else (measured 11 November 2026).
-    Logfare,
     /// Plain OpenAI-style `reasoning_effort` and `max_tokens`: what self-hosted servers take.
     OpenAi,
     /// api.openai.com itself: `max_completion_tokens` (its reasoning models refuse `max_tokens`),
@@ -62,7 +59,6 @@ impl Dialect {
     pub fn parse(s: &str) -> Option<Dialect> {
         match s.trim().to_ascii_lowercase().as_str() {
             "openrouter" => Some(Dialect::OpenRouter),
-            "logfare" => Some(Dialect::Logfare),
             "deepseek" => Some(Dialect::DeepSeek),
             "zai" | "z.ai" | "glm" => Some(Dialect::Zai),
             "openai" => Some(Dialect::OpenAi),
@@ -97,9 +93,7 @@ impl Dialect {
     /// takes it back at all.
     fn reasoning_key(&self) -> Option<&'static str> {
         match self {
-            Dialect::OpenRouter | Dialect::Logfare | Dialect::Groq | Dialect::Together => {
-                Some("reasoning")
-            }
+            Dialect::OpenRouter | Dialect::Groq | Dialect::Together => Some("reasoning"),
             Dialect::DeepSeek
             | Dialect::Zai
             | Dialect::OpenAi
@@ -180,7 +174,7 @@ pub struct OpenAiProvider {
 }
 
 /// How often a request is sent again before the run stops with the error.
-pub const MAX_RETRIES: u32 = 8;
+pub const MAX_RETRIES: u32 = 4;
 const MAX_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -344,18 +338,6 @@ impl OpenAiProvider {
                     b.insert("include_reasoning".into(), json!(true));
                 }
             }
-            Dialect::Logfare => {
-                // Both spellings: DeepSeek follows `reasoning`, GLM only `reasoning_effort`, which
-                // has no "off": `low` is as little as it thinks.
-                if effort == Effort::Off {
-                    b.insert("reasoning".into(), json!({"enabled": false}));
-                    b.insert("reasoning_effort".into(), json!("low"));
-                } else {
-                    b.insert("reasoning".into(), json!({"effort": effort.as_str()}));
-                    b.insert("include_reasoning".into(), json!(true));
-                    b.insert("reasoning_effort".into(), json!(effort.as_str()));
-                }
-            }
             Dialect::DeepSeek => {
                 if effort == Effort::Off {
                     b.insert("thinking".into(), json!({"type": "disabled"}));
@@ -474,10 +456,9 @@ impl OpenAiProvider {
                     return Ok(r);
                 }
                 Err(e)
-                    if e.retryable()
-                        && max_attempts.is_none_or(|limit| attempt < limit)
-                        && (attempt <= self.max_retries
-                            || self.keep_retrying.load(Ordering::Relaxed)) =>
+                    if max_attempts.is_none_or(|limit| attempt < limit)
+                        && (e.retryable() && attempt <= self.max_retries
+                            || e.outlasted() && self.keep_retrying.load(Ordering::Relaxed)) =>
                 {
                     let wait_secs = match &e {
                         ProviderError::Http {
@@ -566,9 +547,11 @@ impl OpenAiProvider {
                     read.unwrap_or_default()
                 }
             };
+            let (fault, said) = fault::read(status.as_u16(), &text);
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                message: match (moved, error_message(&text)) {
+                fault,
+                message: match (moved, said) {
                     (Some(to), _) => format!("{address} has moved to {to}"),
                     // Some servers refuse without a word: say at least who did.
                     (None, said) if said.is_empty() => format!("no details from {address}"),
@@ -663,17 +646,6 @@ fn shown_address(url: &reqwest::Url) -> String {
     text.strip_suffix("/chat/completions")
         .unwrap_or(text)
         .to_owned()
-}
-
-fn error_message(body: &str) -> String {
-    let from_json = serde_json::from_str::<Value>(body).ok().and_then(|v| {
-        let e = v.get("error")?;
-        e.get("message")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| e.as_str().map(String::from))
-    });
-    crate::util::truncate_chars(from_json.as_deref().unwrap_or(body.trim()), 400)
 }
 
 fn u64_at(v: &Value, path: &[&str]) -> Option<u64> {
@@ -922,14 +894,11 @@ impl Accum {
                 .and_then(Value::as_u64)
                 .filter(|c| (400..600).contains(c))
                 .unwrap_or(502) as u16;
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| err.to_string());
+            let (fault, message) = fault::read_json(status, v);
             return Err(ProviderError::Http {
                 status,
-                message: crate::util::truncate_chars(&message, 400),
+                fault,
+                message,
                 retry_after_secs: None,
             });
         }
@@ -2115,17 +2084,6 @@ mod tests {
         assert_eq!(b["reasoning"], json!({"effort": "high"}));
         assert_eq!(b["include_reasoning"], json!(true));
         assert!(b.get("tools").is_none(), "an empty tools array is omitted");
-
-        let b = provider(Dialect::Logfare).body(&req(Effort::High));
-        assert_eq!(
-            (&b["reasoning"], &b["reasoning_effort"]),
-            (&json!({"effort": "high"}), &json!("high"))
-        );
-        let b = provider(Dialect::Logfare).body(&req(Effort::Off));
-        assert_eq!(
-            (&b["reasoning"], &b["reasoning_effort"]),
-            (&json!({"enabled": false}), &json!("low"))
-        );
 
         let b = provider(Dialect::DeepSeek).body(&req(Effort::Max));
         assert_eq!(

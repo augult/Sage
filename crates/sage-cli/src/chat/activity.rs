@@ -5,6 +5,7 @@ use super::{ACCENT, Paint, markdown};
 use crate::{goal_line, k, pct};
 use sage_core::diff::FileChange;
 use sage_core::events::{CacheVerdict, Event, EventKind, FinishStatus};
+use sage_core::provider::fault::Fault;
 use sage_core::tools::StepStatus;
 use sage_core::util::fmt_duration;
 use sage_core::watches::{WatchChange, WatchState};
@@ -259,28 +260,21 @@ fn trouble(error: &str) -> Option<Trouble> {
             next: "Check that you are online and that the provider's server is running. Then send your message again.",
         });
     }
-    let (status, said) = error
-        .strip_prefix("provider returned HTTP ")?
-        .split_once(':')?;
-    let status: u16 = status.parse().ok()?;
-    let said = match said.trim().strip_prefix("no details from ") {
+    let (status, fault, said) = Fault::in_text(error)?;
+    let free_model = said.contains(":free");
+    let free_limit = said.contains("free-models");
+    let said = match said.strip_prefix("no details from ") {
         Some(address) => format!("The address is {address}. It gave no details."),
-        None => said.trim().to_owned(),
+        // A busy model says no more than that it is busy.
+        None if fault == Fault::Busy => String::new(),
+        None => said.to_owned(),
     };
     let (what, next) = match status {
         _ if said.contains(" has moved to ") => (
             "The provider's address has moved",
             "Add the new address with /connect <url> <model>.",
         ),
-        401 | 403 => (
-            "The provider did not accept your API key",
-            "/connect <provider> stores a new key.",
-        ),
-        402 => (
-            "Your account with the provider has run out of credit",
-            "Add credit there, or pick another provider with /provider.",
-        ),
-        404 => (
+        404 if fault == Fault::Other => (
             "The provider does not know this model or address",
             "/model picks another model. /connect <url> <model> sets the address.",
         ),
@@ -288,15 +282,73 @@ fn trouble(error: &str) -> Option<Trouble> {
             "This address does not take chat requests",
             "Check that it starts with https:// and ends the way your provider says, often in /v1. Then add it again with /connect <url> <model>.",
         ),
-        408 | 429 => (
-            "The provider is limiting how much you can ask",
-            "Wait a little and send your message again, or pick another model with /model.",
-        ),
-        500..=599 => (
-            "The provider has a problem of its own",
-            "Send your message again in a moment, or pick another provider with /provider.",
-        ),
-        _ => return None,
+        _ => match fault {
+            Fault::Busy => (
+                "This model is busy",
+                if free_model {
+                    "Try another one with /model, or let OpenRouter choose with /model openrouter/free."
+                } else {
+                    "Try another one with /model, or send your message again in a moment."
+                },
+            ),
+            Fault::RateLimit => (
+                "Rate limit reached",
+                "Send your message again in a minute, or try another model with /model.",
+            ),
+            Fault::DailyLimit => (
+                "Daily limit reached",
+                if free_limit {
+                    "Use a paid model with /model, or another provider with /provider."
+                } else {
+                    "Try another model with /model, or another provider with /provider."
+                },
+            ),
+            Fault::Credit => (
+                "No credit left with this provider",
+                "Add credit on the provider's website, or switch with /provider.",
+            ),
+            Fault::SpendLimit => (
+                "Spending limit reached",
+                "Raise the limit on the provider's website, or switch with /provider.",
+            ),
+            Fault::Key => (
+                "The provider did not accept the API key",
+                "/connect <provider> stores a new key.",
+            ),
+            Fault::Denied => (
+                "This API key has no access to the model",
+                "Check the key's permissions on the provider's website, or try another model with /model.",
+            ),
+            Fault::Region => (
+                "The provider is not available in this region",
+                "Switch to another provider with /provider.",
+            ),
+            Fault::Filtered => (
+                "The provider's content filter blocked this request",
+                "Rephrase your message, or try another model with /model.",
+            ),
+            Fault::TooLong => (
+                "The conversation is too long for this model",
+                "Start a new session with /new, or try a model with a larger context with /model.",
+            ),
+            Fault::Model => (
+                "This model is not available",
+                "Try another one with /model.",
+            ),
+            Fault::Timeout => (
+                "The provider took too long to answer",
+                "Send your message again, or try another model with /model.",
+            ),
+            Fault::Server => (
+                "The provider has a server problem",
+                "Send your message again in a moment, or switch with /provider.",
+            ),
+            Fault::Rejected => (
+                "The provider rejected the request",
+                "Try another model with /model. If it goes on, start a new session with /new.",
+            ),
+            Fault::Other => return None,
+        },
     };
     Some(Trouble {
         what: format!("{what} (HTTP {status})"),
@@ -325,12 +377,12 @@ pub(super) fn retry_reason(error: &str) -> String {
             None => "the connection dropped".into(),
         };
     }
-    let status = error
-        .strip_prefix("provider returned HTTP ")
-        .and_then(|rest| rest.split(':').next()?.parse::<u16>().ok());
-    match status {
-        Some(429) => "the provider asks to slow down".into(),
-        Some(status) => format!("the provider has a problem (HTTP {status})"),
+    match Fault::in_text(error) {
+        Some((_, Fault::Busy, _)) => "this model is busy".into(),
+        Some((_, Fault::RateLimit, _)) => "rate limit reached".into(),
+        Some((_, Fault::DailyLimit, _)) => "daily limit reached".into(),
+        Some((_, Fault::Timeout, _)) => "the provider took too long".into(),
+        Some((status, ..)) => format!("the provider has a problem (HTTP {status})"),
         None => "the reply was cut off".into(),
     }
 }
@@ -341,7 +393,7 @@ fn hint_text(row: &str, p: &Paint) -> String {
     let mut command = false;
     for word in row.split_inclusive(' ') {
         command = word.starts_with('/') && word.len() > 2 && !word.starts_with("/v1")
-            || command && word.starts_with('<');
+            || command && (word.starts_with('<') || word.starts_with("openrouter/"));
         let tone = if command { theme::SAGE } else { theme::MUTED };
         out.push_str(&theme::tint(p, tone, word));
     }
@@ -377,8 +429,9 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
         (FinishStatus::Incomplete, reason) => Some(format!("Incomplete: {reason}")),
         (FinishStatus::Error, "") => Some("Stopped due to an error.".into()),
         (FinishStatus::Error, reason)
-            if reason
-                .strip_prefix("provider returned HTTP 400: This ")
+            if Fault::in_text(reason)
+                .filter(|(status, ..)| *status == 400)
+                .and_then(|(.., said)| said.strip_prefix("This "))
                 .and_then(|message| message.split_once("K Muse window is full ("))
                 .is_some_and(|(size, _)| {
                     !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())
@@ -389,7 +442,11 @@ fn answer(events: &[Event], width: usize, p: &Paint) -> Vec<String> {
         (FinishStatus::Error, reason) => Some(format!("Stopped due to an error: {reason}")),
         _ => None,
     };
-    let trouble = trouble(summary).filter(|_| status == FinishStatus::Error);
+    // A full window is said in Sage's own words, whatever the provider calls it.
+    let full = stopped
+        .as_deref()
+        .is_some_and(|text| text.starts_with("Context window full."));
+    let trouble = trouble(summary).filter(|_| status == FinishStatus::Error && !full);
     if let Some(trouble) = &trouble {
         let mut add = |text: &str, paint: &dyn Fn(&str) -> String| {
             let text = super::listing::inline(text);
@@ -724,7 +781,7 @@ impl Reply {
             return rows;
         }
         // In one column with your messages.
-        let width = grid.saturating_sub(2).clamp(1, 84);
+        let width = grid.saturating_sub(2).max(1);
         let failed = matches!(end(&self.events), Some((FinishStatus::Error, ..)));
         rows.extend(
             answer(&self.events, width, paint)
@@ -2067,6 +2124,11 @@ mod tests {
             ),
             (
                 FinishStatus::Error,
+                "provider returned HTTP 400 (request rejected): This 3K Muse window is full (3,084 prompt tokens, including Sage instructions and tools). Start a new chat, shorten your message, or reopen the shortcut with a larger window.",
+                "Context window full. Use a larger window or start a new chat.",
+            ),
+            (
+                FinishStatus::Error,
                 "Connection refused.",
                 "Stopped due to an error: Connection refused.",
             ),
@@ -2144,7 +2206,7 @@ mod tests {
             (
                 "provider returned HTTP 401: Incorrect API key provided.",
                 [
-                    "did not accept your API key (HTTP 401)",
+                    "did not accept the API key (HTTP 401)",
                     "Incorrect API key provided.",
                     "/connect <provider> stores a new key",
                 ],
@@ -2184,8 +2246,57 @@ mod tests {
         );
         assert_eq!(
             retry_reason("provider returned HTTP 503: busy"),
-            "the provider has a problem (HTTP 503)"
+            "this model is busy"
         );
+        // One for each kind of failure, and none of them speaks of the user.
+        for (error, what) in [
+            (
+                "429 (model busy): Provider returned error",
+                "This model is busy (HTTP 429)",
+            ),
+            (
+                "529 (model busy): Overloaded",
+                "This model is busy (HTTP 529)",
+            ),
+            ("429 (rate limit): slow", "Rate limit reached (HTTP 429)"),
+            ("429 (daily limit): x", "Daily limit reached (HTTP 429)"),
+            (
+                "402 (no credit): x",
+                "No credit left with this provider (HTTP 402)",
+            ),
+            (
+                "403 (spending limit): x",
+                "Spending limit reached (HTTP 403)",
+            ),
+            (
+                "403 (no access): x",
+                "This API key has no access to the model (HTTP 403)",
+            ),
+            (
+                "404 (model not available): x",
+                "This model is not available (HTTP 404)",
+            ),
+            (
+                "504 (timeout): x",
+                "The provider took too long to answer (HTTP 504)",
+            ),
+            (
+                "500 (server error): x",
+                "The provider has a server problem (HTTP 500)",
+            ),
+            (
+                "400 (request rejected): x",
+                "The provider rejected the request (HTTP 400)",
+            ),
+        ] {
+            let shown = text(&format!("provider returned HTTP {error}"));
+            assert!(shown.contains(&format!("× {what}\n")), "{what}:\n{shown}");
+            assert!(shown.contains("with /"), "{shown}");
+        }
+        let busy = "provider returned HTTP 429 (model busy): a/b:free is rate-limited upstream";
+        let shown = text(busy);
+        assert!(shown.contains("/model openrouter/free"), "{shown}");
+        assert!(!shown.contains("upstream"), "{shown}");
     }
 
     #[test]

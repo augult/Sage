@@ -1740,7 +1740,7 @@ mod tests {
     #[test]
     fn options_and_variants_parse() {
         let Ok(Command::Run(opt)) = parse(&args(
-            "-p logfare -m glm-5.3,glm-5.3-flash -m other --variants classic,no-receipts -n 5 -j 2 --max-cost 1.5 --keep",
+            "-p openrouter -m glm-5.3,glm-5.3-flash -m other --variants classic,no-receipts -n 5 -j 2 --max-cost 1.5 --keep",
         )) else {
             panic!("should parse")
         };

@@ -488,7 +488,7 @@ pub(super) fn render(source: &str, width: usize, color: bool) -> Vec<String> {
             Event::TaskListMarker(done) => b.line.push(style, if done { "[x] " } else { "[ ] " }),
             Event::Rule => {
                 b.block();
-                b.line.push(style.dimmed(), &"─".repeat(b.width.min(48)));
+                b.line.push(style.dimmed(), &"─".repeat(b.width));
                 b.block();
             }
             _ => {}

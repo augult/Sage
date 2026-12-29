@@ -320,8 +320,8 @@ fill, a dither ink or an ink colour, and these have to be recomputed.
      - **A provider error is said in the open.** While a turn has no reply and the provider has
        answered with an error, a red block under the bar gives the error and the attempt
        ("Provider error · retrying · attempt 2"), and the bar reads "Retrying", not "Thinking":
-       the engine retries up to eight times, and a bar alone can say so for minutes. With
-       Auto-retry on (Settings) it does not stop at eight: a request turned away for a reason
+       the engine retries up to four times, and a bar alone can say so for minutes. With
+       Auto-retry on (Settings) it does not stop at four: a request turned away for a reason
        that passes (a rate limit, an overload, a dropped connection) is made again, at most a
        minute apart, until it is answered or the session is stopped, so a run left overnight
        outlasts a rate limit. The request is the same one: no message is added to the
@@ -434,7 +434,7 @@ predicts a pass (a surprise; `finish` is skipped), reply 3 edits and finishes (v
 `tests`).
 
 These hooks open each view in the state worth checking, in place of `SAGE_UI_AUTODEMO=1`
-(a keyed view also takes `LOGFARE_API_KEY=x`; no session is started with it):
+(a keyed view also takes `DEEPSEEK_API_KEY=x`; no session is started with it):
 
 | View | Hooks |
 | --- | --- |
@@ -451,7 +451,7 @@ These hooks open each view in the state worth checking, in place of `SAGE_UI_AUT
 | Session attach | `SAGE_UI_VIEW=new SAGE_UI_SCRIPT='attach:#attach=><path>,<path>;;type:#task=>…'` |
 | Session error | `SAGE_UI_OPEN=<id>` of a stored session whose log was cut after its first `turn_start` and given two `retry` events and a `finish` with status `stopped`, then `click:.work-toggle` |
 | Settings | `SAGE_UI_VIEW=settings` |
-| Settings keys | `SAGE_UI_VIEW=settings LOGFARE_API_KEY=x OPENAI_API_KEY=x SAGE_UI_SCRIPT='wait:1200;;scroll:#settings-keys'` |
+| Settings keys | `SAGE_UI_VIEW=settings DEEPSEEK_API_KEY=x OPENAI_API_KEY=x SAGE_UI_SCRIPT='wait:1200;;scroll:#settings-keys'` |
 | Settings defaults | the same with `ANTHROPIC_API_KEY=x` and `scroll:#settings-defaults;;click:#default-provider` |
 | Settings unsaved | `SAGE_UI_VIEW=settings SAGE_UI_SCRIPT='wait:1500;;type:#global-instructions=>…;;type:#system-prompt=>…;;click:#new-session'` |
 | Settings skills | `SAGE_UI_VIEW=settings SAGE_UI_SCRIPT='wait:1200;;click:[data-skill="tests"];;wait:400;;scroll:#settings-skills'` |

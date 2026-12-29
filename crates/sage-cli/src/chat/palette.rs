@@ -59,6 +59,8 @@ pub(super) struct Place {
     pub picked: bool,
     /// The conversation's rows, when the list covers the last of them.
     over: Option<usize>,
+    /// The columns of the conversation, where a panel stands beside it.
+    beside: Option<usize>,
     /// The list as drawn there, and the row of the screen it starts on.
     drawn: Option<(usize, usize, Frame)>,
     pressed: Option<usize>,
@@ -73,8 +75,9 @@ pub(super) const PRESSED: ReedlineEvent = ReedlineEvent::Mouse {
 
 impl Place {
     /// Set as the conversation is drawn, before the list is.
-    pub fn put(&mut self, over: Option<usize>) {
+    pub fn put(&mut self, over: Option<usize>, beside: Option<usize>) {
         self.over = over;
+        self.beside = beside;
         self.drawn = None;
     }
 
@@ -139,20 +142,23 @@ impl Palette {
     /// above it.
     fn over_text(&self, end: usize, ansi: bool) -> String {
         let room = u16::try_from(end.saturating_sub(1)).unwrap_or(u16::MAX);
-        let frame = self.frame(self.columns, room, false);
-        let text = list_text(self.get_values(), self.selected, &frame, self.columns, ansi);
+        let beside = self.view.lock().unwrap().place.beside;
+        let columns = beside.unwrap_or(self.columns);
+        let frame = self.frame(columns, room, false);
+        let text = list_text(self.get_values(), self.selected, &frame, columns, ansi);
         if text.is_empty() {
             return text;
         }
         let rows: Vec<_> = std::iter::once("").chain(text.split("\r\n")).collect();
         let top = end.saturating_sub(rows.len());
-        // Rows of the screen count from one. Each is cleared to its end.
+        // Rows of the screen count from one. Each is cleared to its end, or to the panel.
+        let clear = beside.map_or("\x1b[2K".into(), |cells| format!("\x1b[{cells}X"));
         let drawn = rows
             .iter()
             .enumerate()
-            .map(|(i, row)| format!("\x1b[{};1H\x1b[2K{row}", top + i + 1))
+            .map(|(i, row)| format!("\x1b[{};1H{clear}{row}", top + i + 1))
             .collect();
-        self.view.lock().unwrap().place.drawn = Some((top + 1, self.columns, frame));
+        self.view.lock().unwrap().place.drawn = Some((top + 1, columns, frame));
         drawn
     }
 }
@@ -749,7 +755,7 @@ mod tests {
         let values = commands(7);
         let mut place = Place::default();
         assert_eq!(place.press(5, 5), None);
-        place.put(Some(20));
+        place.put(Some(20), None);
         let frame = Frame::new(&values, 0, 100, 19, 40, Kind::Commands, false);
         place.drawn = Some((11, 100, frame));
         assert_eq!(place.press(5, 10), None);
@@ -757,7 +763,7 @@ mod tests {
         assert_eq!(place.press(5, 13), Some(true));
         assert_eq!(place.pressed, Some(1));
         assert_eq!(place.press(5, 20), None);
-        place.put(None);
+        place.put(None, None);
         assert_eq!(place.press(5, 13), None);
     }
 
